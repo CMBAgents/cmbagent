@@ -33,7 +33,10 @@ class DeepResearchState(TypedDict, total=False):
 
     # Accumulated across the loop.
     step_summaries: List[str]   # one block per completed step
-    step_outcomes: List[dict]   # {step_number, fulfilled, attempts, escalated, reason?}
+    # {step_number, fulfilled, attempts, escalated, reason?, ...}; `grace_attempt: True`
+    # and `grace_reason` on a step that used its one extra attempt (`attempts` is then
+    # at most `max_n_attempts + 1`).
+    step_outcomes: List[dict]
 
     # Adaptive-review branch (only set when adaptive planning is enabled).
     adaptive_review: Optional[AdaptiveReview]
