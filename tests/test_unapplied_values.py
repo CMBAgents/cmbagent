@@ -165,6 +165,15 @@ def test_a_chain_of_values_that_ends_in_a_print():
     assert {n["name"] for f in found for n in f["names"]} == {"A", "B", "half", "scale"}
 
 
+def test_a_factor_written_from_literals_alone():
+    found = _find("""
+        scale = 6.5e-3 / 5.1e2
+        print("scale", scale, "total", sum([1.0, 2.0]))
+    """)
+    assert [f["label"] for f in found] == ["scale"]
+    assert [n["name"] for n in found[0]["names"]] == ["scale"]
+
+
 # ── (2) legitimate patterns ───────────────────────────────────────────────────
 
 
@@ -296,6 +305,21 @@ def test_a_chain_of_values_that_ends_in_a_print():
         pathlib.Path("helper_mod.py").write_text(SOURCE)
         helper = importlib.import_module("helper_mod")
         print(helper.run([1.0, 2.0]), {"scale": A * B})
+    """),
+    ("a restatement of a factor that is applied under another name", """
+        RATE = 6.5e-3
+        UNIT = 5.1e2
+
+        def total(values):
+            factor = RATE / UNIT
+            return factor * sum(values)
+
+        def report():
+            ratio = RATE / UNIT
+            print(f"rate / unit = {ratio:.6e}", {"expected": (RATE / UNIT) ** 2})
+
+        print(total([1.0, 2.0]))
+        report()
     """),
     ("metadata of the inputs", """
         import numpy as np

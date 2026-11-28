@@ -42,6 +42,11 @@ What counts, and what is left out so that the list stays short:
   * an expression needs arithmetic to be reported (a constant printed as it is states
     nothing about a computation), and integer arithmetic on integer constants is left out
     (a count of expected items);
+  * an expression whose named constants are all used in a computation elsewhere is left
+    out, even when the name it is assigned to is only printed: it restates for a print or
+    a record something the script computes with (`ratio = RATE / UNIT` beside a result
+    that already contains `RATE / UNIT`). At least one of its constants must enter no
+    other computation;
   * a name that only reaches a log call or an error message is ignored;
   * a name that also occurs in source text the script holds in a string (a module it
     writes and imports) is ignored: it may be used there.
@@ -524,6 +529,11 @@ def _find(code: str) -> List[dict]:
                 nb = rd._resolve(n)
                 if nb in dead and nb not in names:
                     names.append(nb)
+        # Named constants that are all applied elsewhere: the expression restates, for a
+        # print or a record, something the script does compute with.
+        if not names and any(isinstance(n, ast.Name) and rd._resolve(n) in cand
+                             for n in ast.walk(expr)):
+            return
         g = groups.setdefault(ast.dump(expr), {"expr": expr, "labels": [], "lines": set(),
                                                "names": names})
         if label and label not in g["labels"]:
