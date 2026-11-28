@@ -469,6 +469,36 @@ def render_deterministic_messages(messages: List[dict] | None, dropped: int = 0)
     return block.replace("{entries}", entries) + "\n"
 
 
+def render_script_facts(findings: List[dict] | None) -> str:
+    """The FACTS FROM A STATIC READ OF THE SCRIPT section of the step evaluator's prompt:
+    the expressions the script prints or saves whose constants enter no other computation
+    (`self_debug/unapplied_values.py`), labelled as produced by code. Ends with the blank
+    line that separates it from the section it precedes; "" when there is no finding, so
+    the prompt is then unchanged."""
+    from cmbagent_lg.self_debug.unapplied_values import render_facts
+
+    entries = render_facts(findings)
+    block = STEP_EVALUATOR_YAML.get("script_facts_block", "")
+    if not entries or not block:
+        return ""
+    return block.replace("{entries}", entries) + "\n"
+
+
+def render_output_value_facts(findings: List[dict] | None) -> str:
+    """The NUMBERS IN THE FILES THIS ATTEMPT WROTE section: numbers stored under one key
+    name in different branches of a JSON file the attempt wrote, more than a factor 1000
+    apart (`self_debug/output_value_gaps.py`), labelled as produced by code. Starts with
+    the blank line that separates it from the section it follows; "" when there is no
+    finding, so the prompt is then unchanged."""
+    from cmbagent_lg.self_debug.output_value_gaps import render_facts
+
+    entries = render_facts(findings)
+    block = STEP_EVALUATOR_YAML.get("output_values_block", "")
+    if not entries or not block:
+        return ""
+    return "\n\n" + block.replace("{entries}", entries).rstrip("\n")
+
+
 def escalation_instructions(
     ctx: PlanContext,
     step: Step,
@@ -499,6 +529,8 @@ def step_evaluator_instructions(
     data_manifest_info: dict | None = None,
     deterministic_messages: List[dict] | None = None,
     deterministic_messages_dropped: int = 0,
+    script_findings: List[dict] | None = None,
+    output_value_findings: List[dict] | None = None,
 ) -> str:
     # The data-integrity rules (fabricated/absent input, wrong column, non-converged fit →
     # not fulfilled) are gated by `safe_loading` alone (default True), independent of
@@ -554,6 +586,10 @@ def step_evaluator_instructions(
             # verdict; "" (and no blank line) when no check has spoken.
             deterministic_messages=render_deterministic_messages(
                 deterministic_messages, deterministic_messages_dropped),
+            # Facts no model wrote, about this attempt's script and the files it wrote;
+            # each "" (and no blank line) when there is nothing to report.
+            script_facts=render_script_facts(script_findings),
+            output_value_facts=render_output_value_facts(output_value_findings),
             data_integrity_rules=data_integrity_rules,
             infeasible_rules=infeasible_rules,
             negative_result_rules=negative_result_rules,

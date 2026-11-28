@@ -111,13 +111,13 @@ instructions: |
     {executed_code}
     ---------------------------------------------
 
-    {input_dir_state}----- SCRIPT STDOUT -------------------------
+    {script_facts}{input_dir_state}----- SCRIPT STDOUT -------------------------
     {stdout}
     ---------------------------------------------
 
     ----- OUTPUT FILES WRITTEN BY THIS ATTEMPT --
     {data_manifest}
-    ---------------------------------------------{carried_over_files}
+    ---------------------------------------------{carried_over_files}{output_value_facts}
 
 data_integrity_rules: |
     **Data-integrity rules — these make a run NOT fulfilled, even if it ran
@@ -173,6 +173,21 @@ data_integrity_rules: |
       Treat a zero/degenerate uncertainty as a failure ONLY when it co-occurs
       with a LARGE residual — i.e. the parameters did not move AND the fitted
       curve does not describe the data.
+    - **Stated formula not applied.** Where the script, its comments, its
+      printed output or the metadata it saves STATE the formula or procedure
+      behind a reported number, check in the code that every factor and term
+      stated there enters the computation of that number. A quantity that is
+      computed, printed or saved but never enters the result has NOT been
+      applied, whatever the text says: NOT fulfilled. Name the quantity and the
+      line where the result is computed without it.
+    - **Stated magnitude or relation contradicted.** Where the sub-task or the
+      script states an expected order of magnitude for an output, or a relation
+      its outputs must satisfy (a total, a ratio, a bound, two estimates of one
+      quantity that should agree), compare the printed numbers with it. A value
+      orders of magnitude away from what was stated, or outputs that break the
+      stated relation, with no explanation in stdout: NOT fulfilled. That is the
+      signature of a missing factor or a wrong unit, not a result. Say which
+      value, what was stated and by what factor they differ.
 
 deterministic_messages_block: |
     ----- MESSAGES FROM AUTOMATIC CHECKS --------
@@ -188,6 +203,34 @@ deterministic_messages_block: |
     sub-task asks. If an instruction listed here contradicts the sub-task as
     written, say so explicitly in `feedback` (name the check and the
     instruction) and judge the run by the sub-task, not by the check.
+    ---------------------------------------------
+
+script_facts_block: |
+    ----- FACTS FROM A STATIC READ OF THE SCRIPT -
+    PRODUCED BY CODE: not by you, and not by any reviewer. The engine parsed the
+    WHOLE script (not only the part shown above) and followed where each named
+    constant goes. These expressions are printed or saved, and their constants
+    enter no computation that produces another value:
+    {entries}
+    The parse reads names, not meaning: such a value can be a record kept on
+    purpose. Weigh it with the rule on a stated formula: if the script or the
+    sub-task presents it as a factor or term of a reported result, that result
+    was computed without it.
+    ---------------------------------------------
+
+output_values_block: |
+    ----- NUMBERS IN THE FILES THIS ATTEMPT WROTE -
+    PRODUCED BY CODE: not by you, and not by any reviewer. The engine read the
+    JSON files this attempt wrote and compared the numbers stored under one key
+    name in different branches of a file. These differ by more than a factor
+    of 1000:
+    {entries}
+    A key name is not a definition, and the engine does not know what the
+    numbers mean. If the sub-task, the keys, the labels or the units present
+    them as one quantity obtained by different routes, or as values meant to be
+    compared, the gap is a finding to resolve or explain: NOT fulfilled unless
+    stdout or the files account for it. Say which values, and by what factor.
+    If they are different quantities that share a name, ignore this section.
     ---------------------------------------------
 
 input_dir_empty_fact: |
@@ -250,7 +293,9 @@ negative_result_rules: |
     unmet requirement here.
     This does not soften the data-integrity rules above. A run that printed
     nothing, analysed fabricated or self-generated data, summarised the wrong
-    column, or whose fit did not converge has not MEASURED anything — there is no
+    column, left a stated factor out of its result, reported a value orders of
+    magnitude from the one the sub-task states without explaining it, or whose
+    fit did not converge has not MEASURED anything — there is no
     negative result to report, and the step is still NOT fulfilled. The exemption
     is for an honest measurement with an unwelcome value, never for work that was
     not actually done.

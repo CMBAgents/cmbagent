@@ -24,7 +24,7 @@ across tasks.
 | `cli.py` | `cmbagent-lg-cost` — per-model and per-agent-tag cost/tokens/latency, read back from Langfuse. |
 | `ocr.py` | `ocr_pdf_to_dir` — Mistral OCR of a PDF to `document.md` + figures (optional dependency). |
 | `planning/` | `planner ↔ plan_reviewer` graph producing `Plan` / `Step` / `Review`. |
-| `self_debug/` | Engineer step execution: engineer → executor → two evaluator gates, plus preflight, API checks, escape hatches, remote-execution backend. Three deterministic no-model modules sit on that path: `output_postcondition.py` (a clean run that did not write an output the step declared, or that changed a file the step says to leave as it is, is bounced before any evaluator), `data_infeasibility.py` (a code-gate failure that is a fact about the data — non-convergence, a singular design — is named and bounded instead of retried to the cap), and `infeasibility_check.py` (the step evaluator's "this is impossible here" claim is resolved against the installed environment and the run's own artifacts rather than believed). Two small helpers serve them: `check_messages.py` (what the no-model checks told the engineer, shown to the step evaluator) and `attempt_budget.py` (the attempt cap every router reads, and the one grace attempt). |
+| `self_debug/` | Engineer step execution: engineer → executor → two evaluator gates, plus preflight, API checks, escape hatches, remote-execution backend. Three deterministic no-model modules sit on that path: `output_postcondition.py` (a clean run that did not write an output the step declared, or that changed a file the step says to leave as it is, is bounced before any evaluator), `data_infeasibility.py` (a code-gate failure that is a fact about the data — non-convergence, a singular design — is named and bounded instead of retried to the cap), and `infeasibility_check.py` (the step evaluator's "this is impossible here" claim is resolved against the installed environment and the run's own artifacts rather than believed). Two small helpers serve them: `check_messages.py` (what the no-model checks told the engineer, shown to the step evaluator) and `attempt_budget.py` (the attempt cap every router reads, and the one grace attempt). Two no-model reads give the step evaluator facts and refuse nothing: `unapplied_values.py` (values a script computes and reports but never applies) and `output_value_gaps.py` (numbers written under one key name, orders of magnitude apart). |
 | `researcher/` | Researcher step execution: report writer → `step_evaluator` → `claim_auditor`. |
 | `deep_research/` | Orchestrator: run each step, optionally re-plan the tail, checkpoint. |
 | `vlm/` | Multimodal grounding — image discovery/encoding (`images.py`) and the `image_reviewer` node (`reviewer.py`). No graph of its own. |
@@ -234,6 +234,29 @@ most 220 characters with at most 4 paths of 100 characters (the rest counted), s
 newest 12 entries, and the prompt shows the newest 6 within 2000 characters, dropping the
 oldest first and saying how many are not shown. A step no check has spoken on has no such
 state key and its prompt is unchanged. `StepVerdict` is unchanged.
+
+Two more no-model reads give the step evaluator facts about the attempt it is judging. They are
+never sent to the engineer and refuse no attempt: the verdict stays the evaluator's.
+
+| Module | What it reads | Section of the prompt |
+| --- | --- | --- |
+| `unapplied_values.py` | the whole script, with `ast`: arithmetic on named numeric constants that is only printed, formatted into text or stored under a key nothing reads back, while those constants enter no other computation | `FACTS FROM A STATIC READ OF THE SCRIPT`, after the executed code |
+| `output_value_gaps.py` | the JSON files the attempt wrote: numbers stored under one key name in different branches of a file that differ by more than a factor 1000 | `NUMBERS IN THE FILES THIS ATTEMPT WROTE`, after the file listings |
+
+They serve two data-integrity rules of the evaluator's template. *Stated formula not applied*:
+where the script, its comments, its output or its saved metadata state the formula behind a
+reported number, every stated factor must enter the computation of that number. *Stated
+magnitude or relation contradicted*: where the sub-task or the script states an expected order
+of magnitude or a relation between outputs, the printed numbers are compared with it. The case
+they answer: a script stated its formula in a saved entry, computed one of its factors, printed
+it and never multiplied the result by it; the step that assembled the run's answer then wrote
+two estimates of one quantity eleven orders of magnitude apart; every verdict was "fulfilled".
+There is no node that assembles a run's answer (the step that writes the final file is an
+ordinary engineer step), so the comparison of branches is made for every engineer step on the
+files it wrote. Both reads are conservative (a value derived from data is never a candidate; a
+number under a bin label or a statistic key is not compared by that key), bounded, and written to
+`logs/step_N_evaluator_facts.json` when they find something. A script or a file with no finding
+leaves the prompt as it was.
 
 Execution has two backends behind the same `executor` node: a local subprocess (own process group,
 `cwd = work_dir`, so relative `data/<f>` writes land in `{work_dir}/data/`), and a remote guest

@@ -455,6 +455,10 @@ def _cut_off_code_block(raw: str) -> int:
 #   {work_dir}/logs/step_{N}_execution_verdict.json   ← did the code RUN cleanly
 #   {work_dir}/logs/step_{N}_data_manifest.json       ← which files the latest attempt
 #                                                       wrote, and the stdout path checks
+#   {work_dir}/logs/step_{N}_evaluator_facts.json     ← what the no-model reads of the
+#                                                       latest attempt's script and JSON
+#                                                       outputs told the step evaluator
+#                                                       (absent when they found nothing)
 #
 # On failure the evaluator demotes `step_{N}.{py,log}` → `step_{N}_failure_{I}.*`,
 # freeing the canonical name for the next attempt's overwrite. The manifest records
@@ -1212,6 +1216,42 @@ def deterministic_execution_verdict(state: DebugState) -> ExecutionVerdict:
 # ── step_evaluator ──────────────────────────────────────────────────────
 
 
+def _evaluator_facts(state: DebugState) -> tuple:
+    """`(script findings, output value findings)` for the step evaluator's prompt: what a
+    static read of this attempt's script and a read of the JSON files it wrote found, with
+    no model. Written to `logs/step_N_evaluator_facts.json` when there is any (the file of
+    an earlier attempt is removed when there is none). Never raises; `([], [])` on any
+    failure, so the prompt is then what it was."""
+    try:
+        from cmbagent_lg.self_debug.output_value_gaps import scan_outputs
+        from cmbagent_lg.self_debug.unapplied_values import find_unapplied
+
+        code = getattr(state.get("current_code"), "python_code", None)
+        script = find_unapplied(code)
+        values = scan_outputs(state.get("work_dir"), state.get("data_manifest"))
+        n, attempt = state.get("step_number", 1), state.get("attempts", 0)
+        logs = _logs_dir(state)
+        if logs is not None:
+            record = logs / f"step_{n}_evaluator_facts.json"
+            if script or values:
+                record.write_text(json.dumps(
+                    {"step_number": n, "attempt": attempt, "unapplied_values": script,
+                     "output_value_gaps": values}, indent=2))
+            elif record.exists():
+                record.unlink()
+        if script or values:
+            print(f"[step_evaluator] step {n} attempt {attempt}: {len(script)} expression(s) "
+                  f"printed or saved whose constants enter no other computation, "
+                  f"{len(values)} gap(s) between numbers stored under one key name; shown "
+                  f"to the evaluator as facts", file=sys.stderr, flush=True)
+        return script, values
+    except Exception as e:  # noqa: BLE001: a note for the evaluator must never cost the verdict
+        print(f"[step_evaluator] facts for the evaluator not computed (non-fatal): {e}",
+              file=sys.stderr, flush=True)
+        return [], []
+
+
+
 @timed_node("step_evaluator")
 def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     """Did the run ACHIEVE the sub-task's goal? Runs only after the code is
@@ -1220,12 +1260,17 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
     contents). It is also shown what the deterministic checks told the engineer on this
     step since its last verdict (`check_messages`), so a script that changed because a
     check asked for it is not a mystery, and a check whose instruction contradicts the
-    sub-task can be named in the feedback.
+    sub-task can be named in the feedback. Two more sets of facts no model wrote go into
+    its prompt, neither of which refuses an attempt: the expressions the script prints
+    or saves whose constants enter no other computation (`unapplied_values`), and the
+    numbers stored under one key name in different branches of a JSON file the attempt
+    wrote that are more than a factor 1000 apart (`output_value_gaps`).
     """
     ctx = runtime.context
     step = state["step"]
     prior_feedback = state.get("step_feedback_history", [])
     _code_obj = state.get("current_code")
+    script_findings, value_findings = _evaluator_facts(state)
     system = step_evaluator_instructions(
         ctx,
         step,
@@ -1243,6 +1288,8 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
         # verdict on the step. None or [] renders nothing.
         deterministic_messages=state.get(_checks.MESSAGES_KEY),
         deterministic_messages_dropped=state.get(_checks.DROPPED_KEY) or 0,
+        script_findings=script_findings,
+        output_value_findings=value_findings,
     )
     user = (
         "Judge whether the step goal was achieved and emit a verdict. "
