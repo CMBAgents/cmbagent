@@ -2,7 +2,7 @@
 
 `StepVerdict.infeasible_requirements` ends a step on an assertion about the environment
 or the data. The bug the channel exists to fix was an evaluator getting exactly such an
-assertion wrong — it demanded `sksurv.linear_model.FineGrayPHSurvivalAnalysis`, which
+assertion wrong — it demanded a class of a third-party fitting library which
 exists in no installed release, and refused the engineer's correct substitution eight
 times. Trusting the same agent's claim that something does NOT exist reproduces the bug
 with the sign flipped, and hands any model a universal bypass: echo every unmet
@@ -17,7 +17,7 @@ allowed, marked, and counted against a per-plan budget).
 
 These tests resolve REAL symbols from the installed environment rather than mocks, so
 they prove the resolver is wired to reality: `scipy.optimize.curve_fit` exists,
-`scipy.optimize.no_such_fine_gray_thing` does not.
+`scipy.optimize.no_such_method_a_thing` does not.
 
 Run:
     python tests/test_infeasibility_verification.py
@@ -52,9 +52,9 @@ from cmbagent_lg.self_debug.schemas import (
 # Real names in the installed environment. `curve_fit` is there; the other is not, and
 # is spelled so that it never will be.
 PRESENT = "scipy.optimize.curve_fit"
-ABSENT = "scipy.optimize.no_such_fine_gray_thing"
+ABSENT = "scipy.optimize.no_such_method_a_thing"
 
-BULLET = "Fit a Fine-Gray competing-risks regression for the subdistribution hazard."
+BULLET = "Fit a method-A weighted regression for the adjusted effect size."
 
 
 def _rt(ctx):
@@ -62,7 +62,7 @@ def _rt(ctx):
 
 
 def _step(*bullets):
-    return Step(sub_task="model recurrence risk", sub_task_agent="engineer",
+    return Step(sub_task="model the outcome", sub_task_agent="engineer",
                 bullet_points=list(bullets) or [BULLET])
 
 
@@ -74,7 +74,7 @@ def _verdict(justification, unmet=(BULLET,), declared=(BULLET,)):
 
 
 def _run(**kw):
-    st = {"data_manifest": [], "execution_stdout": "fitted a cause-specific Cox model\n"}
+    st = {"data_manifest": [], "execution_stdout": "fitted a method-B model\n"}
     st.update(kw)
     return st
 
@@ -91,11 +91,11 @@ def test_the_resolver_answers_from_the_installed_environment():
 
 def test_candidate_extraction_is_conservative():
     # A filename is not a symbol, and neither is a bare word or a version string.
-    assert candidate_symbols("see data/cohort.parquet and step_5.py, version 0.28.0") == []
-    assert candidate_symbols("no Fine-Gray anywhere") == []
+    assert candidate_symbols("see data/results.parquet and step_5.py, version 0.28.0") == []
+    assert candidate_symbols("no method-A anywhere") == []
     # An UNINSTALLED package yields no candidate: a missing package can be installed, so
     # it must never read as a verified environment absence.
-    assert candidate_symbols("sksurv.linear_model.FineGrayPHSurvivalAnalysis") == []
+    assert candidate_symbols("pkg_zz_absent.linear_model.MethodARegression") == []
     # A real dotted name does.
     assert candidate_symbols(f"`{PRESENT}` exists") == [PRESENT]
 
@@ -105,7 +105,7 @@ def test_candidate_extraction_is_conservative():
 
 def test_a_genuinely_absent_symbol_is_verified_and_passes():
     v = _verdict(f"No installed package implements it: {ABSENT} does not exist. "
-                 f"A cause-specific Cox model was fitted instead.")
+                 f"A method-B model was fitted instead.")
     step, run = _step(), _run()
     audit = audit_declaration(v, step, run)
     assert audit["status"] == "verified_absent"
@@ -130,7 +130,7 @@ def test_a_symbol_that_really_exists_refutes_the_claim():
 
 
 def test_an_unresolvable_prose_claim_is_allowed_but_marked():
-    v = _verdict("the cohort has no samples with both methylation and treatment "
+    v = _verdict("the table has no records with both measurement A and measurement B "
                  "recorded, so the comparison cannot be made")
     step, run = _step(), _run()
     audit = audit_declaration(v, step, run)
@@ -151,13 +151,13 @@ def test_no_claim_means_no_audit_and_no_record():
 def test_an_artifact_the_attempt_wrote_refutes_the_bullet_that_declared_it():
     """`declared_output_paths` in reverse: a bullet whose deliverable is on disk cannot
     be unmet, let alone impossible."""
-    bullet = "Save the fold-specific hazard ratios to data/loocv_results.parquet."
+    bullet = "Save the fold-specific effect sizes to data/fold_results.parquet."
     v = _verdict("the data is too sparse", unmet=(bullet,), declared=(bullet,))
     step = _step(bullet)
-    run = _run(data_manifest=[{"path": "data/loocv_results.parquet", "bytes": 4032}])
+    run = _run(data_manifest=[{"path": "data/fold_results.parquet", "bytes": 4032}])
     audit = audit_declaration(v, step, run)
     assert audit["status"] == "refuted" and audit["reason"] == "artifact_written"
-    assert audit["artifact"] == "data/loocv_results.parquet"
+    assert audit["artifact"] == "data/fold_results.parquet"
     assert infeasible_substitutions(v, step, {**run, "infeasibility_check": audit}) == []
 
     # The same bullet with nothing written is not refuted on this ground.
@@ -180,7 +180,7 @@ def test_the_engineer_is_told_what_contradicted_the_claim(tmp_path, monkeypatch)
     step = _step()
     state = {
         "step": step, "step_number": 1, "attempts": 1, "work_dir": str(tmp_path),
-        "execution_stdout": "fitted a Cox model\n", "data_manifest": [],
+        "execution_stdout": "fitted a model\n", "data_manifest": [],
         "current_code": EngineerResponse(python_code="print(1)", code_explanation="x"),
     }
     out = sd_nodes.step_evaluator(state, _rt(PlanContext(main_task="t", max_n_attempts=3)))
@@ -276,9 +276,9 @@ def test_a_model_declaring_everything_infeasible_halts_the_plan(monkeypatch, tmp
 def test_a_short_fragment_cannot_stand_for_a_long_requirement():
     """`_MIN_INFEASIBLE_OVERLAP` guards the containment rule; the audit then guards the
     claim itself. Both have to hold for a substitution to land."""
-    long_bullet = ("Fit a Fine-Gray competing-risks regression for the subdistribution "
-                   "hazard of recurrence, adjusting for age, grade and tumour size.")
-    for fragment in ("regression", "the data", "Fine-Gray", "hazard"):
+    long_bullet = ("Fit a method-A weighted regression for the adjusted effect size "
+                   "of the outcome, adjusting for the covariates x1, x2 and x3.")
+    for fragment in ("regression", "the data", "method-A", "effect size"):
         v = StepVerdict(fulfilled=False, unmet_requirements=[long_bullet],
                         infeasible_requirements=[fragment],
                         infeasible_justification=f"no {ABSENT}")

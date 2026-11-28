@@ -1,11 +1,11 @@
 """A negative result completes the step.
 
-metabric Project1/Iteration2 step 5 had the bullet "The Love plot must demonstrate that
-post-weighting SMDs are below 0.1". The engineer fitted the IPTW model correctly and
-measured the balance: 17 of 20 SMDs fell below 0.1, and TMB_NONSYNONYMOUS (0.2518),
-GRADE (0.1036) and AGE_AT_DIAGNOSIS (0.1034) did not. The step evaluator refused that
+Step 5 of one benchmark-fleet project had the bullet "The balance plot must demonstrate
+that all post-weighting differences are below 0.1". The engineer fitted the weighting model
+correctly and measured the balance: 17 of 20 differences fell below 0.1, and COL_A (0.2518),
+COL_B (0.1036) and COL_C (0.1034) did not. The step evaluator refused that
 eight times, because the bullet reads as a demand for a NUMBER rather than for a
-measurement — and no propensity model can be ordered to produce a prescribed value. The
+measurement — and no weighting model can be ordered to produce a prescribed value. The
 step burned its whole budget and halted the project over a correct analysis.
 
 The rule renders into every engineer step-evaluator prompt: a sub-task can require work
@@ -32,11 +32,11 @@ from cmbagent_lg.self_debug.prompts import STEP_EVALUATOR_YAML, step_evaluator_i
 
 def _prompt(agent="engineer", **ctx_kw):
     ctx = PlanContext(main_task="t", **ctx_kw)
-    step = Step(sub_task="assess covariate balance after IPTW", sub_task_agent=agent,
-                bullet_points=["The Love plot must demonstrate that post-weighting "
-                               "SMDs are below 0.1."])
+    step = Step(sub_task="assess covariate balance after weighting", sub_task_agent=agent,
+                bullet_points=["The balance plot must demonstrate that all post-weighting "
+                               "differences are below 0.1."])
     return step_evaluator_instructions(
-        ctx, step, stdout="TMB_NONSYNONYMOUS 0.2518\n", data_manifest=[],
+        ctx, step, stdout="COL_A 0.2518\n", data_manifest=[],
         step_feedback_history=[])
 
 

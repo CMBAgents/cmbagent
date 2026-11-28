@@ -49,7 +49,7 @@ class Base:
 
 
 class Acc(ctypes.Structure):
-    _fields_ = [("boost", ctypes.c_double), ("lboost", ctypes.c_double)]
+    _fields_ = [("scale", ctypes.c_double), ("lscale", ctypes.c_double)]
 
 
 class Holder(ctypes.Structure):
@@ -73,7 +73,7 @@ class Params(Base):
     def __init__(self):
         self.flag = False
 
-    def set_x(self, a=1, b=2, neutrino_count=3):
+    def set_x(self, a=1, b=2, widget_count=3):
         """Set x from a and b."""
         return a + b
 
@@ -82,7 +82,7 @@ class Params(Base):
         """A read-only value."""
         return 1.5
 
-    f_AddNeutrino = _wrap(_FN)
+    f_AddWidget = _wrap(_FN)
 
     def opts(self, a=1, **kw):
         return a
@@ -100,9 +100,9 @@ def need(a, z):
     return a + z
 
 
-def set_c(mnu=0.06):
+def set_c(tol=0.06):
     """Store a real number."""
-    return ctypes.c_double(mnu)
+    return ctypes.c_double(tol)
 
 
 def configure(cp=None, **params):
@@ -111,10 +111,10 @@ def configure(cp=None, **params):
     The wrapped functions are :meth:`.Params.set_x` and :func:`.set_c`.
     """
     for k in params:
-        if k not in ("a", "b", "mnu"):
+        if k not in ("a", "b", "tol"):
             raise FxUnknownArgumentError(f"Unrecognized parameter: {k}")
-    if "mnu" in params:
-        set_c(mnu=params["mnu"])
+    if "tol" in params:
+        set_c(tol=params["tol"])
     return Params()
 
 
@@ -138,13 +138,13 @@ class Params:
 
 @pytest.fixture()
 def lib(tmp_path, monkeypatch):
-    """`apil_fx` (plus `apil_fx.mass_function`, a submodule `__init__` never imports, and an
+    """`apil_fx` (plus `apil_fx.rate_table`, a submodule `__init__` never imports, and an
     unrelated `apil_other` with a same-named class) under `<tmp>/site-packages`, importable here
     and in the subprocess that runs each script."""
     site = tmp_path / "site-packages"
     (site / PKG).mkdir(parents=True)
     (site / PKG / "__init__.py").write_text(textwrap.dedent(PKG_INIT))
-    (site / PKG / "mass_function.py").write_text("def massFunction(m):\n    return m\n")
+    (site / PKG / "rate_table.py").write_text("def rateTable(m):\n    return m\n")
     # A class the package does not export at top level; only its factory returns one.
     (site / PKG / "_impl.py").write_text("class Hidden:\n    def run(self, a=1, b=2):\n"
                                          "        return a\n")
@@ -219,8 +219,8 @@ def test_method_kwarg_error_on_an_untyped_receiver_gets_the_signature(lib):
                           "p.set_x(c=3)\n")
     assert "Params.set_x() got an unexpected keyword argument 'c'" in err
     rep = _retry(lib, code, err)
-    assert rep and "CALLABLE apil_fx.Params.set_x(a=1, b=2, neutrino_count=3)" in rep, rep
-    assert "INVALID: 'c'" in rep and "VALID PARAMETER NAMES (3): a, b, neutrino_count" in rep
+    assert rep and "CALLABLE apil_fx.Params.set_x(a=1, b=2, widget_count=3)" in rep, rep
+    assert "INVALID: 'c'" in rep and "VALID PARAMETER NAMES (3): a, b, widget_count" in rep
 
 
 def test_method_error_resolution_must_agree_with_the_message(lib):
@@ -283,26 +283,26 @@ def test_calling_a_property_value(lib):
 
 
 def test_ctypes_arity_is_checked_against_argtypes(lib):
-    code, err = _run(lib, "import apil_fx\np = apil_fx.make()\np.f_AddNeutrino(1)\n")
+    code, err = _run(lib, "import apil_fx\np = apil_fx.make()\np.f_AddWidget(1)\n")
     assert "this function takes at least 3 arguments (2 given)" in err
     rep = _retry(lib, code, err)
     assert rep and "takes exactly 3 arguments" in rep and "c_void_p, c_int, c_int" in rep, rep
     # The method with the related parameter name is named.
-    assert "set_x: neutrino_count=3" in rep
+    assert "set_x: widget_count=3" in rep
     # A count that disagrees with the wrapper's argtypes: silent.
     tb = err.replace("at least 3 arguments", "at least 5 arguments")
     assert _retry(lib, code, tb) is None
 
 
 def test_unknown_argument_from_a_forwarder(lib):
-    code, err = _run(lib, "import apil_fx\ncp = apil_fx.configure(\n    a=1,\n    neutrino_cnt=3,\n)\n")
-    assert "FxUnknownArgumentError: Unrecognized parameter: neutrino_cnt" in err
+    code, err = _run(lib, "import apil_fx\ncp = apil_fx.configure(\n    a=1,\n    widget_cnt=3,\n)\n")
+    assert "FxUnknownArgumentError: Unrecognized parameter: widget_cnt" in err
     rep = _retry(lib, code, err)
-    assert rep and "UNKNOWN PARAMETER: 'neutrino_cnt'" in rep, rep
-    assert "apil_fx.Params.set_x: a, b, neutrino_count" in rep
-    assert "CLOSEST ACCEPTED PARAMETER NAMES: neutrino_count" in rep
+    assert rep and "UNKNOWN PARAMETER: 'widget_cnt'" in rep, rep
+    assert "apil_fx.Params.set_x: a, b, widget_count" in rep
+    assert "CLOSEST ACCEPTED PARAMETER NAMES: widget_count" in rep
     # The call on the line never passed the keyword (no literal, no **): silent.
-    tb = err.replace("neutrino_cnt", "other_name")
+    tb = err.replace("widget_cnt", "other_name")
     assert _retry(lib, code, tb) is None
 
 
@@ -312,20 +312,20 @@ def test_wrong_value_type_inside_the_library(lib):
     rep = _retry(lib, code, err)
     assert rep and "WRONG VALUE TYPE: Acc (class apil_fx.Acc) is required" in rep, rep
     assert "Holder.Acc holds an Acc instance — the failing call passes 'Acc='" in rep
-    assert "Acc MEMBERS (2): boost, lboost" in rep
+    assert "Acc MEMBERS (2): scale, lscale" in rep
 
-    code, err = _run(lib, "import apil_fx\ncp = apil_fx.configure(a=1, mnu=[0.1])\n")
+    code, err = _run(lib, "import apil_fx\ncp = apil_fx.configure(a=1, tol=[0.1])\n")
     assert "must be real number, not list" in err
     rep = _retry(lib, code, err)
-    assert rep and "RAISED INSIDE: apil_fx.set_c(mnu=0.06)" in rep, rep
-    assert "set_c (default shown): mnu=0.06" in rep
+    assert rep and "RAISED INSIDE: apil_fx.set_c(tol=0.06)" in rep, rep
+    assert "set_c (default shown): tol=0.06" in rep
 
 
 def test_missing_submodule_lists_the_package_submodules(lib):
-    code, err = _run(lib, "import apil_fx.massfunctions\n")
+    code, err = _run(lib, "import apil_fx.ratetables\n")
     rep = _retry(lib, code, err)
-    assert rep and "mass_function  (submodule: import apil_fx.mass_function)" in rep, rep
-    assert "SUBMODULES OF apil_fx (1): mass_function" in rep
+    assert rep and "rate_table  (submodule: import apil_fx.rate_table)" in rep, rep
+    assert "SUBMODULES OF apil_fx (1): rate_table" in rep
 
 
 def test_new_shapes_classify(lib):
@@ -340,8 +340,8 @@ def test_new_shapes_classify(lib):
     assert ai.classify_api_error("TypeError: must be real number, not list\n") == (
         "value_type", "real number", "list")
     assert ai.classify_api_error(
-        "pkg.base.PkgUnknownArgumentError: Unrecognized parameter: n_eff\n") == (
-        "unknown_argument", "PkgUnknownArgumentError", "n_eff")
+        "pkg.base.PkgUnknownArgumentError: Unrecognized parameter: n_iter\n") == (
+        "unknown_argument", "PkgUnknownArgumentError", "n_iter")
     assert ai.classify_api_error(
         "TypeError: f() missing 2 required positional arguments: 'a' and 'b'\n") == ("signature", "f", "")
     # Free text that merely mentions an unknown parameter is not an exception line.

@@ -1,6 +1,6 @@
 """The false-positive, robustness and generality guards added to the API pre-flight after the
 fleet review — every shape here is a script that RUNS in a real environment and must therefore
-stay silent, or a hazard the check must never create (executing engineer code, poisoning the
+stay silent, or a harm the check must never cause (executing engineer code, poisoning the
 observed-absence store), or the extension seam a deployment uses instead of editing core.
 
 All shapes reuse the synthetic `apipf_fixture` library from `test_api_preflight.py`; the two
@@ -39,7 +39,7 @@ FIXTURE_EXTRA = """
 __version__ = "1.0"
 
 class Estimator:
-    def __init__(self, func=None, metric="euclid"):
+    def __init__(self, func=None, metric="euclidean"):
         self.func = func
         self.metric = metric
     def fit(self):

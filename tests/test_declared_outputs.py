@@ -2,7 +2,7 @@
 bounced from the filesystem, not from an evaluator.
 
 Nothing used to check, once the subprocess returned, that the artifacts the sub-task
-named by path were actually written. A `data/cohort.parquet` that never appeared was
+named by path were actually written. A `data/results.parquet` that never appeared was
 discovered by `step_evaluator` — i.e. after the execution verdict AND the step verdict
 had both been paid for — and the engineer then heard it from a model instead of from
 `os.path.isfile`.
@@ -15,8 +15,8 @@ bounds the bounce for free.
 
 Presence is judged from the attempt's `data_manifest` (the executor's recursive
 baseline diff of the run directory),
-NOT from `Path.exists()`. metabric Project3/Iteration1 step 5 is why: a stale
-`data/loocv_results.parquet` from an earlier run was sitting in `data/`, so an existence
+NOT from `Path.exists()`. Step 5 of one project of a benchmark fleet is why: a stale
+`data/fold_results.parquet` from an earlier run was sitting in `data/`, so an existence
 check would have waved through all eight attempts that never wrote it, and a later step
 would have read the wrong numbers out of the stale file.
 
@@ -92,23 +92,23 @@ def _assert_pass_through(out):
 
 @pytest.mark.parametrize("step,expected", [
     # The ordinary shapes.
-    (_step("clean the cohort", "save the result to data/cohort.parquet"),
-     ["data/cohort.parquet"]),
-    (_step("write data/summary.csv with one row per patient"), ["data/summary.csv"]),
+    (_step("clean the records", "save the result to data/results.parquet"),
+     ["data/results.parquet"]),
+    (_step("write data/summary.csv with one row per record"), ["data/summary.csv"]),
     (_step("fit the model", "store the coefficients in `data/coefs.json`",
-           "produce data/km_curve.png"),
-     ["data/coefs.json", "data/km_curve.png"]),
+           "produce data/curve.png"),
+     ["data/coefs.json", "data/curve.png"]),
     (_step("export the table", "export to ./data/table.csv"), ["data/table.csv"]),
-    (_step("plot it", "savefig to data/plots/km.png"), ["data/plots/km.png"]),
+    (_step("plot it", "savefig to data/plots/fig.png"), ["data/plots/fig.png"]),
     # An INPUT is not an output: the nearest preceding verb reads it.
-    (_step("summarise the cohort", "load data/cohort.parquet and print its shape"), []),
+    (_step("summarise the records", "load data/results.parquet and print its shape"), []),
     (_step("fit a model", "read the provided data/raw.csv"), []),
-    (_step("use the file in data/cohort.csv"), []),
+    (_step("use the file in data/table.csv"), []),
     # Both in one bullet: only the saved one is a declaration.
     (_step("clean it", "load data/raw.csv, then write the cleaned frame to data/clean.csv"),
      ["data/clean.csv"]),
     # A path with no verb at all commits to nothing.
-    (_step("have a look at data/cohort.csv"), []),
+    (_step("have a look at data/table.csv"), []),
     # Placeholders and globs never parse.
     (_step("save each fold to data/{fold}.csv"), []),
     (_step("save the figures to data/*.png"), []),
@@ -130,16 +130,16 @@ def test_declared_output_paths(step, expected):
 
 
 def test_missing_declared_outputs(tmp_path):
-    step = _step("clean it", "save the cleaned cohort to data/cohort.parquet")
+    step = _step("clean it", "save the cleaned records to data/results.parquet")
     # Written by THIS attempt → present. By path, or by basename alone.
     assert missing_declared_outputs(
-        step, str(tmp_path), [{"path": "data/cohort.parquet", "bytes": 3}]) == []
+        step, str(tmp_path), [{"path": "data/results.parquet", "bytes": 3}]) == []
     assert missing_declared_outputs(
-        step, str(tmp_path), [{"path": "cohort.parquet", "bytes": 3}]) == []
+        step, str(tmp_path), [{"path": "results.parquet", "bytes": 3}]) == []
     # Not in the manifest → missing, even with the file sitting on disk.
     (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "cohort.parquet").write_text("stale")
-    assert missing_declared_outputs(step, str(tmp_path), []) == ["data/cohort.parquet"]
+    (tmp_path / "data" / "results.parquet").write_text("stale")
+    assert missing_declared_outputs(step, str(tmp_path), []) == ["data/results.parquet"]
     # No workspace, or no manifest to read → never bounce blind.
     assert missing_declared_outputs(step, None, []) == []
     assert missing_declared_outputs(step, str(tmp_path), None) == []
@@ -148,25 +148,25 @@ def test_missing_declared_outputs(tmp_path):
 
 
 def test_a_stale_file_from_an_earlier_run_does_not_count(tmp_path):
-    """The metabric shape (Project3/Iteration1 step 5): the declared parquet IS on
+    """The benchmark-fleet shape (one project, step 5): the declared parquet IS on
     disk, left by an earlier run, and the attempt's manifest is empty because this
     attempt wrote nothing. An existence check passes it; the manifest does not."""
     ctx = PlanContext(main_task="t")
     step = _step("assess stability",
-                 "Save fold-specific hazard ratios, confidence intervals, and "
-                 "meta-analytic summary statistics to data/loocv_results.parquet.")
+                 "Save fold-specific effect sizes, confidence intervals, and "
+                 "pooled summary statistics to data/fold_results.parquet.")
     (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "loocv_results.parquet").write_text("stale from run 1")
-    assert declared_output_paths(step) == ["data/loocv_results.parquet"]
+    (tmp_path / "data" / "fold_results.parquet").write_text("stale from run 1")
+    assert declared_output_paths(step) == ["data/fold_results.parquet"]
     out = output_postcondition(_clean_state(step, tmp_path, data_manifest=[]), _rt(ctx))
     assert out["output_postcondition_rejected"] == "missing_output"
-    assert "data/loocv_results.parquet" in out["execution_stderr"]
+    assert "data/fold_results.parquet" in out["execution_stderr"]
     assert "stale" in out["execution_stderr"], \
         "the message must say a leftover copy does not count"
     # The same attempt, having actually written it, passes.
     _assert_pass_through(output_postcondition(
         _clean_state(step, tmp_path,
-                     data_manifest=[{"path": "data/loocv_results.parquet", "bytes": 9}]),
+                     data_manifest=[{"path": "data/fold_results.parquet", "bytes": 9}]),
         _rt(ctx)))
 
 
@@ -175,14 +175,14 @@ def test_a_nested_declared_path_is_judged_from_the_manifest(tmp_path):
     other: a stale copy on disk does not pass (the old existence fallback let it), and
     the attempt that wrote it passes."""
     ctx = PlanContext(main_task="t")
-    step = _step("plot it", "save the figure to data/plots/km.png")
+    step = _step("plot it", "save the figure to data/plots/fig.png")
     (tmp_path / "data" / "plots").mkdir(parents=True)
-    (tmp_path / "data" / "plots" / "km.png").write_text("stale")
+    (tmp_path / "data" / "plots" / "fig.png").write_text("stale")
     out = output_postcondition(_clean_state(step, tmp_path, data_manifest=[]), _rt(ctx))
     assert out["output_postcondition_rejected"] == "missing_output"
     _assert_pass_through(output_postcondition(
         _clean_state(step, tmp_path,
-                     data_manifest=[{"path": "data/plots/km.png", "bytes": 5}]),
+                     data_manifest=[{"path": "data/plots/fig.png", "bytes": 5}]),
         _rt(ctx)))
 
 
@@ -197,8 +197,8 @@ def test_an_incomplete_manifest_falls_back_to_mtime_not_existence(tmp_path, monk
 
     monkeypatch.setattr(am, "MTIME_SLACK_NS", 0)
     ctx = PlanContext(main_task="t")
-    step = _step("plot it", "save the figure to data/plots/km.png")
-    target = tmp_path / "data" / "plots" / "km.png"
+    step = _step("plot it", "save the figure to data/plots/fig.png")
+    target = tmp_path / "data" / "plots" / "fig.png"
     target.parent.mkdir(parents=True)
     target.write_text("x")
     old = time.time() - 3600
@@ -220,14 +220,14 @@ def test_an_incomplete_manifest_falls_back_to_mtime_not_existence(tmp_path, monk
 
 def test_clean_run_without_the_declared_file_is_bounced(tmp_path):
     ctx = PlanContext(main_task="t")
-    step = _step("clean the cohort", "save the cleaned cohort to data/cohort.parquet")
+    step = _step("clean the records", "save the cleaned records to data/results.parquet")
     st = _clean_state(step, tmp_path, execution_stderr="some warning\n")
     out = output_postcondition(st, _rt(ctx))
 
     assert out["output_postcondition_rejected"] == "missing_output"
     assert out["execution_returncode"] == 1, "must read as a failed attempt downstream"
     err = out["execution_stderr"]
-    assert "data/cohort.parquet" in err, err          # names the missing path
+    assert "data/results.parquet" in err, err          # names the missing path
     assert "some warning" in err, "the real stderr must survive"
     assert POSTCONDITION_MARKER in err
     # stdout is never touched: the script really did print what it printed.
@@ -236,11 +236,11 @@ def test_clean_run_without_the_declared_file_is_bounced(tmp_path):
 
 def test_the_attempt_having_written_it_is_a_no_op(tmp_path):
     ctx = PlanContext(main_task="t")
-    step = _step("clean the cohort", "save the cleaned cohort to data/cohort.parquet")
+    step = _step("clean the records", "save the cleaned records to data/results.parquet")
     (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "cohort.parquet").write_text("x")
+    (tmp_path / "data" / "results.parquet").write_text("x")
     st = _clean_state(step, tmp_path,
-                      data_manifest=[{"path": "data/cohort.parquet", "bytes": 1}])
+                      data_manifest=[{"path": "data/results.parquet", "bytes": 1}])
     _assert_pass_through(output_postcondition(st, _rt(ctx)))
 
 
@@ -248,7 +248,7 @@ def test_a_missing_input_is_not_this_checks_business(tmp_path):
     """Bouncing an absent INPUT here would pressure the engineer into inventing one —
     that is the `safe_loading` layer's terminal verdict, not a retry hint."""
     ctx = PlanContext(main_task="t")
-    step = _step("summarise the cohort", "load data/cohort.parquet and print its shape")
+    step = _step("summarise the records", "load data/results.parquet and print its shape")
     _assert_pass_through(output_postcondition(_clean_state(step, tmp_path), _rt(ctx)))
 
 
@@ -256,7 +256,7 @@ def test_a_crashed_run_is_left_alone(tmp_path):
     """After a traceback the missing file is already explained; a second reason on top
     of it would only muddy the retry."""
     ctx = PlanContext(main_task="t")
-    step = _step("clean it", "save the result to data/cohort.parquet")
+    step = _step("clean it", "save the result to data/results.parquet")
     st = _clean_state(step, tmp_path, execution_returncode=1,
                       execution_stderr="ValueError: boom\n")
     _assert_pass_through(output_postcondition(st, _rt(ctx)))
@@ -265,7 +265,7 @@ def test_a_crashed_run_is_left_alone(tmp_path):
 
 
 def test_flag_off_and_remote_mode_disable_the_check(tmp_path, monkeypatch):
-    step = _step("clean it", "save the result to data/cohort.parquet")
+    step = _step("clean it", "save the result to data/results.parquet")
     off = PlanContext(main_task="t", check_declared_outputs=False)
     _assert_pass_through(output_postcondition(_clean_state(step, tmp_path), _rt(off)))
     # Remote: the data lives guest-side, so engine-side absence proves nothing.
@@ -277,12 +277,12 @@ def test_flag_off_and_remote_mode_disable_the_check(tmp_path, monkeypatch):
 def test_a_rejection_never_leaks_into_the_next_attempt(tmp_path):
     """The node writes the key on EVERY pass, so attempt N+1 starts clean."""
     ctx = PlanContext(main_task="t")
-    step = _step("clean it", "save the result to data/cohort.parquet")
+    step = _step("clean it", "save the result to data/results.parquet")
     st = _clean_state(step, tmp_path)
     st.update(output_postcondition(st, _rt(ctx)))
     assert st["output_postcondition_rejected"] == "missing_output"
     st.update(_clean_state(step, tmp_path, attempts=2,
-                           data_manifest=[{"path": "data/cohort.parquet", "bytes": 1}]))
+                           data_manifest=[{"path": "data/results.parquet", "bytes": 1}]))
     st.update(output_postcondition(st, _rt(ctx)))
     assert st["output_postcondition_rejected"] is None
 
@@ -335,7 +335,7 @@ def test_the_node_writes_the_verdict_the_code_gate_would_have(tmp_path):
     """It is a `stat()` call, so no model is asked to confirm it. `failure_kind` must
     stay `other`, or `escalation` would try to install a package for it."""
     ctx = PlanContext(main_task="t")
-    step = _step("clean it", "save the result to data/cohort.parquet")
+    step = _step("clean it", "save the result to data/results.parquet")
     codebase = tmp_path / "codebase"
     codebase.mkdir(parents=True)
     (codebase / "step_1.py").write_text("print(1)\n")
@@ -344,8 +344,8 @@ def test_the_node_writes_the_verdict_the_code_gate_would_have(tmp_path):
 
     verdict = out["current_execution_verdict"]
     assert verdict.status == "failure" and verdict.failure_kind == "other"
-    assert "data/cohort.parquet" in verdict.error_summary
-    assert "data/cohort.parquet" in verdict.fix_suggestion
+    assert "data/results.parquet" in verdict.error_summary
+    assert "data/results.parquet" in verdict.fix_suggestion
     assert len(out["error_history"]) == 1
     # The canonical names are freed for the next attempt, artifacts kept.
     assert (codebase / "step_1_failure_1.py").exists()
@@ -368,8 +368,8 @@ import pandas as pd
 if __name__ == "__main__":
     os.makedirs("data", exist_ok=True)
     df = pd.DataFrame({"a": [1, 2, 3]})
-    df.to_csv("data/cohort.csv", index=False)
-    print("rows:", len(df), "saved data/cohort.csv")
+    df.to_csv("data/table.csv", index=False)
+    print("rows:", len(df), "saved data/table.csv")
 """
 
 
@@ -439,7 +439,7 @@ def test_the_graph_retries_and_the_second_attempt_passes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sd_nodes.subprocess, "Popen", _counting_popen)
 
-    step = _step("build the cohort", "save the cohort to data/cohort.csv")
+    step = _step("build the table", "save the table to data/table.csv")
     ctx = PlanContext(main_task="t", enable_preflight=False, enable_intent_gate=False,
                       vlm_enabled=False, max_n_attempts=3)
     out = graph.invoke({"step": step, "step_number": 1, "work_dir": str(tmp_path)},
@@ -453,17 +453,17 @@ def test_the_graph_retries_and_the_second_attempt_passes(tmp_path, monkeypatch):
     assert POSTCONDITION_MARKER not in critic.outcomes[0]
     assert critic.step_verdict_calls == 1, "only the passing attempt is goal-judged"
     # The retry prompt carried the missing path.
-    assert len(prompts) == 2 and "data/cohort.csv" in prompts[1]
+    assert len(prompts) == 2 and "data/table.csv" in prompts[1]
     # The node did the code gate's bookkeeping itself: one error-history entry naming
     # the file, the first attempt demoted, the second attempt canonical, step passed.
     assert len(out["error_history"]) == 1
-    assert "data/cohort.csv" in out["error_history"][0]
+    assert "data/table.csv" in out["error_history"][0]
     assert out["output_postcondition_rejected"] is None, "a bounce leaked past its attempt"
     assert out["current_step_verdict"].fulfilled
     codebase = tmp_path / "codebase"
     assert (codebase / "step_1_failure_1.py").read_text() == FORGETS_TO_SAVE
     assert (codebase / "step_1.py").read_text() == SAVES
-    assert (tmp_path / "data" / "cohort.csv").is_file()
+    assert (tmp_path / "data" / "table.csv").is_file()
 
 
 if __name__ == "__main__":

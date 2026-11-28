@@ -1,10 +1,10 @@
 """The attempt manifest: every file an attempt wrote, wherever in the run directory, and a
 check of every file path its stdout names.
 
-The executor used to snapshot only the top level of `data/`, so `answer.json` at the root
-of the run directory, `work/spectra.npz` and `data/plots/x.png` were invisible and the
+The executor used to list only the top level of `data/`, so `answer.json` at the root
+of the run directory, `work/arrays.npz` and `data/plots/x.png` were invisible and the
 step evaluator was told "(no output files were produced)" for steps whose files existed
-(FLAMINGO calibration cases 4, 6, 8, 15). These tests run the real executor on small
+(cases 4, 6, 8 and 15 of a calibration suite). These tests run the real executor on small
 scripts (a real subprocess, no model, no network) and pin down: files at the top level,
 in a subdirectory and in nested `data/`; a stale untouched file; the engine's own
 directories excluded; the walk caps; the three outcomes of a stdout-named path including
@@ -83,16 +83,16 @@ def test_files_at_the_top_level_in_a_subdirectory_and_in_nested_data(tmp_path):
         os.makedirs("work", exist_ok=True)
         os.makedirs("data/plots", exist_ok=True)
         open("answer.json", "w").write('{"a": 1}')
-        open("work/spectra.npz", "wb").write(b"0" * 10)
+        open("work/arrays.npz", "wb").write(b"0" * 10)
         open("data/plots/x.png", "wb").write(b"png")
         open("data/top.csv", "w").write("a,b\\n")
         print("done")
     """)
     assert out["execution_returncode"] == 0, out["execution_stderr"]
     assert _paths(out) == ["answer.json", "data/plots/x.png", "data/top.csv",
-                           "work/spectra.npz"]
+                           "work/arrays.npz"]
     sizes = {f["path"]: f["bytes"] for f in out["data_manifest"]}
-    assert sizes["work/spectra.npz"] == 10
+    assert sizes["work/arrays.npz"] == 10
     assert all(f["change"] == "new" for f in out["data_manifest"])
     info = out["data_manifest_info"]
     assert info["scope"] == "work_dir" and info["complete"] is True
@@ -104,7 +104,7 @@ def test_files_at_the_top_level_in_a_subdirectory_and_in_nested_data(tmp_path):
 def test_a_stale_untouched_file_is_not_listed_and_a_rewritten_one_is(tmp_path):
     (tmp_path / "data").mkdir()
     (tmp_path / "work").mkdir()
-    stale = tmp_path / "data" / "loocv_results.parquet"
+    stale = tmp_path / "data" / "fold_results.parquet"
     stale.write_text("stale")
     _make_old(stale)
     old = tmp_path / "work" / "old.txt"
@@ -255,9 +255,9 @@ def test_stdout_paths_written_pre_existing_and_missing(tmp_path, tmp_path_factor
 
 def test_stdout_token_extraction_is_conservative():
     text = ("see https://example.org/data/file.json and np.linalg.norm, scipy.optimize, "
-            "3.14, e.g. this; saved 'work/x.npz', (data/y.csv), /abs/z.fits. "
+            "3.14, e.g. this; saved 'work/x.npz', (data/y.csv), /abs/z.hdf5. "
             "warning in /opt/lib/site.py:12")
-    assert am.stdout_path_tokens(text) == ["work/x.npz", "data/y.csv", "/abs/z.fits"]
+    assert am.stdout_path_tokens(text) == ["work/x.npz", "data/y.csv", "/abs/z.hdf5"]
     many = " ".join(f"f{i}.csv" for i in range(100))
     assert len(am.stdout_path_tokens(many)) == am.MAX_STDOUT_PATHS
 
@@ -296,13 +296,13 @@ def test_evaluator_lists_relative_paths_for_files_written(tmp_path):
     out = _run(tmp_path, """
         import os
         os.makedirs("work", exist_ok=True)
-        open("work/spectra.npz", "wb").write(b"12345")
-        print("saved work/spectra.npz")
+        open("work/arrays.npz", "wb").write(b"12345")
+        print("saved work/arrays.npz")
     """)
     prompt = _eval_prompt(out["data_manifest"], out["data_manifest_info"])
     assert "written or modified by this attempt (checked recursively; paths relative" in prompt
-    assert "- work/spectra.npz (5 bytes)" in prompt
-    assert "- work/spectra.npz: exists; written or modified by this attempt" in prompt
+    assert "- work/arrays.npz (5 bytes)" in prompt
+    assert "- work/arrays.npz: exists; written or modified by this attempt" in prompt
 
 
 def test_evaluator_wording_in_remote_mode_and_without_info():
@@ -323,14 +323,14 @@ def test_image_reviewer_sees_nested_and_stdout_named_images(tmp_path, tmp_path_f
     out = _run(tmp_path, f"""
         import os
         os.makedirs("data/plots", exist_ok=True)
-        open("data/plots/km.png", "wb").write(b"png")
+        open("data/plots/fig.png", "wb").write(b"png")
         open({str(outside)!r}, "wb").write(b"png")
         print("saved {outside}")
     """)
     imgs = images_from_manifest(str(tmp_path), out["data_manifest"])
-    assert sorted(map(str, imgs)) == sorted([str(tmp_path / "data/plots/km.png"), str(outside)])
-    content = with_images("t", [tmp_path / "data/plots/km.png"], root=str(tmp_path))
-    assert any(b.get("text") == "\nFigure — data/plots/km.png:" for b in content)
+    assert sorted(map(str, imgs)) == sorted([str(tmp_path / "data/plots/fig.png"), str(outside)])
+    content = with_images("t", [tmp_path / "data/plots/fig.png"], root=str(tmp_path))
+    assert any(b.get("text") == "\nFigure — data/plots/fig.png:" for b in content)
 
 
 def test_infeasibility_check_counts_a_nested_written_artifact(tmp_path):
@@ -340,11 +340,11 @@ def test_infeasibility_check_counts_a_nested_written_artifact(tmp_path):
     out = _run(tmp_path, """
         import os
         os.makedirs("data/plots", exist_ok=True)
-        open("data/plots/km.png", "wb").write(b"png")
+        open("data/plots/fig.png", "wb").write(b"png")
         print("ok")
     """)
     names = _written_artifacts(out)
-    assert {"data/plots/km.png", "km.png"} <= names
+    assert {"data/plots/fig.png", "fig.png"} <= names
 
 
 def test_workspace_listing_includes_other_files_and_keeps_step_logs(tmp_path, monkeypatch):
@@ -354,9 +354,9 @@ def test_workspace_listing_includes_other_files_and_keeps_step_logs(tmp_path, mo
     (tmp_path / "codebase" / "step_1.log").write_text("x")
     (tmp_path / "data" / "plots").mkdir(parents=True)
     (tmp_path / "data" / "top.csv").write_text("x")
-    (tmp_path / "data" / "plots" / "km.png").write_text("x")
+    (tmp_path / "data" / "plots" / "fig.png").write_text("x")
     (tmp_path / "work").mkdir()
-    (tmp_path / "work" / "spectra.npz").write_text("x")
+    (tmp_path / "work" / "arrays.npz").write_text("x")
     (tmp_path / "answer.json").write_text("{}")
     (tmp_path / "planning").mkdir()
     (tmp_path / "planning" / "final_plan.json").write_text("{}")
@@ -364,8 +364,8 @@ def test_workspace_listing_includes_other_files_and_keeps_step_logs(tmp_path, mo
     assert "- codebase/step_1.log" in text
     assert "- data/top.csv" in text
     other = text.split("**Other files in the run directory:**", 1)[1]
-    assert "- answer.json" in other and "- work/spectra.npz" in other
-    assert "- data/plots/km.png" in other
+    assert "- answer.json" in other and "- work/arrays.npz" in other
+    assert "- data/plots/fig.png" in other
     assert "data/top.csv" not in other and "planning/" not in other
     monkeypatch.setattr(dr_nodes, "_WORKSPACE_OTHER_MAX", 1)
     cut = dr_nodes._build_workspace_manifest(str(tmp_path))
@@ -455,47 +455,47 @@ def test_a_bare_name_or_a_path_printed_after_chdir_resolves_by_suffix(tmp_path):
     out = _run(tmp_path, """
         import os
         os.makedirs("data", exist_ok=True)
-        open("data/spectrum.png", "wb").write(b"png")
+        open("data/curve.png", "wb").write(b"png")
         os.makedirs("work/out", exist_ok=True)
         os.chdir("work")
         open("out/x.npz", "wb").write(b"1")
-        print("Saved figure spectrum.png")
+        print("Saved figure curve.png")
         print("saved out/x.npz")
         print("see notes.txt")
         print("and gone/y.csv")
     """)
     checks = {c["path"]: c for c in out["data_manifest_info"]["stdout_paths"]}
-    assert checks["spectrum.png"]["status"] == "written"
-    assert checks["spectrum.png"]["rel"] == "data/spectrum.png"
+    assert checks["curve.png"]["status"] == "written"
+    assert checks["curve.png"]["rel"] == "data/curve.png"
     assert checks["out/x.npz"]["status"] == "written"
     assert checks["out/x.npz"]["rel"] == "work/out/x.npz"
     # A bare name found nowhere is not claimed to be absent; a path with a / is.
     assert checks["notes.txt"]["status"] == "not_found"
     assert checks["gone/y.csv"]["status"] == "missing"
     text = am.render_for_evaluator(out["data_manifest"], out["data_manifest_info"])
-    assert "- spectrum.png: exists; written or modified by this attempt (found as " \
-           "data/spectrum.png)" in text
+    assert "- curve.png: exists; written or modified by this attempt (found as " \
+           "data/curve.png)" in text
     assert "- notes.txt: does NOT exist" not in text
     assert "- gone/y.csv: does NOT exist (resolved against the script's working " \
            "directory)" in text
     # Each file is listed once, by its run-relative path.
-    assert sorted(_paths(out)) == ["data/spectrum.png", "work/out/x.npz"]
+    assert sorted(_paths(out)) == ["data/curve.png", "work/out/x.npz"]
 
 
 def test_a_bare_name_that_exists_but_was_not_written_is_pre_existing(tmp_path):
     (tmp_path / "data").mkdir()
-    inp = tmp_path / "data" / "cohort.csv"
+    inp = tmp_path / "data" / "table.csv"
     inp.write_text("a")
     _make_old(inp)
-    out = _run(tmp_path, "print('loaded cohort.csv')\n")
+    out = _run(tmp_path, "print('loaded table.csv')\n")
     (c,) = out["data_manifest_info"]["stdout_paths"]
-    assert c["status"] == "pre_existing" and c["rel"] == "data/cohort.csv"
+    assert c["status"] == "pre_existing" and c["rel"] == "data/table.csv"
 
 
 def test_attribute_names_with_file_extensions_are_never_reported_absent(tmp_path):
     (tmp_path / "run.log").write_text("x")
-    stdout = ("np.log of x; model.fit(X) done; self.out; np.mat; ROOT.root; "
-              "from astropy.io.fits import open; norm.cdf; ruamel.yaml; np.save(x); "
+    stdout = ("np.log of x; model.fit(X) done; self.out; np.mat; tree.root; "
+              "from somepkg.io.fits import open; norm.cdf; ruamel.yaml; np.save(x); "
               "wrote run.log")
     checks = am.check_stdout_paths(stdout, tmp_path, tmp_path,
                                    am.snapshot_tree(tmp_path), (), time.time_ns())

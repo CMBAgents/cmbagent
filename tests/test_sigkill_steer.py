@@ -1,6 +1,6 @@
 """Signal-death steer: a script killed from outside the interpreter says so.
 
-Measured on the qm9-joint fleet: 21 of 918 failed execution attempts died by signal
+Measured on one benchmark fleet: 21 of 918 failed execution attempts died by signal
 (cgroup OOM → SIGKILL) with EMPTY stdout and stderr. Popen reports that as rc -9 and
 nothing else, so the engineer's retry context showed "returncode -9" and two empty
 streams — and the same working set was resubmitted blind. The executor now appends a

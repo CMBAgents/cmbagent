@@ -38,8 +38,8 @@ TASK_NAMED = (
     "Evaluate the values with scipy.special.\n"
 )
 TASK_UNNAMED = (
-    "Using the group's existing loader data/legacy_loader.py, read the spectrum in "
-    "data/spectrum.csv and compute the integral.\n"
+    "Using the group's existing loader data/legacy_loader.py, read the series in "
+    "data/series.csv and compute the integral.\n"
     "Load the columns via data/legacy_loader.py (adapt it if it does not run on this stack).\n"
 )
 

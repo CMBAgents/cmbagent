@@ -8,8 +8,8 @@ container that has no such path. So the stat said "absent", `input_dir_empty` st
 True, the gate armed on a step whose input was right there, and the clean load was then
 failed as fabricated.
 
-Measured on run-0002-example (deep_research, cpu, iris.csv mounted at
-/datasets/ds-0001/Iris.csv): the step read 150 real rows and exited 0, the
+Measured on run-0002-example (deep_research, cpu, items.csv mounted at
+/datasets/ds-0001/Items.csv): the step read 150 real rows and exited 0, the
 execution_evaluator said "success", and the next node was the terminal `missing_input`
 with the reason quoting the very path it had been told to load. Plan halted 1/2.
 
@@ -37,7 +37,7 @@ from cmbagent_lg.self_debug.remote_exec import RemoteExecutor
 from cmbagent_lg.self_debug.schemas import ExecutionVerdict, IntentVerdict
 
 REMOTE_ENV = "CMBAGENT_LG_REMOTE_EXECUTOR"
-MOUNTED = "/datasets/ds-0001/Iris.csv"
+MOUNTED = "/datasets/ds-0001/Items.csv"
 
 _TMP = tempfile.mkdtemp(prefix="named-input-mount-")
 WORK_DIR = Path(_TMP) / "runs" / "run-0002-example"
@@ -45,12 +45,12 @@ WORK_DIR = Path(_TMP) / "runs" / "run-0002-example"
 
 # Step 1 of the cited run, as the planner wrote it.
 LOADER = Step(
-    sub_task="Load Iris dataset, compute row count, column names, and grouped means, "
+    sub_task="Load the items dataset, compute row count, column names, and grouped means, "
              "then save results to disk.",
     sub_task_agent="engineer",
-    bullet_points=[f"Load the Iris dataset from `{MOUNTED}` using pandas.",
+    bullet_points=[f"Load the items dataset from `{MOUNTED}` using pandas.",
                    "Calculate the total row count and extract the list of column names.",
-                   "Group numeric features by the species column and calculate the mean."],
+                   "Group numeric features by the group column and calculate the mean."],
 )
 # A step that is supposed to CREATE its data and names no path at all.
 GENERATOR = Step(
@@ -123,7 +123,7 @@ class _Classifier:
     def __init__(self, needs_provided_input=True):
         self.verdict = IntentVerdict(
             needs_provided_input=needs_provided_input,
-            reason=f"The step explicitly instructs to 'Load the Iris dataset from `{MOUNTED}`'.",
+            reason=f"The step explicitly instructs to 'Load the items dataset from `{MOUNTED}`'.",
         )
         self.calls = 0
 
@@ -142,7 +142,7 @@ class _Classifier:
         pf._classify_intent = self.saved
 
 
-def _ctx(main_task="Analyse the Iris dataset."):
+def _ctx(main_task="Analyse the items dataset."):
     return PlanContext(main_task=main_task, enable_preflight=True, enable_intent_gate=True)
 
 
@@ -159,9 +159,9 @@ def _success_state(out):
     return {
         **_state(), **out,
         "current_execution_verdict": ExecutionVerdict(status="success"),
-        "data_manifest": [{"path": "data/iris_grouped_means.csv", "bytes": 240}],
-        "execution_stdout": "Total Row Count: 150\nColumn Names: ['Id', 'SepalLengthCm', "
-                            "'SepalWidthCm', 'PetalLengthCm', 'PetalWidthCm', 'Species']\n",
+        "data_manifest": [{"path": "data/items_grouped_means.csv", "bytes": 240}],
+        "execution_stdout": "Total Row Count: 150\nColumn Names: ['Id', 'ColA', "
+                            "'ColB', 'ColC', 'ColD', 'Group']\n",
     }
 
 
@@ -177,7 +177,7 @@ def test_the_mounted_path_does_not_exist_on_the_engine():
 
 
 def test_the_candidate_list_carries_the_mounted_path():
-    cands = pf._candidate_paths(f"Load the Iris dataset from `{MOUNTED}` using pandas.", WORK_DIR)
+    cands = pf._candidate_paths(f"Load the items dataset from `{MOUNTED}` using pandas.", WORK_DIR)
     assert MOUNTED in cands, cands
     print("ok test_the_candidate_list_carries_the_mounted_path")
 
@@ -185,8 +185,8 @@ def test_the_candidate_list_carries_the_mounted_path():
 def test_a_relative_token_stays_relative_for_the_guest():
     """The guest evaluates from the session dir (the script's cwd). Binding a relative
     token to the ENGINE's work_dir would name a path only this process has."""
-    cands = pf._candidate_paths("Load data/qm9.csv and summarise it.", WORK_DIR)
-    assert "data/qm9.csv" in cands, cands
+    cands = pf._candidate_paths("Load data/items.csv and summarise it.", WORK_DIR)
+    assert "data/items.csv" in cands, cands
     assert not any(c.startswith(str(WORK_DIR)) for c in cands), cands
     print("ok test_a_relative_token_stays_relative_for_the_guest")
 
@@ -206,7 +206,7 @@ def test_the_guest_resolves_the_mounted_dataset():
     print("ok test_the_guest_resolves_the_mounted_dataset")
 
 
-def test_the_iris_halt_no_longer_routes_to_missing_input():
+def test_the_mounted_input_halt_no_longer_routes_to_missing_input():
     """The live regression: run-0002-example step 1, exit 0 on 150 real rows."""
     ctx = _ctx()
     with _Env(**{REMOTE_ENV: "10.0.0.5:8790"}), _Guest(found=MOUNTED), _Classifier():
@@ -214,14 +214,14 @@ def test_the_iris_halt_no_longer_routes_to_missing_input():
     state = _success_state(out)
     assert sd_nodes._intent_gate_fabrication(state, ctx) is False, state
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) != "missing_input"
-    print("ok test_the_iris_halt_no_longer_routes_to_missing_input")
+    print("ok test_the_mounted_input_halt_no_longer_routes_to_missing_input")
 
 
 def test_the_path_named_only_in_main_task_is_probed():
     """Denario puts the dataset path in `main_task`, not in the planner's bullet."""
-    bare = Step(sub_task="Load the Iris dataset and report its shape.",
-                sub_task_agent="engineer", bullet_points=["Load `Iris.csv` with pandas."])
-    ctx = _ctx(main_task=f"The Iris dataset is mounted at `{MOUNTED}`.")
+    bare = Step(sub_task="Load the items dataset and report its shape.",
+                sub_task_agent="engineer", bullet_points=["Load `Items.csv` with pandas."])
+    ctx = _ctx(main_task=f"The items dataset is mounted at `{MOUNTED}`.")
     with _Env(**{REMOTE_ENV: "10.0.0.5:8790"}), _Guest(found=MOUNTED) as g, _Classifier():
         out = pf.preflight(_state(bare), _rt(ctx))
     assert out.get("input_dir_empty") is False, out

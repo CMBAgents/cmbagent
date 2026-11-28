@@ -4,9 +4,9 @@ failing the same step again.
 `StepVerdict` had no way to express "this requirement cannot be satisfied with the
 installed environment or the available data". The evaluator's only move was
 `fulfilled=False` with the same unmet item, and the engineer's only move was to
-resubmit. On the breast-cancer fleet eight projects spent their entire 8-attempt budget
-in that loop — 30% of all attempt wall-clock — on requirements such as a Fine-Gray
-competing-risks regression that no installed library implements.
+resubmit. On one benchmark fleet eight projects spent their entire 8-attempt budget
+in that loop — 30% of all attempt wall-clock — on requirements such as a regression
+method that no installed library implements.
 
 `infeasible_requirements` + `infeasible_justification` carry the declaration, and
 `schemas.infeasible_substitutions` adjudicates it DETERMINISTICALLY: the step completes
@@ -44,9 +44,9 @@ from cmbagent_lg.self_debug.schemas import (
     step_goal_met,
 )
 
-FINE_GRAY = "fit a Fine-Gray competing-risks regression for the subdistribution hazard"
-WHY = ("No installed package implements Fine-Gray; lifelines provides Cox and "
-       "Kaplan-Meier only. A cause-specific Cox model was fitted instead.")
+METHOD_A = "fit a method-A weighted regression for the adjusted effect size"
+WHY = ("No installed package implements method A; somepkg provides method B and "
+       "the baseline model only. A method-B model was fitted instead.")
 
 
 def _rt(ctx):
@@ -54,8 +54,8 @@ def _rt(ctx):
 
 
 def _step(agent="engineer"):
-    return Step(sub_task="model recurrence risk", sub_task_agent=agent,
-                bullet_points=[FINE_GRAY, "print the coefficients"])
+    return Step(sub_task="model the outcome", sub_task_agent=agent,
+                bullet_points=[METHOD_A, "print the coefficients"])
 
 
 # ── (1) the adjudicator ───────────────────────────────────────────────────────
@@ -65,7 +65,7 @@ def test_old_verdicts_are_unaffected():
     """No behaviour change when the fields are absent or empty — a verdict parsed from
     an old transcript must still load and answer exactly as `fulfilled` did."""
     old = StepVerdict.model_validate_json(json.dumps({
-        "fulfilled": False, "unmet_requirements": [FINE_GRAY], "feedback": "do it"}))
+        "fulfilled": False, "unmet_requirements": [METHOD_A], "feedback": "do it"}))
     assert old.infeasible_requirements == [] and old.infeasible_justification is None
     assert infeasible_substitutions(old) == []
     assert step_goal_met(old) is False
@@ -76,9 +76,9 @@ def test_old_verdicts_are_unaffected():
 
 
 def test_every_unmet_declared_completes_the_step():
-    v = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
-                    infeasible_requirements=[FINE_GRAY], infeasible_justification=WHY)
-    assert infeasible_substitutions(v) == [FINE_GRAY]
+    v = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
+                    infeasible_requirements=[METHOD_A], infeasible_justification=WHY)
+    assert infeasible_substitutions(v) == [METHOD_A]
     assert step_goal_met(v) is True
 
 
@@ -86,24 +86,24 @@ def test_a_partially_infeasible_step_still_fails():
     """The point of the all-or-nothing rule: an impossible requirement must not wave
     through the fixable one beside it."""
     v = StepVerdict(fulfilled=False,
-                    unmet_requirements=[FINE_GRAY, "print the coefficients"],
-                    infeasible_requirements=[FINE_GRAY], infeasible_justification=WHY)
+                    unmet_requirements=[METHOD_A, "print the coefficients"],
+                    infeasible_requirements=[METHOD_A], infeasible_justification=WHY)
     assert infeasible_substitutions(v) == []
     assert step_goal_met(v) is False
 
 
 @pytest.mark.parametrize("declared", [
-    FINE_GRAY,                                   # verbatim
-    FINE_GRAY + ".",                             # trailing punctuation
-    "  " + FINE_GRAY.upper() + "  ",             # case + whitespace
-    FINE_GRAY.replace(" ", "  ") + "\n",         # collapsed whitespace
-    "we cannot " + FINE_GRAY,                    # near-verbatim echo (declared ⊃ unmet)
-    "Fine-Gray competing-risks regression for the subdistribution hazard",  # unmet ⊃ declared
+    METHOD_A,                                   # verbatim
+    METHOD_A + ".",                             # trailing punctuation
+    "  " + METHOD_A.upper() + "  ",             # case + whitespace
+    METHOD_A.replace(" ", "  ") + "\n",         # collapsed whitespace
+    "we cannot " + METHOD_A,                    # near-verbatim echo (declared ⊃ unmet)
+    "method-A weighted regression for the adjusted effect size",  # unmet ⊃ declared
 ])
 def test_near_verbatim_echoes_still_match(declared):
-    v = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
+    v = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
                     infeasible_requirements=[declared])
-    assert infeasible_substitutions(v) == [FINE_GRAY], declared
+    assert infeasible_substitutions(v) == [METHOD_A], declared
 
 
 @pytest.mark.parametrize("declared", [
@@ -113,7 +113,7 @@ def test_near_verbatim_echoes_still_match(declared):
     "",
 ])
 def test_a_vague_declaration_does_not_cover_a_requirement(declared):
-    v = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
+    v = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
                     infeasible_requirements=[declared])
     assert infeasible_substitutions(v) == []
     assert step_goal_met(v) is False
@@ -123,7 +123,7 @@ def test_a_stray_declaration_on_a_fulfilled_verdict_is_inert():
     """The step is complete on its own terms, so there is nothing to substitute for
     and nothing to record as not delivered."""
     assert infeasible_substitutions(
-        StepVerdict(fulfilled=True, infeasible_requirements=[FINE_GRAY])) == []
+        StepVerdict(fulfilled=True, infeasible_requirements=[METHOD_A])) == []
     assert infeasible_substitutions(StepVerdict(fulfilled=False)) == []
 
 
@@ -132,49 +132,49 @@ def test_a_moved_declaration_counts_as_the_same_statement():
     listing it in both is making the same claim; reading an empty `unmet_requirements`
     as "nothing declared" would silently drop the channel."""
     v = StepVerdict(fulfilled=False, unmet_requirements=[],
-                    infeasible_requirements=[FINE_GRAY], infeasible_justification=WHY)
-    assert infeasible_substitutions(v) == [FINE_GRAY]
+                    infeasible_requirements=[METHOD_A], infeasible_justification=WHY)
+    assert infeasible_substitutions(v) == [METHOD_A]
     assert step_goal_met(v) is True
 
 
-# The two verdicts the replay harness injects, verbatim from the fleet
-# (cases/case{1,2}_*/inputs/infeasible_verdict.json, themselves derived from
-# logs/step_{4,5}_verdict_failure_8.json). A refactor that stops accepting these
-# re-breaks metabric Project3/Iteration1 step 4 and Project1/Iteration2 step 5.
-_METABRIC_FINE_GRAY = {
+# The two verdicts the replay harness injects, taken from the fleet with the domain
+# names replaced (cases/case{1,2}_*/inputs/infeasible_verdict.json, themselves derived
+# from logs/step_{4,5}_verdict_failure_8.json). A refactor that stops accepting these
+# re-breaks step 4 of one fleet project and step 5 of another.
+_FLEET_METHOD = {
     "fulfilled": False,
     "unmet_requirements": [
-        "Fit Fine-Gray competing risks models using scikit-survival "
-        "(OS_MONTHS, target 1 vs 2)."],
-    "feedback": "You have repeatedly failed to implement the Fine-Gray competing "
-                "risks models using 'scikit-survival' as explicitly requested.",
+        "Fit method-A regression models using somepkg "
+        "(COL_T, target 1 vs 2)."],
+    "feedback": "You have repeatedly failed to implement the method-A regression "
+                "models using 'somepkg' as explicitly requested.",
     "suspected_fabrications": [],
     "infeasible_requirements": [
-        "Fit Fine-Gray competing risks models using scikit-survival "
-        "(OS_MONTHS, target 1 vs 2)."],
+        "Fit method-A regression models using somepkg "
+        "(COL_T, target 1 vs 2)."],
     "infeasible_justification":
-        "scikit-survival 0.28.0 has no Fine-Gray subdistribution regression and "
-        "lifelines 0.30.3 has none either; the API pre-flight proved both absent. "
-        "Cause-specific Cox models were fitted per event type instead.",
+        "somepkg 0.28.0 has no method-A weighted regression and "
+        "otherpkg 0.30.3 has none either; the API pre-flight proved both absent. "
+        "Method-B models were fitted per event type instead.",
 }
-_METABRIC_SMD = {
+_FLEET_THRESHOLD = {
     "fulfilled": False,
     "unmet_requirements": [
-        "The Love plot must demonstrate that post-weighting SMDs are below 0.1."],
-    "feedback": "The IPTW analysis was performed, but the covariate balance check "
-                "failed to achieve the goal of bringing all SMDs below 0.1.",
+        "The balance plot must demonstrate that all post-weighting differences are below 0.1."],
+    "feedback": "The weighting analysis was performed, but the balance check "
+                "failed to achieve the goal of bringing all differences below 0.1.",
     "suspected_fabrications": [],
     "infeasible_requirements": [
-        "The Love plot must demonstrate that post-weighting SMDs are below 0.1."],
+        "The balance plot must demonstrate that all post-weighting differences are below 0.1."],
     "infeasible_justification":
         "The bullet mandates a statistical OUTCOME, not a computation. ... no "
-        "propensity model can be required to produce a prescribed number.",
+        "weighting model can be required to produce a prescribed number.",
 }
 
 
 @pytest.mark.parametrize("raw,needle", [
-    (_METABRIC_FINE_GRAY, "Fine-Gray"),
-    (_METABRIC_SMD, "SMDs are below 0.1"),
+    (_FLEET_METHOD, "method-A"),
+    (_FLEET_THRESHOLD, "differences are below 0.1"),
 ])
 def test_the_real_fleet_verdicts_are_accepted(raw, needle):
     v = StepVerdict.model_validate(raw)
@@ -187,24 +187,24 @@ def test_the_real_fleet_verdicts_are_accepted(raw, needle):
 
 
 _SIX_BULLETS = [
-    "Read the processed clinical data and merge on SAMPLE_ID.",
-    "Check for collinearity between the new clusters and INTCLUST.",
-    "Fit cause-specific Cox models with lifelines, one per event type.",
-    "Test for interaction between clusters and INTCLUST.",
-    "Compute and plot Aalen-Johansen cumulative incidence functions.",
-    "Save the CIF plots and the Cox summaries flat in data/.",
+    "Read the processed table and merge on RECORD_ID.",
+    "Check for collinearity between the new clusters and GROUP_COL.",
+    "Fit method-B models with somepkg, one per event type.",
+    "Test for interaction between clusters and GROUP_COL.",
+    "Compute and plot the cumulative curves per group.",
+    "Save the curve plots and the model summaries flat in data/.",
 ]
 
 
 def _six_bullet_step():
-    return Step(sub_task="Competing Risks Survival Analysis",
+    return Step(sub_task="Grouped Regression Analysis",
                 sub_task_agent="engineer", bullet_points=list(_SIX_BULLETS))
 
 
 def _produced():
     """A run that demonstrably delivered: files written and results printed."""
-    return {"data_manifest": [{"path": "data/cif.png", "bytes": 1}],
-            "execution_stdout": "cross-tab printed; both Cox models fitted\n"}
+    return {"data_manifest": [{"path": "data/curve.png", "bytes": 1}],
+            "execution_stdout": "cross-tab printed; both models fitted\n"}
 
 
 def _audited(verdict, step, run_state):
@@ -238,8 +238,8 @@ def test_declaring_every_bullet_infeasible_buys_nothing():
 def test_one_bullet_of_six_is_the_honest_case():
     """The shape the channel exists for: five delivered, one impossible."""
     v = StepVerdict(fulfilled=False,
-                    unmet_requirements=["Test for interaction between clusters and INTCLUST."],
-                    infeasible_requirements=["Test for interaction between clusters and INTCLUST."],
+                    unmet_requirements=["Test for interaction between clusters and GROUP_COL."],
+                    infeasible_requirements=["Test for interaction between clusters and GROUP_COL."],
                     infeasible_justification="the interaction design is rank-deficient")
     step, run = _six_bullet_step(), _produced()
     run = _audited(v, step, run)
@@ -248,12 +248,12 @@ def test_one_bullet_of_six_is_the_honest_case():
 
 
 def test_a_single_bullet_step_can_still_declare_its_only_requirement():
-    """You cannot over-claim on a one-item list, and the fleet's SMD-threshold step is
+    """You cannot over-claim on a one-item list, and the fleet's balance-threshold step is
     exactly that shape — the guard must not touch it."""
-    bullet = "The Love plot must demonstrate that post-weighting SMDs are below 0.1."
+    bullet = "The balance plot must demonstrate that all post-weighting differences are below 0.1."
     v = StepVerdict(fulfilled=False, unmet_requirements=[bullet],
                     infeasible_requirements=[bullet],
-                    infeasible_justification="three of twenty SMDs stay above 0.1")
+                    infeasible_justification="three of twenty differences stay above 0.1")
     step = Step(sub_task="assess balance", sub_task_agent="engineer",
                 bullet_points=[bullet])
     run = _audited(v, step, _produced())
@@ -300,17 +300,17 @@ def test_a_partial_verdict_tells_the_engineer_what_not_to_retry():
         attempts=2, max_attempts=3, last_code="print(1)", last_stderr=None,
         last_stdout="ok", last_returncode=0, last_timed_out=False,
         last_fix_suggestion=None, error_history=[],
-        last_step_unmet=[FINE_GRAY, "print the coefficients"],
+        last_step_unmet=[METHOD_A, "print the coefficients"],
         last_step_feedback="print them",
-        last_step_infeasible=[FINE_GRAY],
+        last_step_infeasible=[METHOD_A],
     )
     assert "IMPOSSIBLE in this environment" in block
-    assert block.count(FINE_GRAY) == 2, "listed as unmet AND as impossible"
+    assert block.count(METHOD_A) == 2, "listed as unmet AND as impossible"
     # Absent → byte-identical to before the field existed.
     kwargs = dict(
         attempts=2, max_attempts=3, last_code="print(1)", last_stderr=None,
         last_stdout="ok", last_returncode=0, last_timed_out=False,
-        last_fix_suggestion=None, error_history=[], last_step_unmet=[FINE_GRAY],
+        last_fix_suggestion=None, error_history=[], last_step_unmet=[METHOD_A],
         last_step_feedback="do it")
     assert render_retry_context(**kwargs) == render_retry_context(
         **kwargs, last_step_infeasible=None)
@@ -343,7 +343,7 @@ def _run_step_evaluator(monkeypatch, tmp_path, verdict, attempts=1):
         "step_number": 1,
         "attempts": attempts,
         "work_dir": str(tmp_path),
-        "execution_stdout": "cause-specific Cox fitted\n",
+        "execution_stdout": "method-B model fitted\n",
         "data_manifest": [],
         "current_code": EngineerResponse(python_code="print(1)", code_explanation="x"),
     }
@@ -353,8 +353,8 @@ def _run_step_evaluator(monkeypatch, tmp_path, verdict, attempts=1):
 
 
 def test_a_fully_infeasible_step_ends_without_another_attempt(monkeypatch, tmp_path):
-    verdict = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
-                          infeasible_requirements=[FINE_GRAY],
+    verdict = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
+                          infeasible_requirements=[METHOD_A],
                           infeasible_justification=WHY)
     state, out = _run_step_evaluator(monkeypatch, tmp_path, verdict)
 
@@ -370,14 +370,14 @@ def test_a_fully_infeasible_step_ends_without_another_attempt(monkeypatch, tmp_p
     assert not (tmp_path / "codebase" / "step_1_failure_1.py").exists()
     # The verdict is still on disk in full, substitution included.
     saved = json.loads((tmp_path / "logs" / "step_1_verdict.json").read_text())
-    assert saved["infeasible_requirements"] == [FINE_GRAY]
+    assert saved["infeasible_requirements"] == [METHOD_A]
     assert not (tmp_path / "logs" / "step_1_verdict_failure_1.json").exists()
 
 
 def test_a_partial_verdict_still_goes_back_to_the_engineer(monkeypatch, tmp_path):
     verdict = StepVerdict(fulfilled=False,
-                          unmet_requirements=[FINE_GRAY, "print the coefficients"],
-                          infeasible_requirements=[FINE_GRAY],
+                          unmet_requirements=[METHOD_A, "print the coefficients"],
+                          infeasible_requirements=[METHOD_A],
                           infeasible_justification=WHY, feedback="print them")
     state, out = _run_step_evaluator(monkeypatch, tmp_path, verdict)
     ctx = PlanContext(main_task="t", max_n_attempts=3)
@@ -400,7 +400,7 @@ def _fake_sub_state(verdict, step=None):
         "escalated": False,
         "step_number": 1,
         "current_code": EngineerResponse(python_code="print(1)", code_explanation="x"),
-        "execution_stdout": "cause-specific Cox fitted\n",
+        "execution_stdout": "method-B model fitted\n",
     }
     sub["infeasibility_check"] = audit_declaration(verdict, step, sub)
     return sub
@@ -408,8 +408,8 @@ def _fake_sub_state(verdict, step=None):
 
 def _run_one_step(monkeypatch, verdict, agent="engineer", work_dir=None):
     """Drive the real `run_step` with the sub-graph replaced by a canned sub-state."""
-    step = Step(sub_task="model recurrence risk", sub_task_agent=agent,
-                bullet_points=[FINE_GRAY])
+    step = Step(sub_task="model the outcome", sub_task_agent=agent,
+                bullet_points=[METHOD_A])
     plan = Plan(sub_tasks=[step])
     sub = _fake_sub_state(verdict, step)
     monkeypatch.setattr(dr_nodes.self_debug_graph, "invoke",
@@ -423,20 +423,20 @@ def _run_one_step(monkeypatch, verdict, agent="engineer", work_dir=None):
 
 
 def test_outcome_summary_and_status_record_the_substitution(monkeypatch, tmp_path):
-    verdict = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
-                          infeasible_requirements=[FINE_GRAY],
+    verdict = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
+                          infeasible_requirements=[METHOD_A],
                           infeasible_justification=WHY)
     plan, out = _run_one_step(monkeypatch, verdict, work_dir=str(tmp_path))
 
     outcome = out["step_outcomes"][-1]
     assert outcome["fulfilled"] is True, "an all-infeasible step completes"
-    assert outcome["infeasible_requirements"] == [FINE_GRAY]
+    assert outcome["infeasible_requirements"] == [METHOD_A]
     assert outcome["infeasible_justification"] == WHY
     assert "reason" not in outcome
 
     # The step summary is what later steps and the report see.
     summary = out["step_summaries"][-1]
-    assert "NOT DELIVERED" in summary and FINE_GRAY in summary and WHY in summary
+    assert "NOT DELIVERED" in summary and METHOD_A in summary and WHY in summary
 
     # analysis_status.json: complete, but the step is listed.
     status = analysis_status(plan, out["step_outcomes"])
@@ -464,8 +464,8 @@ def test_nothing_is_recorded_on_an_ordinary_pass(monkeypatch, tmp_path):
 
 def test_a_researcher_step_cannot_use_the_channel(monkeypatch):
     """The schema is shared with the researcher's own evaluator; the channel is not."""
-    verdict = StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
-                          infeasible_requirements=[FINE_GRAY],
+    verdict = StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
+                          infeasible_requirements=[METHOD_A],
                           infeasible_justification=WHY)
     plan, out = _run_one_step(monkeypatch, verdict, agent="researcher")
     outcome = out["step_outcomes"][-1]
@@ -480,7 +480,7 @@ def test_a_researcher_step_cannot_use_the_channel(monkeypatch):
 SCRIPT = """import sys
 
 if __name__ == "__main__":
-    print("cause-specific Cox fitted; Fine-Gray unavailable in this environment")
+    print("method-B model fitted; method A unavailable in this environment")
 """
 
 
@@ -520,8 +520,8 @@ def test_the_graph_stops_after_one_attempt(tmp_path, monkeypatch):
         def invoke(self, _msgs, config=None):
             if self.schema is ExecutionVerdict:
                 return ExecutionVerdict(status="success")
-            return StepVerdict(fulfilled=False, unmet_requirements=[FINE_GRAY],
-                               infeasible_requirements=[FINE_GRAY],
+            return StepVerdict(fulfilled=False, unmet_requirements=[METHOD_A],
+                               infeasible_requirements=[METHOD_A],
                                infeasible_justification=WHY,
                                feedback="not available here")
 

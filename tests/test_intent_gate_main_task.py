@@ -1,10 +1,10 @@
 """Intent gate: the provided-input scan must honour the RUN-LEVEL text, and a failed
 attempt is terminal only on a genuine file-not-found.
 
-Measured on the qm9-joint fleet (465 iterations): 231 halted at step 1 with
+Measured on one benchmark fleet (465 iterations): 231 halted at step 1 with
 `logs/step_1_missing_input.json`. Denario passes its data description as
-`PlanContext.main_task` — "The file /scratch/.../qm9-joint/data/qm9.csv contains the
-QM9 dataset …" — while the planner's bullet says only "Load the `qm9.csv` dataset."
+`PlanContext.main_task` — "The file /scratch/.../fleet-a/data/items.csv contains the
+items dataset …" — while the planner's bullet says only "Load the `items.csv` dataset."
 Pre-flight scanned the STEP text alone, found no existing path, saw `data/` empty,
 armed the gate, and the engineer's successful load from the absolute path was then
 called fabrication (184 clean runs) or its first honest ValueError was made terminal
@@ -12,7 +12,7 @@ called fabrication (184 clean runs) or its first honest ValueError was made term
 
   (a) `named_input_for_step` scans `ctx.main_task` + `ctx.engineer_append_instructions`
       as well as the step's sub_task + bullets;
-  (b) "qm9.csv from /abs/dir/" and a bare basename that lives under a directory the
+  (b) "items.csv from /abs/dir/" and a bare basename that lives under a directory the
       text names both resolve;
   (c) `_intent_gate_unfulfillable` is terminal ONLY for a genuine file-not-found on an
       input the script does not itself write, never for an arbitrary exception;
@@ -44,15 +44,15 @@ def _code(python_code: str) -> EngineerResponse:
 
 REMOTE_ENV = "CMBAGENT_LG_REMOTE_EXECUTOR"
 
-# Verbatim from the fleet's input_files/data_description.md (Project0/Iteration3), with
-# the absolute path re-rooted onto the test's tmp dir.
+# Shaped like a fleet's input_files/data_description.md, with the domain wording
+# replaced and the absolute path re-rooted onto the test's tmp dir.
 DATA_DESCRIPTION = (
-    "The file {abs_csv} contains the QM9 dataset: 133,885 small organic molecules, each "
-    "computed with density functional theory at the B3LYP/6-31G(2df,p) level. Each row is "
-    "one molecule, and the columns record its SMILES string, its rotational constants, and "
-    "twelve computed electronic, energetic and thermodynamic properties. This CSV is the "
-    "whole dataset; read it with pandas. There are no 3D coordinates, no partial charges "
-    "and no InChI strings anywhere in this project, and nothing is to be downloaded.\n\n"
+    "The file {abs_csv} contains the items dataset: 133,885 items, each "
+    "measured on one instrument at the R2/4-16B(2d,p) setting. Each row is "
+    "one item, and the columns record its key string, three measurements A, B and C, and "
+    "twelve derived properties. This CSV is the "
+    "whole dataset; read it with pandas. There are no images, no raw signals "
+    "and no secondary tables anywhere in this project, and nothing is to be downloaded.\n\n"
     "## The research question\n\nProperties may instead be organised into groups …"
 )
 # Denario's _DATA_DIR_CONVENTION, appended to engineer_append_instructions.
@@ -63,37 +63,37 @@ DATA_DIR_CONVENTION = (
 )
 
 # Step-1 wordings measured on the halted iterations, one per naming category.
-STEP_BASENAME = Step(  # Project0/Iteration3 — "qm9.csv-basename"
+STEP_BASENAME = Step(  # category "basename"
     sub_task="Data Preprocessing and Outlier Identification",
     sub_task_agent="engineer",
     bullet_points=[
-        "Load the `qm9.csv` dataset.",
-        "Deduplicate rows based on the SMILES string (keep the first occurrence).",
+        "Load the `items.csv` dataset.",
+        "Deduplicate rows based on the item key (keep the first occurrence).",
         'Create and save two datasets to `data/`: "Full" and "Cleaned".',
     ],
 )
-STEP_NOUN = Step(  # Project0/Iteration4 — "qm9-noun": no file name at all
-    sub_task="Data Preprocessing and Outlier Structural Profiling",
+STEP_NOUN = Step(  # category "noun": no file name at all
+    sub_task="Data Preprocessing and Outlier Profiling",
     sub_task_agent="engineer",
     bullet_points=[
-        "Load the QM9 dataset and deduplicate based on SMILES strings (retain first occurrence).",
-        "Apply a log(A + 1) transformation to the rotational constant A.",
+        "Load the items dataset and deduplicate based on item keys (retain first occurrence).",
+        "Apply a log(A + 1) transformation to measurement A.",
     ],
 )
-STEP_RELATIVE = Step(  # Project0/Iteration0 — "data/qm9.csv": a relative path that does not exist
-    sub_task="Data Preprocessing, Redundancy Elimination, and Structural Parsing",
+STEP_RELATIVE = Step(  # category "data/items.csv": a relative path that does not exist
+    sub_task="Data Preprocessing, Redundancy Elimination, and Parsing",
     sub_task_agent="engineer",
-    bullet_points=["Load QM9 from data/qm9.csv and deduplicate based on SMILES strings."],
+    bullet_points=["Load the items from data/items.csv and deduplicate based on item keys."],
 )
 
 
-def _step_from_dir(abs_dir: str) -> Step:  # Project3/Iteration4 — "other-abs-path"
+def _step_from_dir(abs_dir: str) -> Step:  # category "other-abs-path"
     return Step(
-        sub_task="Data Ingestion, Structural Parsing, and Family Categorization",
+        sub_task="Data Ingestion, Parsing, and Group Categorization",
         sub_task_agent="engineer",
         bullet_points=[
-            "Silence RDKit logger (RDLogger.DisableLog('rdApp.*')).",
-            f"Load qm9.csv from {abs_dir}/ and deduplicate based on the SMILES string.",
+            "Silence the somepkg logger (SomeLogger.DisableLog('someApp.*')).",
+            f"Load items.csv from {abs_dir}/ and deduplicate based on the item key.",
         ],
     )
 
@@ -108,11 +108,11 @@ STEP_GENERATE = Step(  # a genuine generation step — the gate must stay out of
 @pytest.fixture
 def fleet(tmp_path):
     """A fleet-shaped layout: the dataset OUTSIDE the work_dir, work_dir/data EMPTY."""
-    data_root = tmp_path / "fleets" / "qm9-joint" / "data"
+    data_root = tmp_path / "fleets" / "fleet-a" / "data"
     data_root.mkdir(parents=True)
-    csv = data_root / "qm9.csv"
-    csv.write_text("smiles,A,B,C,mu,alpha,homo,lumo,gap\nC,157.7,157.7,157.7,0.0,13.2,-0.39,0.12,0.51\n")
-    work_dir = tmp_path / "Project0" / "Iteration3" / "experiment_output"
+    csv = data_root / "items.csv"
+    csv.write_text("item_key,A,B,C,p1,p2,p3,p4,p5\nK1,157.7,157.7,157.7,0.0,13.2,-0.39,0.12,0.51\n")
+    work_dir = tmp_path / "project_0" / "iteration_3" / "experiment_output"
     (work_dir / "data").mkdir(parents=True)
     return types.SimpleNamespace(csv=csv, data_root=data_root, work_dir=work_dir)
 
@@ -136,7 +136,7 @@ class _Classifier:
 
     def __init__(self, needs_provided_input=True):
         self.verdict = IntentVerdict(needs_provided_input=needs_provided_input,
-                                     reason="The instruction explicitly states to load the qm9.csv dataset.")
+                                     reason="The instruction explicitly states to load the items.csv dataset.")
         self.calls = 0
 
     def __enter__(self):
@@ -176,7 +176,7 @@ def test_main_task_absolute_path_resolves_for_every_halted_wording(fleet, step):
 
 
 def test_engineer_append_instructions_are_scanned_too(fleet):
-    ctx = _ctx(fleet, main_task="Study the QM9 molecules.",
+    ctx = _ctx(fleet, main_task="Study the items.",
                engineer_append_instructions=f"Always read the dataset from {fleet.csv}.")
     assert pf.named_input_for_step(STEP_NOUN, fleet.work_dir, ctx) == fleet.csv
 
@@ -193,7 +193,7 @@ def test_preflight_does_not_arm_the_gate_and_never_asks_the_classifier(fleet):
     assert sd_nodes._intent_gate_flagged({**_state(fleet, STEP_BASENAME), **out}, ctx) is False
     # The engineer is told WHERE the file is, from the real bytes.
     assert str(fleet.csv) in out["preflight_report"], out["preflight_report"]
-    assert "smiles" in out["preflight_report"]
+    assert "item_key" in out["preflight_report"]
 
 
 def test_the_clean_load_is_no_longer_called_fabrication(fleet):
@@ -204,7 +204,7 @@ def test_the_clean_load_is_no_longer_called_fabrication(fleet):
     state = {
         **_state(fleet, STEP_BASENAME), **out,
         "current_execution_verdict": ExecutionVerdict(status="success"),
-        "data_manifest": [{"path": "data/qm9_full.csv", "bytes": 512}],
+        "data_manifest": [{"path": "data/items_full.csv", "bytes": 512}],
         "execution_stdout": "Full: (133885, 12)  Cleaned: (127190, 12)\n",
     }
     assert sd_nodes._intent_gate_fabrication(state, ctx) is False
@@ -225,10 +225,10 @@ def test_bare_basename_under_directory_named_in_run_text(fleet):
 
 
 def test_directory_without_trailing_slash_and_tilde(fleet, monkeypatch):
-    ctx = _ctx(fleet, main_task=f"The dataset directory is {fleet.data_root} (read qm9.csv with pandas).")
+    ctx = _ctx(fleet, main_task=f"The dataset directory is {fleet.data_root} (read items.csv with pandas).")
     assert pf.named_input_for_step(STEP_NOUN, fleet.work_dir, ctx) == fleet.csv
     monkeypatch.setenv("HOME", str(fleet.data_root.parent))
-    ctx = _ctx(fleet, main_task="Load ~/data/qm9.csv with pandas.")
+    ctx = _ctx(fleet, main_task="Load ~/data/items.csv with pandas.")
     assert pf.named_input_for_step(STEP_NOUN, fleet.work_dir, ctx) == fleet.csv
 
 
@@ -258,19 +258,19 @@ def test_scan_never_raises_on_hostile_text(fleet):
 
 # ── the resolved path is ABSOLUTE, never the engine's cwd ──────────────────
 #
-# Production: the fleet worker's cwd is the fleet dir, which holds data/qm9.csv, while
+# Production: the fleet worker's cwd is the fleet dir, which holds data/items.csv, while
 # each iteration's work_dir/data is empty. The executor runs the script with cwd =
 # work_dir, so a cwd-relative hit is unreachable to the script — and the pre-flight
 # report says "load it from this exact path". 16/467 real step-1 wordings say
-# "Load QM9 from data/qm9.csv"; they used to resolve to the cwd-relative file BEFORE the
+# "Load the items from data/items.csv"; they used to resolve to the cwd-relative file BEFORE the
 # absolute path in main_task was tried, a guaranteed FileNotFoundError on attempt 1.
 
 
 @pytest.fixture
 def fleet_cwd(fleet, monkeypatch):
     """chdir into a dir that contains data/<basename> — the production cwd shape."""
-    cwd = fleet.data_root.parent  # …/fleets/qm9-joint, whose data/qm9.csv is the dataset
-    assert (cwd / "data" / "qm9.csv").is_file()
+    cwd = fleet.data_root.parent  # …/fleets/fleet-a, whose data/items.csv is the dataset
+    assert (cwd / "data" / "items.csv").is_file()
     monkeypatch.chdir(cwd)
     return cwd
 
@@ -282,14 +282,14 @@ def test_relative_token_resolves_to_the_absolute_input_not_the_cwd(fleet, fleet_
 
 
 def test_cwd_relative_existence_alone_never_resolves(fleet, fleet_cwd):
-    """With NOTHING named in the run text, `data/qm9.csv` existing under the engine's cwd
+    """With NOTHING named in the run text, `data/items.csv` existing under the engine's cwd
     is not a provided input: the script cannot reach it."""
-    assert pf.resolve_named_input("Load QM9 from data/qm9.csv.", fleet.work_dir) is None
-    assert pf.resolve_named_input("Load QM9 from data/qm9.csv.", None) is None
+    assert pf.resolve_named_input("Load the items from data/items.csv.", fleet.work_dir) is None
+    assert pf.resolve_named_input("Load the items from data/items.csv.", None) is None
     # …but under work_dir it is the ordinary case, and it comes back absolute
-    (fleet.work_dir / "data" / "qm9.csv").write_text("smiles\nC\n")
-    found = pf.resolve_named_input("Load QM9 from data/qm9.csv.", fleet.work_dir)
-    assert found == fleet.work_dir / "data" / "qm9.csv" and found.is_absolute()
+    (fleet.work_dir / "data" / "items.csv").write_text("item_key\nK1\n")
+    found = pf.resolve_named_input("Load the items from data/items.csv.", fleet.work_dir)
+    assert found == fleet.work_dir / "data" / "items.csv" and found.is_absolute()
 
 
 def test_preflight_report_hands_the_engineer_the_absolute_path(fleet, fleet_cwd):
@@ -299,15 +299,15 @@ def test_preflight_report_hands_the_engineer_the_absolute_path(fleet, fleet_cwd)
     assert out.get("input_dir_empty") is False and c.calls == 0
     first = out["preflight_report"].splitlines()[0]
     assert f"found OUTSIDE data/ at: {fleet.csv}" in first, first
-    assert "at: data/qm9.csv" not in first
+    assert "at: data/items.csv" not in first
 
 
 def test_relative_work_dir_still_yields_an_absolute_path(fleet, monkeypatch):
     monkeypatch.chdir(fleet.work_dir.parent)
-    (fleet.work_dir / "data" / "qm9.csv").write_text("smiles\nC\n")
-    found = pf.resolve_named_input("Load data/qm9.csv.", Path(fleet.work_dir.name))
+    (fleet.work_dir / "data" / "items.csv").write_text("item_key\nK1\n")
+    found = pf.resolve_named_input("Load data/items.csv.", Path(fleet.work_dir.name))
     assert found is not None and found.is_absolute(), found
-    assert found == fleet.work_dir / "data" / "qm9.csv"
+    assert found == fleet.work_dir / "data" / "items.csv"
 
 
 # ── the real fabrication case is still terminal ────────────────────────────
@@ -323,7 +323,7 @@ def test_real_fabrication_case_still_terminal(fleet):
     state = {
         **_state(fleet, STEP_BASENAME), **out,
         "current_execution_verdict": ExecutionVerdict(status="success"),
-        "data_manifest": [{"path": "data/qm9_full.csv", "bytes": 512}],
+        "data_manifest": [{"path": "data/items_full.csv", "bytes": 512}],
         "execution_stdout": "(1000, 12)\n",
     }
     assert sd_nodes._intent_gate_fabrication(state, ctx) is True
@@ -367,8 +367,8 @@ def _failed(fleet, armed, stderr, code, kind="other"):
 
 
 @pytest.mark.parametrize("stderr", [
-    "Traceback (most recent call last):\n  File \"s.py\", line 9\nValueError: could not convert string to float: 'C'",
-    "Traceback (most recent call last):\nKeyError: 'smiles'",
+    "Traceback (most recent call last):\n  File \"s.py\", line 9\nValueError: could not convert string to float: 'K1'",
+    "Traceback (most recent call last):\nKeyError: 'item_key'",
     "Traceback (most recent call last):\npandas.errors.ParserError: Error tokenizing data. C error: Expected 5 fields",
     "ZeroDivisionError: division by zero",
     "Missing input; aborting.\nSystemExit: 1",
@@ -376,20 +376,20 @@ def _failed(fleet, armed, stderr, code, kind="other"):
 def test_arbitrary_failure_is_a_retry_not_terminal(fleet, stderr):
     """47 iterations: the first honest non-FNF failure ended the step at attempt 1."""
     ctx = _ctx(fleet, main_task="Analyse the provided measurements.", engineer_append_instructions="")
-    state = _failed(fleet, _armed(fleet, ctx), stderr, "import pandas as pd\ndf = pd.read_csv('data/qm9.csv')\n")
+    state = _failed(fleet, _armed(fleet, ctx), stderr, "import pandas as pd\ndf = pd.read_csv('data/items.csv')\n")
     assert sd_nodes._intent_gate_unfulfillable(state, ctx) is False
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) == "engineer"
 
 
 def test_genuine_file_not_found_is_still_terminal(fleet):
     ctx = _ctx(fleet, main_task="Analyse the provided measurements.", engineer_append_instructions="")
-    stderr = "Traceback (most recent call last):\nFileNotFoundError: [Errno 2] No such file or directory: 'data/qm9.csv'"
-    state = _failed(fleet, _armed(fleet, ctx), stderr, "import pandas as pd\ndf = pd.read_csv('data/qm9.csv')\n")
+    stderr = "Traceback (most recent call last):\nFileNotFoundError: [Errno 2] No such file or directory: 'data/items.csv'"
+    state = _failed(fleet, _armed(fleet, ctx), stderr, "import pandas as pd\ndf = pd.read_csv('data/items.csv')\n")
     assert sd_nodes._intent_gate_unfulfillable(state, ctx) is True
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) == "missing_input"
     # unparseable path, honest `raise FileNotFoundError(...)` — still terminal
-    stderr2 = "Traceback (most recent call last):\nFileNotFoundError: qm9.csv is absent from data/"
-    state2 = _failed(fleet, _armed(fleet, ctx), stderr2, "import os, sys\nraise FileNotFoundError('qm9.csv is absent from data/')\n")
+    stderr2 = "Traceback (most recent call last):\nFileNotFoundError: items.csv is absent from data/"
+    state2 = _failed(fleet, _armed(fleet, ctx), stderr2, "import os, sys\nraise FileNotFoundError('items.csv is absent from data/')\n")
     assert sd_nodes._intent_gate_unfulfillable(state2, ctx) is True
 
 
@@ -404,12 +404,12 @@ def test_create_then_read_file_not_found_is_not_terminal(fleet):
 
 def test_package_fault_is_never_terminal(fleet):
     ctx = _ctx(fleet, main_task="Analyse the provided measurements.", engineer_append_instructions="")
-    stderr = "ModuleNotFoundError: No module named 'rdkit'"
-    state = _failed(fleet, _armed(fleet, ctx), stderr, "from rdkit import Chem\n", kind="missing_module")
+    stderr = "ModuleNotFoundError: No module named 'pkg_zz'"
+    state = _failed(fleet, _armed(fleet, ctx), stderr, "from pkg_zz import core\n", kind="missing_module")
     assert sd_nodes._intent_gate_unfulfillable(state, ctx) is False
     state["current_execution_verdict"] = ExecutionVerdict(status="failure", failure_kind="other",
-                                                          error_summary="no such file 'rdkit.so' ModuleNotFoundError")
-    state["execution_stderr"] = "ImportError: no such file 'rdkit.so'\nModuleNotFoundError: No module named 'rdkit'"
+                                                          error_summary="no such file 'pkg_zz.so' ModuleNotFoundError")
+    state["execution_stderr"] = "ImportError: no such file 'pkg_zz.so'\nModuleNotFoundError: No module named 'pkg_zz'"
     assert sd_nodes._intent_gate_unfulfillable(state, ctx) is False
 
 
@@ -461,34 +461,34 @@ def test_executor_fallback_fact_matches_preflight(fleet, monkeypatch):
 
 
 def test_wrong_path_for_a_named_input_is_a_retry_not_missing(fleet):
-    """qm9-joint Project35/Iteration1: the script raised FileNotFoundError('data/qm9.csv not
+    """One fleet project (iteration 1): the script raised FileNotFoundError('data/items.csv not
     found') while the task names the file at an absolute path. Wrong PATH, not missing INPUT."""
     ctx = _ctx(fleet)
-    stderr = "Traceback (most recent call last):\nFileNotFoundError: data/qm9.csv not found"
-    code = "import os\npath='data/qm9.csv'\nif not os.path.exists(path): raise FileNotFoundError(f'{path} not found')\n"
+    stderr = "Traceback (most recent call last):\nFileNotFoundError: data/items.csv not found"
+    code = "import os\npath='data/items.csv'\nif not os.path.exists(path): raise FileNotFoundError(f'{path} not found')\n"
     state = {
         **_state(fleet, STEP_BASENAME), "input_dir_empty": False,
         "current_execution_verdict": ExecutionVerdict(status="failure", failure_kind="other",
-                                                      error_summary="FileNotFoundError: data/qm9.csv not found"),
+                                                      error_summary="FileNotFoundError: data/items.csv not found"),
         "execution_stderr": stderr, "execution_stdout": "", "current_code": _code(code),
     }
     assert sd_nodes._missing_provided_input(state, ctx) is None
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) == "engineer"
     # parseable path with the same basename → same verdict
-    state["execution_stderr"] = "FileNotFoundError: [Errno 2] No such file or directory: 'data/qm9.csv'"
+    state["execution_stderr"] = "FileNotFoundError: [Errno 2] No such file or directory: 'data/items.csv'"
     assert sd_nodes._missing_provided_input(state, ctx) is None
-    # the REAL traceback of Project35/Iteration1: the code line inside the traceback makes
+    # the REAL traceback of that iteration: the code line inside the traceback makes
     # the path parser return the literal "{path} not found" — not a file name
     state["execution_stderr"] = (
         "Traceback (most recent call last):\n  File \"step_1.py\", line 7, in <module>\n"
         "    if not os.path.exists(path): raise FileNotFoundError(f'{path} not found')\n"
-        "FileNotFoundError: data/qm9.csv not found"
+        "FileNotFoundError: data/items.csv not found"
     )
     assert sd_nodes._missing_provided_input(state, ctx) is None
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) == "engineer"
     # a DIFFERENT file that is genuinely absent is still missing
-    state["execution_stderr"] = "FileNotFoundError: [Errno 2] No such file or directory: 'data/umap_embedding.npz'"
-    assert sd_nodes._missing_provided_input(state, ctx) == "umap_embedding.npz"
+    state["execution_stderr"] = "FileNotFoundError: [Errno 2] No such file or directory: 'data/embedding.npz'"
+    assert sd_nodes._missing_provided_input(state, ctx) == "embedding.npz"
     assert sd_nodes.route_after_execution_evaluator(state, _rt(ctx)) == "missing_input"
     # and with nothing named anywhere the original verdict stands
     ctx2 = _ctx(fleet, main_task="Analyse the provided measurements.", engineer_append_instructions="")

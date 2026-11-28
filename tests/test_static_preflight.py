@@ -1,7 +1,7 @@
 """Static pre-flight: a script that does not parse, or never prints, is a failed attempt
 WITHOUT a run.
 
-Measured on the qm9-joint fleet (918 failed execution attempts): 47 "silent scripts"
+Measured on one benchmark fleet (918 failed execution attempts): 47 "silent scripts"
 (rc 0, wrote files, printed nothing — then rejected by the step evaluator as
 unverifiable) and 9 SyntaxErrors (f-string quoting, unterminated strings). Each cost a
 subprocess run plus the execution_evaluator and step_evaluator calls before the engineer

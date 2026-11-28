@@ -1,6 +1,6 @@
 """Operator text must not reach only half the loop.
 
-Measured on the metabric fleet: `params.yaml` put both "no Fine-Gray implementation
+Measured on one benchmark fleet: `params.yaml` put both "no method-A implementation
 exists here, substitute and carry on" and "a negative outcome completes a step" into
 `engineer_append_instructions`. The engineer obeyed both. The step evaluator was never
 shown either — `step_evaluator_instructions` rendered only
@@ -38,14 +38,14 @@ from cmbagent_lg.self_debug.prompts import (
     step_evaluator_instructions,
 )
 
-FACT = "scikit-survival 0.28.0 has no Fine-Gray subdistribution regression."
+FACT = "somepkg 0.28.0 has no method-A weighted regression."
 HOWTO = "Prefer pyarrow for parquet I/O."
 JUDGING = "Be strict about printed uncertainties."
 
 
 def _step():
-    return Step(sub_task="model recurrence risk", sub_task_agent="engineer",
-                bullet_points=["fit Fine-Gray", "print the coefficients"])
+    return Step(sub_task="model the outcome", sub_task_agent="engineer",
+                bullet_points=["fit method A", "print the coefficients"])
 
 
 def _engineer(ctx):
@@ -110,7 +110,7 @@ def test_ordering_is_shared_then_engineer_then_evaluator():
 
 
 def test_the_fleet_shape_now_reaches_the_step_evaluator():
-    """The exact metabric mistake: the fact is in the ENGINEER field only."""
+    """The exact fleet mistake: the fact is in the ENGINEER field only."""
     ctx = PlanContext(main_task="t", engineer_append_instructions=FACT)
     assert FACT in _engineer(ctx)
     assert FACT in _step_eval(ctx), "the agent doing the refusing must see the fact"

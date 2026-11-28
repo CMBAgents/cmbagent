@@ -24,10 +24,10 @@ REMOTE_ENV = "CMBAGENT_LG_REMOTE_EXECUTOR"
 os.environ.pop(REMOTE_ENV, None)
 
 # A dotted ModuleNotFoundError, as raised for a real submodule import.
-CAI_TB = """Traceback (most recent call last):
+SUBMODULE_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 3, in <module>
-    from Bio.SeqUtils.CodonUsage import CodonAdaptationIndex
-ModuleNotFoundError: No module named 'Bio.SeqUtils.CodonUsage'
+    from fake_lib_zz.utils.ScoreUsage import ScoreWeightingIndex
+ModuleNotFoundError: No module named 'fake_lib_zz.utils.ScoreUsage'
 """
 
 ATTR_TB = """Traceback (most recent call last):
@@ -45,13 +45,13 @@ ImportError: cannot import name 'load_all' from 'json'
 # Out of scope for THIS guard — handled by the invented-kwarg / call-shape mechanism instead.
 KWARG_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 9, in <module>
-    sc.pp.normalize_total(adata, verbose=True)
-TypeError: normalize_total() got an unexpected keyword argument 'verbose'
+    sp.prep.normalize(table, verbose=True)
+TypeError: normalize() got an unexpected keyword argument 'verbose'
 """
 
 ARTIST_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 12, in <module>
-    sc.pl.pca(adata, dpi=300)
+    sp.scatter(table, dpi=300)
 AttributeError: PathCollection.set() got an unexpected keyword argument 'dpi'
 """
 
@@ -61,11 +61,11 @@ NON_API_TB = """Traceback (most recent call last):
 ZeroDivisionError: division by zero
 """
 
-# The bypassing code: drops Bio.SeqUtils.CodonUsage entirely and hand-rolls the computation.
+# The bypassing code: drops fake_lib_zz.utils.ScoreUsage entirely and hand-rolls the computation.
 BYPASS_CODE = """
 import pandas as pd
-from Bio import SeqIO
-from Bio.Data import CodonTable
+from fake_lib_zz import io
+from fake_lib_zz.data import tables
 
 def main():
     pass
@@ -76,11 +76,42 @@ if __name__ == "__main__":
 
 # A code path that DID adapt — still references the faulted module (a fixed import).
 RESOLVED_CODE = """
-from Bio.SeqUtils.CodonUsage import CodonAdaptationIndex
+from fake_lib_zz.utils.ScoreUsage import ScoreWeightingIndex
 
 def main():
     pass
 """
+
+
+def _install_fake_lib_zz():
+    """A synthetic package standing in for a third-party library whose submodule
+    `utils.ScoreUsage` was removed and replaced by the class `utils.ScoreWeightingIndex`.
+    Registered in `sys.modules`, so the introspection the nudge appends can import it."""
+    pkg = types.ModuleType("fake_lib_zz")
+    pkg.__path__ = []
+    pkg.__version__ = "1.0"
+    utils = types.ModuleType("fake_lib_zz.utils")
+
+    class ScoreWeightingIndex:
+        def __init__(self, sequences=None, k=1):
+            """Build the index from reference sequences."""
+
+        def calculate(self, sequence):
+            """Calculate and return the score (float) for the provided sequence."""
+
+        def optimize(self, sequence, strict=True):
+            """Return a new sequence with preferred items only."""
+
+    ScoreWeightingIndex.__module__ = "fake_lib_zz.utils"
+    utils.ScoreWeightingIndex = ScoreWeightingIndex
+    pkg.utils = utils
+    sys.modules["fake_lib_zz"] = pkg
+    sys.modules["fake_lib_zz.utils"] = utils
+
+
+def _remove_fake_lib_zz():
+    sys.modules.pop("fake_lib_zz.utils", None)
+    sys.modules.pop("fake_lib_zz", None)
 
 
 class _Env:
@@ -112,7 +143,7 @@ class _Env:
 
 
 def test_classify_recognizes_the_module_shape():
-    assert sd_nodes._bypass_guard_classify(CAI_TB) == ("Bio.SeqUtils", "CodonUsage")
+    assert sd_nodes._bypass_guard_classify(SUBMODULE_TB) == ("fake_lib_zz.utils", "ScoreUsage")
     assert sd_nodes._bypass_guard_classify(ATTR_TB) == ("json", "load_all")
     assert sd_nodes._bypass_guard_classify(IMPORT_TB) == ("json", "load_all")
     print("ok test_classify_recognizes_the_module_shape")
@@ -133,24 +164,24 @@ def test_classify_rejects_the_kwarg_and_artist_shapes():
 
 def test_still_references_the_faulted_module():
     assert sd_nodes._bypass_guard_still_references(
-        RESOLVED_CODE, "Bio.SeqUtils", "CodonUsage") is True
+        RESOLVED_CODE, "fake_lib_zz.utils", "ScoreUsage") is True
     assert sd_nodes._bypass_guard_still_references(
-        "import Bio.SeqUtils.CodonUsage\n", "Bio.SeqUtils", "CodonUsage") is True
+        "import fake_lib_zz.utils.ScoreUsage\n", "fake_lib_zz.utils", "ScoreUsage") is True
     assert sd_nodes._bypass_guard_still_references(
-        "from Bio.SeqUtils.CodonUsage import CodonAdaptationIndex as C\n",
-        "Bio.SeqUtils", "CodonUsage") is True
+        "from fake_lib_zz.utils.ScoreUsage import ScoreWeightingIndex as C\n",
+        "fake_lib_zz.utils", "ScoreUsage") is True
     print("ok test_still_references_the_faulted_module")
 
 
 def test_drops_the_faulted_module_entirely():
     assert sd_nodes._bypass_guard_still_references(
-        BYPASS_CODE, "Bio.SeqUtils", "CodonUsage") is False
+        BYPASS_CODE, "fake_lib_zz.utils", "ScoreUsage") is False
     print("ok test_drops_the_faulted_module_entirely")
 
 
 def test_unparseable_code_is_conservative():
     assert sd_nodes._bypass_guard_still_references(
-        "def broken(:\n", "Bio.SeqUtils", "CodonUsage") is True
+        "def broken(:\n", "fake_lib_zz.utils", "ScoreUsage") is True
     print("ok test_unparseable_code_is_conservative")
 
 
@@ -165,9 +196,9 @@ def test_off_is_always_a_no_op():
     ctx = PlanContext(main_task="t")  # enable_bypass_after_fault_guard defaults False
     with _Env(**{ENV_FLAG: None}):
         assert sd_nodes._bypass_guard_update(
-            {"execution_stderr": CAI_TB}, ctx, ExecutionVerdict(status="failure")) == {}
+            {"execution_stderr": SUBMODULE_TB}, ctx, ExecutionVerdict(status="failure")) == {}
         assert sd_nodes._bypass_guard_update(
-            {"bypass_guard_fault": ("Bio.SeqUtils", "CodonUsage"),
+            {"bypass_guard_fault": ("fake_lib_zz.utils", "ScoreUsage"),
              "current_code": EngineerResponse(python_code=BYPASS_CODE, code_explanation="x")},
             ctx, _success()) == {}
     print("ok test_off_is_always_a_no_op")
@@ -177,8 +208,8 @@ def test_failure_records_the_fault():
     ctx = PlanContext(main_task="t", enable_bypass_after_fault_guard=True)
     with _Env(**{ENV_FLAG: None}):
         out = sd_nodes._bypass_guard_update(
-            {"execution_stderr": CAI_TB}, ctx, ExecutionVerdict(status="failure"))
-        assert out == {"bypass_guard_fault": ("Bio.SeqUtils", "CodonUsage")}
+            {"execution_stderr": SUBMODULE_TB}, ctx, ExecutionVerdict(status="failure"))
+        assert out == {"bypass_guard_fault": ("fake_lib_zz.utils", "ScoreUsage")}
         # A non-API failure records nothing.
         out2 = sd_nodes._bypass_guard_update(
             {"execution_stderr": NON_API_TB}, ctx, ExecutionVerdict(status="failure"))
@@ -203,7 +234,7 @@ def test_resolved_success_clears_the_fault_silently():
     ctx = PlanContext(main_task="t", enable_bypass_after_fault_guard=True)
     with _Env(**{ENV_FLAG: None}):
         state = {
-            "bypass_guard_fault": ("Bio.SeqUtils", "CodonUsage"),
+            "bypass_guard_fault": ("fake_lib_zz.utils", "ScoreUsage"),
             "current_code": EngineerResponse(python_code=RESOLVED_CODE, code_explanation="x"),
         }
         out = sd_nodes._bypass_guard_update(state, ctx, _success())
@@ -212,25 +243,30 @@ def test_resolved_success_clears_the_fault_silently():
 
 
 def test_bypass_after_fault_fires_the_nudge():
-    if __import__("importlib").util.find_spec("Bio") is None:
-        print("SKIP test_bypass_after_fault_fires_the_nudge: needs biopython")
-        return
+    _install_fake_lib_zz()
+    try:
+        _assert_the_nudge_fires()
+    finally:
+        _remove_fake_lib_zz()
+
+
+def _assert_the_nudge_fires():
     ctx = PlanContext(main_task="t", enable_bypass_after_fault_guard=True)
     with _Env(**{ENV_FLAG: None, REMOTE_ENV: None}):
         state = {
-            "bypass_guard_fault": ("Bio.SeqUtils", "CodonUsage"),
+            "bypass_guard_fault": ("fake_lib_zz.utils", "ScoreUsage"),
             "current_code": EngineerResponse(python_code=BYPASS_CODE, code_explanation="x"),
         }
         out = sd_nodes._bypass_guard_update(state, ctx, _success())
     assert out["bypass_after_fault_detected_live"] is True
     assert out["bypass_guard_nudges"] == 1
     assert out["bypass_guard_fault"] is None
-    assert "Bio.SeqUtils.CodonUsage" in out["bypass_after_fault_report"]
+    assert "fake_lib_zz.utils.ScoreUsage" in out["bypass_after_fault_report"]
     assert "NUDGE" in out["bypass_after_fault_report"]
     # The nudge carries the replacement CLASS's own method inventory, not just its
     # constructor — a constructor-only nudge leaves the engineer guessing the method name
     # instead of finding the real one.
-    assert "CodonAdaptationIndex(sequences" in out["bypass_after_fault_report"], (
+    assert "ScoreWeightingIndex(sequences" in out["bypass_after_fault_report"], (
         "constructor signature must still be present")
     assert "calculate(self, sequence)" in out["bypass_after_fault_report"], (
         "the class's own method inventory must be appended too")
@@ -246,7 +282,7 @@ def test_nudge_is_bounded_to_once_per_step():
     ctx = PlanContext(main_task="t", enable_bypass_after_fault_guard=True)
     with _Env(**{ENV_FLAG: None}):
         state = {
-            "bypass_guard_fault": ("Bio.SeqUtils", "CodonUsage"),
+            "bypass_guard_fault": ("fake_lib_zz.utils", "ScoreUsage"),
             "bypass_guard_nudges": 1,  # already nudged once
             "current_code": EngineerResponse(python_code=BYPASS_CODE, code_explanation="x"),
         }
@@ -306,12 +342,12 @@ def _run_engineer(ctx, bypass_report):
             return types.SimpleNamespace(text="```python\nprint(1)\n```")
 
     state = {
-        "step": Step(sub_task="compute CAI", sub_task_agent="engineer",
-                     bullet_points=["use biopython"]),
+        "step": Step(sub_task="compute the score", sub_task_agent="engineer",
+                     bullet_points=["use the scoring library"]),
         "attempts": 1,  # bumped to 2 -> retry mode
         "current_code": EngineerResponse(python_code=BYPASS_CODE, code_explanation="x"),
         "current_execution_verdict": ExecutionVerdict(status="success"),
-        "execution_stdout": "gene1: CAI=0.9016\n",
+        "execution_stdout": "item1: score=0.9016\n",
         "execution_stderr": "",
         "execution_returncode": 0,
         "execution_timed_out": False,
@@ -333,11 +369,11 @@ def _run_engineer(ctx, bypass_report):
 
 
 def test_engineer_node_injects_the_nudge_and_clears_it():
-    report = sd_nodes._bypass_guard_report("Bio.SeqUtils", "CodonUsage")
+    report = sd_nodes._bypass_guard_report("fake_lib_zz.utils", "ScoreUsage")
     on = _run_engineer(PlanContext(main_task="t", enable_bypass_after_fault_guard=True), report)
     off = _run_engineer(PlanContext(main_task="t"), None)
     assert "BYPASS-AFTER-FAULT NOTE" in on
-    assert "Bio.SeqUtils.CodonUsage" in on
+    assert "fake_lib_zz.utils.ScoreUsage" in on
     assert "BYPASS-AFTER-FAULT NOTE" not in off
     # stale step verdict must NOT be shown alongside the bypass note
     assert "stale, unrelated requirement" not in on
@@ -350,11 +386,11 @@ def test_engineer_node_injects_the_nudge_and_clears_it():
 def test_render_retry_context_bypass_mode_shows_stdout_and_note():
     block = render_retry_context(
         attempts=2, max_attempts=4, last_code=BYPASS_CODE, last_stderr=None,
-        last_stdout="gene1: CAI=0.9016\n", last_returncode=0, last_timed_out=False,
+        last_stdout="item1: score=0.9016\n", last_returncode=0, last_timed_out=False,
         last_fix_suggestion=None, error_history=[],
         bypass_after_fault_report="**BYPASS-AFTER-FAULT NOTE (deterministic...) test-marker**",
     )
-    assert "gene1: CAI=0.9016" in block
+    assert "item1: score=0.9016" in block
     assert "BYPASS-AFTER-FAULT NOTE" in block
     assert "test-marker" in block
     print("ok test_render_retry_context_bypass_mode_shows_stdout_and_note")
@@ -363,7 +399,7 @@ def test_render_retry_context_bypass_mode_shows_stdout_and_note():
 def test_render_retry_context_off_is_byte_identical():
     kwargs = dict(
         attempts=2, max_attempts=4, last_code=BYPASS_CODE, last_stderr=None,
-        last_stdout="gene1: CAI=0.9016\n", last_returncode=0, last_timed_out=False,
+        last_stdout="item1: score=0.9016\n", last_returncode=0, last_timed_out=False,
         last_fix_suggestion=None, error_history=[],
     )
     off = render_retry_context(**kwargs)

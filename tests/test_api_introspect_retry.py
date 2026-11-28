@@ -68,8 +68,8 @@ ZeroDivisionError: division by zero
 # nothing to introspect — the fix is to install it — so this must keep parsing as nothing.
 MISSING_MOD_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 1, in <module>
-    import cobaya
-ModuleNotFoundError: No module named 'cobaya'
+    import pkg_zz_absent
+ModuleNotFoundError: No module named 'pkg_zz_absent'
 """
 # DOTTED ModuleNotFoundError: the parent package IS installed and the leaf was REMOVED. Both
 # facts are in the text, so the ordinary module-shape report applies. Stdlib parent, so the
@@ -81,8 +81,8 @@ ModuleNotFoundError: No module named 'json.decoder_all'
 """
 # CPython appends one of these tails depending on why the leaf is missing; neither changes the
 # two facts before it.
-SUBMODULE_TAIL_TB = ("ModuleNotFoundError: No module named 'Bio.SeqUtils.CodonUsage'; "
-                     "'Bio.SeqUtils' is not a package\n")
+SUBMODULE_TAIL_TB = ("ModuleNotFoundError: No module named 'somepkg.utils.ScoreUsage'; "
+                     "'somepkg.utils' is not a package\n")
 # Nothing to import, so nothing to report: the parent is absent too.
 SUBMODULE_NO_PARENT_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 1, in <module>
@@ -245,7 +245,7 @@ def test_dotted_module_not_found_is_the_module_shape():
     # The bare form is still NOT accepted on stderr — that path stays strict.
     assert classify_api_error("No module named 'json.decoder_all'\n") is None
     # CPython's trailing variants do not disturb the two facts before them.
-    assert classify_api_error(SUBMODULE_TAIL_TB) == ("module", "Bio.SeqUtils", "CodonUsage")
+    assert classify_api_error(SUBMODULE_TAIL_TB) == ("module", "somepkg.utils", "ScoreUsage")
     assert classify_api_error(
         "ModuleNotFoundError: No module named 'a.b'; 'a' has no attribute 'b'") == (
         "module", "a", "b")
@@ -285,21 +285,21 @@ def test_leading_word_matching_surfaces_a_semantic_rename():
     """difflib alone scores a renamed symbol against its replacement below the cutoff, so the
     report would claim no similar name exists with the replacement in the same module. Synthetic
     module, so no third-party package is needed."""
-    names = ["CodonAdaptationIndex", "GC123", "GC_skew", "Seq", "gc_fraction",
-             "molecular_weight", "nt_search", "seq1", "seq3", "translate"]
-    mod = types.ModuleType("fake_sequtils_zz")
+    names = ["ScoreWeightingIndex", "AB123", "AB_skew", "Rec", "ab_fraction",
+             "total_weight", "rec_search", "rec1", "rec3", "translate"]
+    mod = types.ModuleType("fake_utils_zz")
     mod.__version__ = "1.87"
     for n in names:
         setattr(mod, n, type(n, (), {}) if n[0].isupper() else (lambda *a, **k: None))
-    sys.modules["fake_sequtils_zz"] = mod
+    sys.modules["fake_utils_zz"] = mod
     try:
         # The premise of the change: difflib alone does NOT find it.
-        assert difflib.get_close_matches("CodonUsage", names, cutoff=0.5) == []
-        report = introspect_local("fake_sequtils_zz", "CodonUsage")
-        assert "ABSENT: fake_sequtils_zz.CodonUsage" in report, report
+        assert difflib.get_close_matches("ScoreUsage", names, cutoff=0.5) == []
+        report = introspect_local("fake_utils_zz", "ScoreUsage")
+        assert "ABSENT: fake_utils_zz.ScoreUsage" in report, report
         assert "CLOSEST EXISTING NAMES" in report, report
         candidates = report.split("CLOSEST EXISTING NAMES")[1].split("ALL PUBLIC NAMES")[0]
-        assert "CodonAdaptationIndex" in candidates, report
+        assert "ScoreWeightingIndex" in candidates, report
 
         # …and it must not have turned a normal miss into noise: json's candidate list is still
         # exactly difflib's two hits, with no leading-word additions.
@@ -309,8 +309,8 @@ def test_leading_word_matching_surfaces_a_semantic_rename():
                   if l.startswith("  ") and not l.startswith("      ")]
         assert listed == ["load", "loads"], listed
     finally:
-        sys.modules.pop("fake_sequtils_zz", None)
-    print("ok test_leading_word_matching_surfaces_a_semantic_rename: CodonAdaptationIndex found, "
+        sys.modules.pop("fake_utils_zz", None)
+    print("ok test_leading_word_matching_surfaces_a_semantic_rename: ScoreWeightingIndex found, "
           "json unchanged")
 
 
@@ -397,17 +397,17 @@ def test_introspect_callable_class_local_proves_the_class_or_says_nothing():
 # what surfaces the answer.
 
 
-def _fake_cai_pkg_zz():
+def _fake_index_pkg_zz():
     """A `dict` subclass with two real methods, plus a class with no builtin base."""
-    mod = types.ModuleType("fake_cai_zz")
+    mod = types.ModuleType("fake_index_zz")
     mod.__version__ = "1.87"
 
-    class CaiIndexZZ(dict):
+    class ScoreIndexZZ(dict):
         def calculate(self, sequence):
-            """Calculate and return the CAI (float) for the provided DNA sequence."""
+            """Calculate and return the score (float) for the provided sequence."""
 
-        def optimize(self, sequence, seq_type="DNA", strict=True):
-            """Return a new DNA sequence with preferred codons only."""
+        def optimize(self, sequence, seq_type="A", strict=True):
+            """Return a new sequence with preferred items only."""
 
     class PlainZZ:                       # no builtin base: the unchanged path
         def merge(self, other):
@@ -416,37 +416,37 @@ def _fake_cai_pkg_zz():
         def to_frame(self):
             """Return the contents as a table."""
 
-    for obj in (CaiIndexZZ, PlainZZ):
-        obj.__module__ = "fake_cai_zz"
+    for obj in (ScoreIndexZZ, PlainZZ):
+        obj.__module__ = "fake_index_zz"
         setattr(mod, obj.__name__, obj)
-    sys.modules["fake_cai_zz"] = mod
+    sys.modules["fake_index_zz"] = mod
     return mod
 
 
 def _class_report_zz(type_name, attr):
     from cmbagent_lg.self_debug.api_introspect import introspect_class_local
     return introspect_class_local({"type": type_name, "attr": attr,
-                                   "modules": ["fake_cai_zz"],
-                                   "froms": [["fake_cai_zz", type_name]]})
+                                   "modules": ["fake_index_zz"],
+                                   "froms": [["fake_index_zz", type_name]]})
 
 
 def test_own_api_is_rendered_in_full_when_nothing_matched():
-    _fake_cai_pkg_zz()
+    _fake_index_pkg_zz()
     try:
-        # The premise: no matcher bridges cai_for_gene -> calculate, and loosening one to try
+        # The premise: no matcher bridges score_for_item -> calculate, and loosening one to try
         # would only buy false candidates.
-        assert difflib.get_close_matches("cai_for_gene", ["calculate", "optimize"],
+        assert difflib.get_close_matches("score_for_item", ["calculate", "optimize"],
                                          cutoff=0.5) == []
-        rep = _class_report_zz("CaiIndexZZ", "cai_for_gene")
-        assert "ABSENT: CaiIndexZZ.cai_for_gene" in rep, rep
+        rep = _class_report_zz("ScoreIndexZZ", "score_for_item")
+        assert "ABSENT: ScoreIndexZZ.score_for_item" in rep, rep
         assert "CLOSEST EXISTING ATTRIBUTES" not in rep, "nothing matched; do not claim a match"
         assert "THIS CLASS'S OWN PUBLIC API (2)" in rep, rep
 
         # The decisive fact a bare name dump withholds: signature AND summary line.
         own_block = rep.split("OWN PUBLIC API")[1].split("NOTE:")[0]
         assert "calculate(self, sequence)" in own_block, own_block
-        assert "Calculate and return the CAI (float)" in own_block, own_block
-        assert "optimize(self, sequence, seq_type='DNA', strict=True)" in own_block, own_block
+        assert "Calculate and return the score (float)" in own_block, own_block
+        assert "optimize(self, sequence, seq_type='A', strict=True)" in own_block, own_block
         # …and the 11 inherited dict methods are NOT rendered as if they were this API.
         for noise in ("clear", "fromkeys", "setdefault", "popitem", "keys"):
             assert noise not in own_block, f"{noise!r} is a dict method, not this class's API"
@@ -460,28 +460,28 @@ def test_own_api_is_rendered_in_full_when_nothing_matched():
             assert inherited in rep.split("ALL PUBLIC ATTRIBUTES")[1], inherited
         assert "may not be a method at all" in rep, "the module-function NOTE must survive"
     finally:
-        sys.modules.pop("fake_cai_zz", None)
+        sys.modules.pop("fake_index_zz", None)
     print("ok test_own_api_is_rendered_in_full_when_nothing_matched: calculate() surfaced with "
           "its signature, dict methods marked inherited")
 
 
 def test_a_matched_candidate_still_takes_the_measured_working_path():
     """When a candidate DOES match, the own-api fallback must stay out of the way."""
-    _fake_cai_pkg_zz()
+    _fake_index_pkg_zz()
     try:
-        rep = _class_report_zz("CaiIndexZZ", "calculte")     # a typo difflib DOES bridge
+        rep = _class_report_zz("ScoreIndexZZ", "calculte")     # a typo difflib DOES bridge
         assert "CLOSEST EXISTING ATTRIBUTES" in rep, rep
         assert "calculate(self, sequence)" in rep, rep
         assert "OWN PUBLIC API" not in rep, "the fallback must not fire when a candidate matched"
         assert "No similarly-named attribute found" not in rep, rep
     finally:
-        sys.modules.pop("fake_cai_zz", None)
+        sys.modules.pop("fake_index_zz", None)
     print("ok test_a_matched_candidate_still_takes_the_measured_working_path")
 
 
 def test_class_without_a_builtin_base_is_unchanged_in_shape():
     """No builtin base ⇒ nothing is inherited ⇒ the exhaustive list keeps its single-line form."""
-    _fake_cai_pkg_zz()
+    _fake_index_pkg_zz()
     try:
         rep = _class_report_zz("PlainZZ", "concatenate")
         assert "ABSENT: PlainZZ.concatenate" in rep, rep
@@ -496,7 +496,7 @@ def test_class_without_a_builtin_base_is_unchanged_in_shape():
                      if l.startswith("  ")]
         assert len(own_lines) <= 12, len(own_lines)
     finally:
-        sys.modules.pop("fake_cai_zz", None)
+        sys.modules.pop("fake_index_zz", None)
     print("ok test_class_without_a_builtin_base_is_unchanged_in_shape")
 
 
@@ -624,7 +624,7 @@ def test_instance_attribute_stays_silent_when_it_cannot_be_proven():
 # keyword with a TypeError — provable, and reported here. A signature ending in **kwargs
 # forwards the keyword several frames deeper, where it raises AttributeError, not TypeError;
 # that is the artist_kwarg shape below, and it must never classify as "signature".
-# Synthetic module, so the test does not depend on scanpy being installed.
+# Synthetic module, so the test does not depend on a third-party plotting wrapper being installed.
 
 SIG_UNEXPECTED_KWARG_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 2, in <module>
@@ -644,12 +644,12 @@ SIG_ARITY_CODE = "import fake_sig_zz as fsz\nfsz.strict_fn(1, 2, 3, 4)\n"
 # shape.
 DPI_TB = """Traceback (most recent call last):
   File "/w/codebase/step_1.py", line 44, in run_pipeline
-    sc.pl.pca(adata, color='cell_type', show=False, save='pca.png', dpi=150)
+    sp.scatter(table, color='group', show=False, save='scatter.png', dpi=150)
   File "/w/site-packages/matplotlib/artist.py", line 1271, in _update_props
     raise AttributeError(
 AttributeError: PathCollection.set() got an unexpected keyword argument 'dpi'
 """
-DPI_CODE = "import scanpy as sc\nsc.pl.pca(adata, dpi=150)\n"
+DPI_CODE = "import somepkg.plotting as sp\nsp.scatter(table, dpi=150)\n"
 
 
 def _fake_sig_zz():
@@ -759,7 +759,7 @@ def test_artist_kwarg_report_names_the_real_properties():
         assert "ABSENT: PathCollection.set_dpi" in full, full
         assert "API REPORT" in full, full
         # Distinct steer from the module/instance/signature shapes: must NOT claim the top-level
-        # name (sc.pl.pca) is wrong — only that the specific kwarg is invalid deeper in.
+        # name (sp.scatter) is wrong — only that the specific kwarg is invalid deeper in.
         assert "top-level function name is wrong" not in full or "not evidence" in full, full
         assert "Do not resubmit the same call" in full, full
 

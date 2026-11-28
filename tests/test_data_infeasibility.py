@@ -1,11 +1,11 @@
 """A code-gate failure that is a fact about the DATA is named and bounded.
 
 `StepVerdict.infeasible_requirements` gives the GOAL gate a way to say "not possible
-here". The CODE gate had none: a model that cannot be fitted on this cohort was an
-anonymous `returncode 1`, retried until the budget was gone. metabric Project4 step 5
-spent four of its eight attempts there, three of them on the identical lifelines
-`ConvergenceError('delta contains nan value(s)')` from a clusters x INTCLUST interaction
-design that is rank-deficient on 1,392 samples.
+here". The CODE gate had none: a model that cannot be fitted on this dataset was an
+anonymous `returncode 1`, retried until the budget was gone. Step 5 of one benchmark-fleet
+project spent four of its eight attempts there, three of them on a third-party fitting
+library's identical `ConvergenceError('delta contains nan value(s)')` from a clusters x
+GROUP_COL interaction design that is rank-deficient on 1,392 samples.
 
 Two deterministic jobs, no model call. COUNT each numerical fault quietly, per marker;
 then, once the SAME marker has come back `max_data_infeasibility_repeats` times, STATE
@@ -39,16 +39,16 @@ from cmbagent_lg.self_debug import nodes as sd_nodes
 from cmbagent_lg.self_debug.data_infeasibility import classify, observe, retries_spent
 from cmbagent_lg.self_debug.schemas import EngineerResponse, ExecutionVerdict
 
-# The real traceback tail, from codebase/step_5_failure_4.log.
+# The shape of the real traceback tail (codebase/step_5_failure_4.log), library names replaced.
 CONVERGENCE = (
     'Traceback (most recent call last):\n'
     '  File "step_5.py", line 118, in <module>\n'
-    '    cph.fit(design, duration_col="OS_MONTHS", event_col="event")\n'
-    '  File ".../lifelines/fitters/coxph_fitter.py", line 1572, in '
-    '_newton_raphson_for_efron_model\n'
+    '    model.fit(design, target_col="COL_T", weight_col="w")\n'
+    '  File ".../somepkg/fitters/regression_fitter.py", line 1572, in '
+    '_newton_raphson_step\n'
     "    raise ConvergenceError('delta contains nan value(s)')\n"
-    'lifelines.exceptions.ConvergenceError: delta contains nan value(s). '
-    'Convergence halted. Please see the following tips in the lifelines documentation\n'
+    'somepkg.exceptions.ConvergenceError: delta contains nan value(s). '
+    'Convergence halted. Please see the following tips in the somepkg documentation\n'
 )
 
 
@@ -58,7 +58,7 @@ def _rt(ctx):
 
 def _state(**kw):
     st = {
-        "step": Step(sub_task="competing risks", sub_task_agent="engineer",
+        "step": Step(sub_task="grouped regression", sub_task_agent="engineer",
                      bullet_points=["fit the interaction model"]),
         "step_number": 5,
         "attempts": 1,
@@ -80,7 +80,7 @@ _OK = ExecutionVerdict(status="success")
 
 @pytest.mark.parametrize("text,label", [
     (CONVERGENCE, "non_convergence"),
-    ("lifelines ConvergenceError: delta contains nan value(s)", "non_convergence"),
+    ("somepkg ConvergenceError: delta contains nan value(s)", "non_convergence"),
     ("RuntimeWarning: the model failed to converge", "non_convergence"),
     ("numpy.linalg.LinAlgError: Singular matrix", "singular_design"),
     ("statsmodels: the design matrix is rank-deficient", "singular_design"),
@@ -94,11 +94,11 @@ def test_data_faults_are_recognised(text, label):
 
 
 @pytest.mark.parametrize("text", [
-    "KeyError: 'OS_MONTHS'",
+    "KeyError: 'COL_T'",
     "TypeError: unsupported operand type(s) for +: 'int' and 'str'",
     "ValueError: could not convert string to float: 'NA'",
     "FileNotFoundError: [Errno 2] No such file or directory: 'data/x.csv'",
-    "ModuleNotFoundError: No module named 'sksurv'",
+    "ModuleNotFoundError: No module named 'pkg_zz_absent'",
     "[killed: TimeoutExpired after 600s]",
     "",
     None,
@@ -224,7 +224,7 @@ def test_a_missing_package_still_escalates_instead(tmp_path):
                 numeric_fault_seen={marker: [1, 2, 3]},
                 current_execution_verdict=ExecutionVerdict(
                     status="failure", failure_kind="missing_module",
-                    error_summary="No module named 'sksurv'"))
+                    error_summary="No module named 'pkg_zz_absent'"))
     assert sd_nodes.route_after_execution_evaluator(st, _rt(ctx)) == "escalation"
 
 
@@ -272,7 +272,7 @@ def test_the_graph_stops_early_and_leaves_the_record(tmp_path, monkeypatch):
     ctx = PlanContext(main_task="t", max_n_attempts=8, enable_preflight=False,
                       enable_intent_gate=False, enable_escalation=False,
                       vlm_enabled=False)
-    step = Step(sub_task="competing risks", sub_task_agent="engineer",
+    step = Step(sub_task="grouped regression", sub_task_agent="engineer",
                 bullet_points=["fit the interaction model"])
     out = graph.invoke({"step": step, "step_number": 5, "work_dir": str(tmp_path)},
                        context=ctx)
@@ -283,7 +283,7 @@ def test_the_graph_stops_early_and_leaves_the_record(tmp_path, monkeypatch):
     rec = json.loads(
         (tmp_path / "logs" / "step_5_infeasible_execution.json").read_text())
     assert rec["seen_on_attempts"] == [1, 2, 3]
-    assert rec["sub_task"] == "competing risks"
+    assert rec["sub_task"] == "grouped regression"
 
 
 if __name__ == "__main__":
