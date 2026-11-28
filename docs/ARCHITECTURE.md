@@ -24,7 +24,7 @@ across tasks.
 | `cli.py` | `cmbagent-lg-cost` — per-model and per-agent-tag cost/tokens/latency, read back from Langfuse. |
 | `ocr.py` | `ocr_pdf_to_dir` — Mistral OCR of a PDF to `document.md` + figures (optional dependency). |
 | `planning/` | `planner ↔ plan_reviewer` graph producing `Plan` / `Step` / `Review`. |
-| `self_debug/` | Engineer step execution: engineer → executor → two evaluator gates, plus preflight, API checks, escape hatches, remote-execution backend. Three deterministic no-model modules sit on that path: `output_postcondition.py` (a clean run that did not write an output the step declared, or that changed a file the step says to leave as it is, is bounced before any evaluator), `data_infeasibility.py` (a code-gate failure that is a fact about the data — non-convergence, a singular design — is named and bounded instead of retried to the cap), and `infeasibility_check.py` (the step evaluator's "this is impossible here" claim is resolved against the installed environment and the run's own artifacts rather than believed). |
+| `self_debug/` | Engineer step execution: engineer → executor → two evaluator gates, plus preflight, API checks, escape hatches, remote-execution backend. Three deterministic no-model modules sit on that path: `output_postcondition.py` (a clean run that did not write an output the step declared, or that changed a file the step says to leave as it is, is bounced before any evaluator), `data_infeasibility.py` (a code-gate failure that is a fact about the data — non-convergence, a singular design — is named and bounded instead of retried to the cap), and `infeasibility_check.py` (the step evaluator's "this is impossible here" claim is resolved against the installed environment and the run's own artifacts rather than believed). Two small helpers serve them: `check_messages.py` (what the no-model checks told the engineer, shown to the step evaluator) and `attempt_budget.py` (the attempt cap every router reads, and the one grace attempt). |
 | `researcher/` | Researcher step execution: report writer → `step_evaluator` → `claim_auditor`. |
 | `deep_research/` | Orchestrator: run each step, optionally re-plan the tail, checkpoint. |
 | `vlm/` | Multimodal grounding — image discovery/encoding (`images.py`) and the `image_reviewer` node (`reviewer.py`). No graph of its own. |
@@ -137,8 +137,35 @@ START ─(route_start)┤        ▲                  │                       
     If an attempt had already been bounced over that path, the engineer's next prompt
     carries both messages and says which one stands (`output_conflict_note`), and the log
     has `[output_postcondition] conflict with the step evaluator on <path>: evaluator's
-    reading stands`. The attempts already used are not given back: a conflict first seen on
-    the last attempt still ends the step.
+    reading stands`. The attempts already used are not given back, with one exception: the
+    grace attempt below.
+- *The grace attempt* (`attempt_budget.py`). A conflict settled on the last attempt
+  `max_n_attempts` allows would end the step before the engineer could act on what it was
+  just told, so that case, and only that case, gets one more attempt. It is granted by
+  `step_evaluator` when `arbitrate_with_step_evaluator` settled a path on this rejection
+  (a waiver, with or without an earlier bounce) and by `output_postcondition` when it sent
+  the attempt back for a changed protected file; both require `attempts == max_n_attempts`
+  and no earlier grant, so a step uses at most `max_n_attempts + 1` attempts. A bounce for
+  a declared output that was not written, a crash and an ordinary rejection at the cap end
+  the step as before.
+  - The grant is the state key `grace_attempt` (`{"granted_after_attempt", "attempt",
+    "source", "reason", ...}`), also written to `logs/step_N_grace_attempt.json` and logged
+    as `[grace_attempt] step N: attempt K was the last of K and ... → one extra attempt`.
+  - Every router compares `attempts` with `attempt_cap(state, ctx)` (`max_n_attempts`, plus
+    one once `grace_attempt` is set): `route_after_step_evaluator`,
+    `route_after_execution_evaluator` (the cap and the bypass nudge),
+    `route_after_output_postcondition`, `route_after_image_reviewer`, and `api_preflight`'s
+    "last attempt" rule with the engineer's free re-ask after it.
+  - The grace attempt is an ordinary attempt numbered `max_n_attempts + 1`: its script, log,
+    verdict file and step-history tag carry that number, it runs under the same
+    `code_execution_timeout`, and escalation, the data fixer and the image-review budget
+    apply as on any last attempt. The engineer's prompt reads `Attempt K+1 of K+1`, says
+    that the attempt is extra and why, and carries the conflict note or the bounce.
+  - `deep_research` copies `grace_attempt: true` and `grace_reason` into the step's outcome
+    (`logs/deep_research_run.json`); `attempts` there and in `analysis_status.json` is the
+    real count, `max_n_attempts + 1`. `_step_exhausted` still compares with
+    `max_n_attempts`, so a step that fails its grace attempt has spent its budget and may be
+    answered by the replanner like any other.
 - `data_infeasibility` (no node of its own, no model call): `execution_evaluator` also
   matches each code-gate failure against a small table of numerical-failure phrases
   (`ConvergenceError` / `delta contains nan`, a singular or rank-deficient design, perfect
@@ -181,6 +208,32 @@ START ─(route_start)┤        ▲                  │                       
 Two LLM gates share one retry budget: `execution_evaluator` asks only whether the code *ran*
 cleanly, `step_evaluator` whether the run *achieved* the sub-task. Two parallel trails feed the
 retries — `error_history` (code failures) and `step_feedback_history` (goal misses).
+
+A third trail is for the step evaluator alone (`check_messages.py`). `step_feedback_history`
+holds only its own feedback, so a script that changed because a no-model check asked for it
+had no explanation in its prompt. Each deterministic message the engineer receives is recorded
+as one entry in `deterministic_messages`: the check, the attempt, one line saying what the
+check found and what the engineer was told, and the paths involved.
+
+| Recorded by | When |
+| --- | --- |
+| `output_postcondition` | a clean run sent back for a declared output it did not write, or for a protected file it changed (one entry each) |
+| `static_preflight` | a script refused because it does not parse, loads a bundled example dataset, or never prints |
+| `api_preflight` | a script not run because it uses names the installed packages do not have |
+| `engineer` (`api_introspect`) | the installed-API report given after a run failed on a missing name |
+| `execution_evaluator` | the `input_search` note (the opened path does not exist, the file is elsewhere) and the bypass-after-fault nudge |
+| `step_evaluator` | what the engine added to its own verdict: a refuted infeasibility declaration, and a conflict `arbitrate_with_step_evaluator` settled |
+
+The entries since the evaluator's last verdict on the step are rendered into its prompt as the
+section `MESSAGES FROM AUTOMATIC CHECKS`, between its own prior feedback and the sub-task,
+labelled as produced by code, with one instruction: when an instruction listed there
+contradicts the sub-task as written, say so in `feedback`, naming the check, and judge by the
+sub-task. A verdict from the evaluator's model empties the record; an evaluator error or a
+failed-closed attempt keeps it. Lengths are bounded three times: an entry is one line of at
+most 220 characters with at most 4 paths of 100 characters (the rest counted), state keeps the
+newest 12 entries, and the prompt shows the newest 6 within 2000 characters, dropping the
+oldest first and saying how many are not shown. A step no check has spoken on has no such
+state key and its prompt is unchanged. `StepVerdict` is unchanged.
 
 Execution has two backends behind the same `executor` node: a local subprocess (own process group,
 `cwd = work_dir`, so relative `data/<f>` writes land in `{work_dir}/data/`), and a remote guest
@@ -413,7 +466,7 @@ researcher stay creative.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `max_n_attempts` | `int` | `3` | Engineer/writer attempts per step; the budget every bounded loop also draws on. |
+| `max_n_attempts` | `int` | `3` | Engineer/writer attempts per step; the budget every bounded loop also draws on. An engineer step gets one more in one case: a conflict between `output_postcondition` and the step evaluator settled on the last attempt (the grace attempt). |
 | `engineer_append_instructions` | `str` | `""` | Extra engineer prompt text. |
 | `evaluator_append_instructions` | `str` | `""` | Judging guidance; the evaluators only. |
 | `shared_append_instructions` | `str` | `""` | Operator text for the engineer **and** both evaluators: facts about the environment, and about what counts as a finished step. The engineer's own block also reaches the evaluators under an explicit "instructions the engineer was given" header, so a fact stated once cannot reach only half the loop. |
@@ -486,7 +539,8 @@ researcher stay creative.
 
 Two structural rules hold across the system. Every bounded loop is bounded **twice** — image review,
 API pre-flight bounces, the bypass nudge and the claim audit each have their own ceiling *and*
-consume the shared `max_n_attempts`; the adaptive loop is bounded by `max_adaptations` and by
+consume the shared `max_n_attempts` (for an engineer step, `attempt_cap`: one more after the single
+grace attempt, never two); the adaptive loop is bounded by `max_adaptations` and by
 `maximum_number_of_steps_in_plan`. And every optional feature is **non-fatal**: the ReAct
 engineer/researcher fall back to their plain nodes on any error, the data fixer's exceptions are
 no-ops, the intent gate fails open, and the adaptive reviewer/replanner/formatter degrade to "keep
