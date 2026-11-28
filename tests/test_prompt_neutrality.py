@@ -120,6 +120,7 @@ DENYLIST = {
     "metabric": r"metabric",
     "tcga": r"tcga",
     "cohort": r"cohort",
+    "follow-up time": r"follow" + _SEP + r"up" + _SEP + r"(?:time|period|duration)",
     "patient": r"(?<![a-z])patients?(?![a-z])",
     "clinical": r"clinical",
     "cancer": r"cancer",
@@ -138,6 +139,9 @@ DENYLIST = {
     "chembl": r"chembl|pubchem",
     "biopython": r"biopython|(?-i:\bBio\.[A-Z])",
     "codon": r"codon",
+    # textbook physics examples
+    "oscillation": r"oscillat",
+    "pendulum": r"pendulum",
 }
 _PATTERNS = {term: re.compile(rx, re.I) for term, rx in DENYLIST.items()}
 
@@ -440,10 +444,13 @@ def test_the_scan_sees_what_it_should():
                        ("fine-\ngray", "fine-gray"), ("Kaplan-Meier", "kaplan-meier"), ("a Cox model", "cox"),
                        ("the cohort", "cohort"), ("SMILES strings", "smiles"), ("10 Mpc/h", "mpc"),
                        ("M_sun", "msun"), ("the kSZ signal", "sz effect"), ("halo mass function", "mass function"),
-                       ("import astropy", "astro"), ("TCGA-BRCA", "tcga"), ("scRNA-seq", "rna/dna")):
+                       ("import astropy", "astro"), ("TCGA-BRCA", "tcga"), ("scRNA-seq", "rna/dna"),
+                       ("follow-up time", "follow-up time"), ("the follow\nup period", "follow-up time"),
+                       ("a damped oscillation", "oscillation"), ("an oscillator", "oscillation")):
         assert term in _terms(text), (text, _terms(text))
     assert not _terms("Cambridge; classify the classes; a halogen lamp; behalf; tinkering; general; generic; "
-                      "it survives; a probability mass function; smiles; sizes; patiently; the soapstone")
+                      "it survives; a probability mass function; smiles; sizes; patiently; the soapstone; "
+                      "a follow-up question; follow up on the time limit")
     # Docstrings are left out, every other literal is read, f-string parts included.
     src = ('"""Module doc about the CMB."""\nX = "plain"\ndef f(z):\n    """Doc on halos."""\n'
            '    return f"at redshift {z}"\n')

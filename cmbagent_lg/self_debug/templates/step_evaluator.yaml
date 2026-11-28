@@ -225,7 +225,7 @@ empty_input_dir_rule: |
           the step is UNFULFILLABLE and must not be satisfied with invented
           data. Do not ask for another attempt at inventing it.
         * The sub-task asks the script to CREATE the data itself (e.g.
-          "simulate a damped oscillation and save it", "generate a synthetic
+          "simulate a noisy straight line and save it", "generate a synthetic
           dataset", "compute and write X"). Then producing data IS the point of
           the step and is completely correct — an empty input directory is
           EXPECTED. Judge the step normally and do NOT flag fabrication.
@@ -276,7 +276,7 @@ infeasible_rules: |
     Use this ONLY for a genuine impossibility you can point at:
       - a method/model/API that no installed library provides (a missing PACKAGE is
         NOT this: it can be installed, so that is an ordinary unmet requirement);
-      - a variable, column, follow-up time or label the available data does not
+      - a variable, column, time stamp or label the available data does not
         contain;
       - a comparison that needs data this run was never given.
     Do NOT use it for work the engineer simply has not done yet, for a result that
