@@ -21,6 +21,7 @@ from langgraph.runtime import Runtime
 
 from cmbagent_lg.context import PlanContext
 from cmbagent_lg.llms import chat_model
+from cmbagent_lg.self_debug.attempt_budget import attempt_cap
 from cmbagent_lg.self_debug.schemas import ImageReview
 from cmbagent_lg.self_debug.state import DebugState
 from cmbagent_lg.timing import timed_node
@@ -139,14 +140,15 @@ def route_after_image_reviewer(
 ) -> str:
     """Plot gate: a fixable figure defect + budget left → engineer (revise the
     plot); otherwise → step_evaluator (judge the goal). Bounded by
-    `max_vlm_review_attempts` AND the shared engineer attempt budget."""
+    `max_vlm_review_attempts` AND the shared engineer attempt budget (`attempt_cap`:
+    `max_n_attempts`, or one more on a step that was granted its grace attempt)."""
     ctx = runtime.context
     review = state.get("current_image_review")
     if review is None or not review.needs_revision:
         return "step_evaluator"
     if state.get("vlm_review_attempts", 0) >= ctx.max_vlm_review_attempts:
         return "step_evaluator"
-    if state.get("attempts", 0) >= ctx.max_n_attempts:
+    if state.get("attempts", 0) >= attempt_cap(state, ctx):
         return "step_evaluator"
     return "engineer"
 

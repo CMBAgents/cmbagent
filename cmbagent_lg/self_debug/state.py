@@ -27,6 +27,13 @@ class DebugState(TypedDict, total=False):
 
     # Retry budget
     attempts: int  # bumped by the engineer node at the start of each attempt
+    # The step's one grace attempt (`self_debug/attempt_budget.py`): set when a
+    # contradiction between `output_postcondition` and the step evaluator was settled on
+    # the last attempt `max_n_attempts` allows, so the engineer gets one attempt to act
+    # on it. `{"step_number", "granted_after_attempt", "attempt", "source", "reason",
+    # "at"}`; its presence raises the cap every router reads (`attempt_cap`) by one and
+    # prevents a second grant. Absent on every other step and on old checkpoints.
+    grace_attempt: Optional[dict]
     # One-shot per step: set True once the escalation node has run.
     escalated: bool
     escalation_reason: Optional[str]
@@ -257,6 +264,15 @@ class DebugState(TypedDict, total=False):
     #                           sees its own prior feedback on later attempts
     error_history: List[str]
     step_feedback_history: List[str]
+    # What the deterministic checks told the engineer since the step evaluator's last
+    # verdict (`self_debug/check_messages.py`): one short entry per message, `{"check",
+    # "attempt", "reason", "paths", "more_paths"}`, oldest first and at most
+    # `check_messages.MAX_KEPT`; `deterministic_messages_dropped` counts the older ones
+    # dropped from the list. Rendered into the step evaluator's prompt, labelled as
+    # produced by code, and emptied when the evaluator's model returns a verdict. Absent
+    # on a step no check has spoken on, whose prompt is then unchanged.
+    deterministic_messages: Optional[List[dict]]
+    deterministic_messages_dropped: int
 
     # Evaluator model failures (the call raised even after its structured retry), kept apart from the model's
     # verdicts so a benchmark can tell them from a step the model failed:

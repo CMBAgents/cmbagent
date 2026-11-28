@@ -36,6 +36,7 @@ from cmbagent_lg.persistence import save_analysis_status, save_deep_research_sum
 from cmbagent_lg.planning.nodes import _build_dynamic_plan_model, _formatter
 from cmbagent_lg.planning.schemas import Plan, Step
 from cmbagent_lg.researcher.graph import graph as researcher_graph
+from cmbagent_lg.self_debug.attempt_budget import outcome_fields as grace_outcome_fields
 from cmbagent_lg.self_debug.graph import graph as self_debug_graph
 from cmbagent_lg.self_debug.prompts import NO_STDOUT_MARKER, _head_tail
 from cmbagent_lg.self_debug.schemas import infeasible_substitutions
@@ -510,6 +511,10 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
         "escalated": sub_state.get("escalated", False),
     }
     outcome.update(evaluator_outcome_fields(sub_state))
+    # `grace_attempt: true` and `grace_reason` when the step was given its one extra
+    # attempt (a conflict between the post-run check and the step evaluator settled on
+    # the last allowed attempt); `attempts` is then `max_n_attempts + 1` at most.
+    outcome.update(grace_outcome_fields(sub_state))
     if sub_state.get("engineer_model_failures_total"):
         # Engineer calls that timed out or got a 5xx after their retry (each failed its attempt).
         outcome["engineer_model_errors"] = sub_state["engineer_model_failures_total"]
@@ -789,6 +794,9 @@ def _step_exhausted(sub_state: dict, step: Step, ctx) -> bool:
         return False
     if sub_state.get("execution_infeasible_signal"):
         return True
+    # `max_n_attempts` itself, not the cap raised by a grace attempt: a step that was
+    # granted one always runs it before it can end unfulfilled here, so its `attempts`
+    # is `max_n_attempts + 1`, which this reads as a spent budget like any other.
     max_n = getattr(ctx, "max_n_attempts", 3) if ctx is not None else 3
     return sub_state.get("attempts", 0) >= max_n
 

@@ -99,7 +99,7 @@ instructions: |
     {step_feedback_history}
     ---------------------------------------------
 
-    ----- CURRENT SUB-TASK ----------------------
+    {deterministic_messages}----- CURRENT SUB-TASK ----------------------
     {current_sub_task}
     ---------------------------------------------
 
@@ -173,6 +173,22 @@ data_integrity_rules: |
       Treat a zero/degenerate uncertainty as a failure ONLY when it co-occurs
       with a LARGE residual — i.e. the parameters did not move AND the fitted
       curve does not describe the data.
+
+deterministic_messages_block: |
+    ----- MESSAGES FROM AUTOMATIC CHECKS --------
+    PRODUCED BY CODE: not by you, and not by any reviewer. Between your verdicts
+    the engine runs deterministic checks (no model) on the engineer's script and
+    on the files a run wrote, and sends their messages straight to the engineer.
+    These are all such messages on this step since your last verdict on it (or
+    since the step began, if you have given none), oldest first. They explain
+    changes in the script that your own feedback did not ask for.
+    {entries}
+    A check matches patterns in the sub-task text, in the script or on disk. It
+    does not read the sub-task as you do, and it can be wrong about what the
+    sub-task asks. If an instruction listed here contradicts the sub-task as
+    written, say so explicitly in `feedback` (name the check and the
+    instruction) and judge the run by the sub-task, not by the check.
+    ---------------------------------------------
 
 input_dir_empty_fact: |
     ----- INPUT DIRECTORY AT RUN START ----------

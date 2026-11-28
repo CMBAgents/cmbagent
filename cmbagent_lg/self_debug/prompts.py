@@ -128,6 +128,7 @@ def render_retry_context(
     bypass_after_fault_report: str | None = None,
     input_search_note: str | None = None,
     output_conflict_note: str | None = None,
+    grace_note: str | None = None,
 ) -> str:
     """Block injected into the engineer prompt on retries. Empty on first attempt.
 
@@ -149,6 +150,12 @@ def render_retry_context(
     if attempts >= max_attempts:
         lines.append("**LAST CHANCE — if this attempt fails, the loop terminates.**")
         lines.append("")
+
+    # The step's one grace attempt (`attempt_budget`): say that it is extra and why, so
+    # the attempt is spent on the instruction that was settled and not on a new approach.
+    # `max_attempts` already includes it.
+    if grace_note:
+        lines += [grace_note, ""]
 
     # Loader guidance from the data_loader_fixer's inspection of the real file. Placed
     # FIRST so it dominates the retry — it comes from the actual bytes.
@@ -446,6 +453,22 @@ def _render_step_history(step_feedback_history: List[str]) -> str:
     return "\n".join(step_feedback_history)
 
 
+def render_deterministic_messages(messages: List[dict] | None, dropped: int = 0) -> str:
+    """The MESSAGES FROM AUTOMATIC CHECKS section of the step evaluator's prompt: what
+    the deterministic checks told the engineer on this step since the evaluator's last
+    verdict (`self_debug/check_messages.py`), labelled as produced by code, with the
+    instruction to say so when one of them contradicts the sub-task and to judge by the
+    sub-task. Ends with the blank line that separates it from the section it precedes;
+    "" when there is no message, so the prompt is then unchanged."""
+    from cmbagent_lg.self_debug.check_messages import render_entries
+
+    entries = render_entries(messages, dropped)
+    block = STEP_EVALUATOR_YAML.get("deterministic_messages_block", "")
+    if not entries or not block:
+        return ""
+    return block.replace("{entries}", entries) + "\n"
+
+
 def escalation_instructions(
     ctx: PlanContext,
     step: Step,
@@ -474,6 +497,8 @@ def step_evaluator_instructions(
     input_dir_empty: bool | None = None,
     code: str | None = None,
     data_manifest_info: dict | None = None,
+    deterministic_messages: List[dict] | None = None,
+    deterministic_messages_dropped: int = 0,
 ) -> str:
     # The data-integrity rules (fabricated/absent input, wrong column, non-converged fit →
     # not fulfilled) are gated by `safe_loading` alone (default True), independent of
@@ -525,6 +550,10 @@ def step_evaluator_instructions(
             data_manifest=_render_manifest(data_manifest, data_manifest_info, step),
             carried_over_files=_render_carried_over(data_manifest_info, bool(input_dir_state)),
             step_feedback_history=_render_step_history(step_feedback_history),
+            # What the deterministic checks told the engineer since this evaluator's last
+            # verdict; "" (and no blank line) when no check has spoken.
+            deterministic_messages=render_deterministic_messages(
+                deterministic_messages, deterministic_messages_dropped),
             data_integrity_rules=data_integrity_rules,
             infeasible_rules=infeasible_rules,
             negative_result_rules=negative_result_rules,

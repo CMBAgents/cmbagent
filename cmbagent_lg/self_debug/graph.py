@@ -14,10 +14,18 @@ FAILURE verdict naming an absent input file, and the proactive intent gate on a 
 verdict for a step that had nothing to load. Disjoint by construction, so they never
 double-terminate. A missing PACKAGE is recoverable and explicitly excluded from both.
 
-Total engineer passes = at most `max_n_attempts` + 1: escalation does not consume an
-attempt, and neither does the one re-ask after the pre-flight bounces the LAST attempt
-(`api_preflight_last_bounced`; that script never ran).
+Executed attempts = at most `max_n_attempts`, plus ONE grace attempt in one case only:
+`output_postcondition` and `step_evaluator` gave the engineer opposite instructions about
+a file and that was settled on the last allowed attempt (the arbitration, or a bounce
+for a changed protected file), so the engineer gets one attempt to act on it
+(`attempt_budget`: every router here compares `attempts` with `attempt_cap`, never
+with `max_n_attempts` directly). Engineer passes can exceed executed attempts by one:
+escalation does not consume an attempt, and neither does the one re-ask after the
+pre-flight bounces the LAST attempt (`api_preflight_last_bounced`; that script never ran).
 Plot revisions are additionally bounded by `max_vlm_review_attempts`.
+
+`step_evaluator` is shown what the no-model checks told the engineer since its last
+verdict on the step (`check_messages`), labelled as produced by code.
 """
 
 from langgraph.graph import StateGraph, START, END

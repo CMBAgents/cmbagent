@@ -1,9 +1,13 @@
 """Engineer → format_engineer → executor → execution_evaluator → step_evaluator.
 
-Two gates sharing one retry budget (`max_n_attempts`): `execution_evaluator`
+Two gates sharing one retry budget (`max_n_attempts`, plus the one grace attempt
+`attempt_budget` grants when a conflict between the post-run check and the step
+evaluator is settled on the last attempt): `execution_evaluator`
 judges only whether the code RAN cleanly, `step_evaluator` whether the run
 ACHIEVED the sub-task's goal, so a run can pass the first and fail the second.
-`error_history` accumulates one summary per failed attempt for the retries.
+`error_history` accumulates one summary per failed attempt for the retries, and
+`deterministic_messages` what the no-model checks told the engineer since the step
+evaluator's last verdict (`check_messages`), which that evaluator is shown.
 
 Between `format_engineer` and the executor sit two deterministic pre-flights
 (`static_preflight.py`: does it parse, does it print; `api_preflight.py`: do the
@@ -42,6 +46,8 @@ from cmbagent_lg.llms import (
 from cmbagent_lg.prompt_utils import schema_field_brief
 from cmbagent_lg.self_debug.api_digest import digest_for_step as api_digest_for_step
 from cmbagent_lg.self_debug import attempt_manifest as _attempt_manifest
+from cmbagent_lg.self_debug import check_messages as _checks
+from cmbagent_lg.self_debug.attempt_budget import attempt_cap, grace_note, grant_grace_attempt
 from cmbagent_lg.self_debug import api_history as _api_history
 from cmbagent_lg.self_debug.api_preflight import persist_engineer_report as _persist_api_report
 from cmbagent_lg.self_debug.api_introspect import retry_report as api_retry_report
@@ -88,12 +94,16 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     does not pay for: that script never ran."""
     ctx = runtime.context
     step = state["step"]
+    # `max_n_attempts`, or one more once the step's grace attempt has been granted.
+    cap = attempt_cap(state, ctx)
     free_reask = bool(
         state.get("api_preflight_report")
         and state.get("api_preflight_last_bounced")
-        and state.get("attempts", 0) >= ctx.max_n_attempts
+        and state.get("attempts", 0) >= cap
     )
     attempts = state.get("attempts", 0) + (0 if free_reask else 1)
+    # A deterministic report this call hands the engineer, for the step evaluator's record.
+    check_entries: list = []
     error_history = state.get("error_history", [])
 
     last_code = None
@@ -159,6 +169,10 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
             )
             if api_introspect_report:
                 _persist_api_report(state, attempts, "retry", api_introspect_report)
+                check_entries.append(_checks.entry(
+                    "api_introspect", attempts - 1,
+                    "after the run failed on a name the installed package does not have, "
+                    "the engineer was given what the installed package provides in its place"))
             elif silent_why and silent_why[-1] != "disabled" and (last_stderr or last_stdout):
                 print(f"[api_report] step {state.get('step_number', 1) or 1} attempt {attempts}: "
                       f"no retry report ({silent_why[-1]})", file=sys.stderr, flush=True)
@@ -168,7 +182,7 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
 
     retry_block = render_retry_context(
         attempts=attempts,
-        max_attempts=ctx.max_n_attempts,
+        max_attempts=cap,
         last_code=last_code,
         last_stderr=last_stderr,
         last_stdout=last_stdout,
@@ -196,6 +210,8 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         # instructions about one file; kept for the rest of the step, because
         # `error_history` keeps listing the bounce the note retracts.
         output_conflict_note=state.get("output_conflict_note"),
+        # Only on the grace attempt itself: that it is extra, and why it was granted.
+        grace_note=grace_note(state, attempts, ctx),
     )
 
     system = engineer_instructions(
@@ -246,6 +262,7 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         "bypass_after_fault_report": None,
         "engineer_model_error": None,
         "engineer_model_failures": 0,
+        **_checks.extend(state, check_entries),
     }
 
 
@@ -1079,8 +1096,26 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
             if canonical.exists():
                 canonical.rename(codebase / f"step_{n}_{suffix}_{attempt}.{ext}")
 
+    # The two deterministic notes this node can send the engineer, for the step
+    # evaluator's record (`check_messages`). `[]` on every ordinary path.
+    check_entries = []
+    if bypass_update.get("bypass_after_fault_report"):
+        check_entries.append(_checks.entry(
+            "bypass_after_fault_guard", attempt,
+            "a clean run no longer uses a library whose call failed on an earlier attempt "
+            "of this step; the engineer was asked to look for the installed replacement "
+            "before computing the result by hand"))
+    found = search_update.get("missing_input_search")
+    if isinstance(found, dict) and found.get("veto"):
+        check_entries.append(_checks.entry(
+            "input_search", attempt,
+            "the script opened an input path that does not exist; the engineer was given "
+            "the location(s) where a file of that name, or a close name, is on disk",
+            [found.get("path")] + list(found.get("found") or found.get("close") or [])))
+
     return {"current_execution_verdict": verdict, "error_history": history,
-            **bypass_update, **infeasible_update, **search_update, **fallbacks}
+            **bypass_update, **infeasible_update, **search_update, **fallbacks,
+            **_checks.extend(state, check_entries)}
 
 
 def _missing_input_search_update(state: DebugState, ctx: PlanContext, verdict) -> dict:
@@ -1181,7 +1216,11 @@ def deterministic_execution_verdict(state: DebugState) -> ExecutionVerdict:
 def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     """Did the run ACHIEVE the sub-task's goal? Runs only after the code is
     known to have executed cleanly. One structured-output call → StepVerdict.
-    Judges from stdout + the data manifest (file paths/sizes, not contents).
+    Judges from the executed code, stdout and the data manifest (file paths/sizes, not
+    contents). It is also shown what the deterministic checks told the engineer on this
+    step since its last verdict (`check_messages`), so a script that changed because a
+    check asked for it is not a mystery, and a check whose instruction contradicts the
+    sub-task can be named in the feedback.
     """
     ctx = runtime.context
     step = state["step"]
@@ -1200,6 +1239,10 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
         # The executed code, so a requirement about a parameter/method is verifiable
         # without a re-run and fabrication is directly visible.
         code=getattr(_code_obj, "python_code", None) if _code_obj else None,
+        # Messages no model wrote that reached the engineer since this evaluator's last
+        # verdict on the step. None or [] renders nothing.
+        deterministic_messages=state.get(_checks.MESSAGES_KEY),
+        deterministic_messages_dropped=state.get(_checks.DROPPED_KEY) or 0,
     )
     user = (
         "Judge whether the step goal was achieved and emit a verdict. "
@@ -1281,6 +1324,10 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
     substituted = infeasible_substitutions(verdict, step, state_with_audit)
     accepted = verdict.fulfilled or bool(substituted)
 
+    # What the engine adds to this verdict without a model, for the evaluator's next
+    # pass on the step (`check_messages`).
+    check_entries: list = []
+
     # A refuted claim is a goal-miss with a specific, actionable reason: the engineer is
     # told WHAT contradicted it (the real import path, or the file the run wrote), so the
     # retry is not another round of "it is impossible" / "try again".
@@ -1290,6 +1337,12 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
               f"({audit.get('reason')}) — {audit.get('detail')}",
               file=sys.stderr, flush=True)
         if note:
+            check_entries.append(_checks.entry(
+                "infeasibility_check", attempt,
+                "the engine checked your declaration that a requirement is impossible here, "
+                "refused it and told the engineer so in front of your feedback: "
+                f"{audit.get('detail') or audit.get('reason')}",
+                [audit.get("artifact")] if audit.get("artifact") else ()))
             verdict = verdict.model_copy(update={
                 "feedback": note + ("\n\n" + (verdict.feedback or "")
                                     if verdict.feedback else "")})
@@ -1333,16 +1386,48 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
     # the path is dropped from the post-condition for the rest of the step and the
     # engineer is told both messages and which one stands. `{}` on every ordinary path.
     conflict_update: dict = {}
+    grace_update: dict = {}
     if not accepted and not failed_closed:
         try:
             from cmbagent_lg.self_debug.output_postcondition import (
                 arbitrate_with_step_evaluator,
+                settled_paths,
             )
 
             conflict_update = arbitrate_with_step_evaluator(state, verdict, ctx)
+            if conflict_update:
+                dropped, unprotected = settled_paths(state, conflict_update)
+                named = ", ".join(f"`{p}`" for p in dropped + unprotected)
+                check_entries.append(_checks.entry(
+                    "output_postcondition", attempt,
+                    "your verdict on this attempt contradicted this check's reading of the "
+                    "sub-task, so for the rest of the step it no longer "
+                    + " and no longer ".join(
+                        ([f"requires {len(dropped)} path(s) to be written"] if dropped else [])
+                        + ([f"treats {len(unprotected)} path(s) as files to leave unchanged"]
+                           if unprotected else []))
+                    + "; the engineer was told that your reading stands",
+                    dropped + unprotected))
+                # Settled on the last attempt the budget allows: one more, so the engineer
+                # can act on it (`attempt_budget`; `{}` on any other attempt, and when the
+                # step already had its grace attempt).
+                grace_update = grant_grace_attempt(
+                    state, ctx, "step_evaluator_conflict",
+                    f"the automatic post-run check and the step evaluator gave opposite "
+                    f"instructions about {named}, which was settled (the step evaluator's "
+                    f"reading stands) only on attempt {attempt}, the last one allowed")
         except Exception as e:  # noqa: BLE001 — bookkeeping must never cost the verdict
             print(f"[output_postcondition] conflict check skipped (non-fatal): {e}",
                   file=sys.stderr, flush=True)
+
+    # The record shown above is "since this evaluator's last verdict": a verdict of the
+    # model's own empties it, and what the engine added to this verdict starts the next
+    # one. A failed-closed attempt keeps it (no verdict of the evaluator's own followed).
+    # `{}` on a step no check has spoken on, so its state is unchanged.
+    check_update: dict = {}
+    if not failed_closed and (check_entries or state.get(_checks.MESSAGES_KEY)
+                              or state.get(_checks.DROPPED_KEY)):
+        check_update = {**_checks.cleared(), **_checks.extend(None, check_entries)}
 
     if substituted:
         print(f"[step_evaluator] step {n}: {len(substituted)} requirement(s) declared "
@@ -1362,6 +1447,8 @@ def step_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSta
         # One entry per attempt judged: which model attempt or fallback produced its verdict.
         "step_verdict_modes": list(state.get("step_verdict_modes") or []) + [mode],
         **conflict_update,
+        **grace_update,
+        **check_update,
     }
 
 
@@ -1668,7 +1755,7 @@ def route_after_execution_evaluator(
         # One nudged retry for a success that dropped a faulted library — but only while
         # attempt budget remains, degrading to "surface, don't force" otherwise
         # (`bypass_after_fault_detected_live` is set in state either way).
-        if state.get("bypass_after_fault_report") and state.get("attempts", 0) < ctx.max_n_attempts:
+        if state.get("bypass_after_fault_report") and state.get("attempts", 0) < attempt_cap(state, ctx):
             return "engineer"
         # Visual review first (if enabled) — it may bounce the plot back to the engineer
         # before the goal is judged.
@@ -1713,10 +1800,10 @@ def route_after_execution_evaluator(
         print(f"[data_infeasibility] step {state.get('step_number', 1)}: "
               f"{state.get('execution_infeasible_signal')} did not clear on retry → "
               f"ending the step for the replanner instead of spending "
-              f"{ctx.max_n_attempts - state.get('attempts', 0)} more attempt(s)",
+              f"{attempt_cap(state, ctx) - state.get('attempts', 0)} more attempt(s)",
               file=sys.stderr, flush=True)
         return END
-    if state.get("attempts", 0) >= ctx.max_n_attempts:
+    if state.get("attempts", 0) >= attempt_cap(state, ctx):
         return END
     return "engineer"
 
@@ -1736,6 +1823,10 @@ def route_after_step_evaluator(
     """Goal gate: fulfilled → END; not fulfilled & attempts left → engineer;
     not fulfilled & exhausted → END; an evaluator error (no verdict) → step_evaluator again.
 
+    "Attempts left" is read against `attempt_cap`: `max_n_attempts`, or one more when
+    this rejection settled a conflict with `output_postcondition` on the last attempt
+    and `step_evaluator` granted the step's one grace attempt (`attempt_budget`).
+
     `step_goal_met` also ends the step when EVERY unmet requirement was declared
     infeasible in this environment (`StepVerdict.infeasible_requirements`); a verdict
     without those fields answers exactly as `fulfilled` did. Exhaustion still ends the
@@ -1746,7 +1837,7 @@ def route_after_step_evaluator(
         return "step_evaluator"          # the model failed, not the run: judge the same run again
     if step_goal_met(state["current_step_verdict"], state.get("step"), state):
         return END
-    if state.get("attempts", 0) >= ctx.max_n_attempts:
+    if state.get("attempts", 0) >= attempt_cap(state, ctx):
         return END
     return "engineer"
 

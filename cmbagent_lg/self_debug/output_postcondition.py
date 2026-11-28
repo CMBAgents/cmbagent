@@ -140,6 +140,8 @@ from langgraph.graph import END
 
 from cmbagent_lg.context import PlanContext
 from cmbagent_lg.self_debug import attempt_manifest as _am
+from cmbagent_lg.self_debug import check_messages as _checks
+from cmbagent_lg.self_debug.attempt_budget import attempt_cap, grant_grace_attempt
 from cmbagent_lg.self_debug.nodes import _codebase_dir, _logs_dir
 from cmbagent_lg.self_debug.schemas import ExecutionVerdict
 from cmbagent_lg.self_debug.state import DebugState
@@ -870,6 +872,16 @@ def arbitrate_with_step_evaluator(state, verdict, ctx=None) -> dict:
     return out
 
 
+def settled_paths(state, update: dict) -> Tuple[List[str], List[str]]:
+    """`(no longer required, no longer protected)`: the paths `update` (what
+    `arbitrate_with_step_evaluator` returned) adds to the step's waiver."""
+    before = (state or {}).get("output_postcondition_waived") or {}
+    after = (update or {}).get("output_postcondition_waived") or {}
+    return ([p for p in (after.get("declared") or []) if p not in (before.get("declared") or [])],
+            [p for p in (after.get("protected") or [])
+             if p not in (before.get("protected") or [])])
+
+
 def _demote(state: DebugState) -> None:
     """Free the canonical `step_{N}.{py,log}` names for the next attempt while keeping
     this one's artifacts, exactly as `execution_evaluator` does on a failure verdict
@@ -966,10 +978,17 @@ def output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> De
         return out
 
     reports, summaries, kinds = [], [], []
+    # What the engineer is told here, for the step evaluator's record (`check_messages`).
+    check_entries = []
     if missing:
         reports.append(missing_output_report(missing, details))
         summaries.append("declared output(s) not written by this run: " + ", ".join(missing))
         kinds.append("missing_output")
+        check_entries.append(_checks.entry(
+            "output_postcondition", attempt,
+            "sent back a run that exited 0: it did not write the path(s) this check reads "
+            "as outputs the sub-task declares; the engineer was told to write them",
+            missing))
         print(f"[output_postcondition] clean run, declared output(s) not written by this "
               f"attempt: {', '.join(missing)} → bounced with no model call",
               file=sys.stderr, flush=True)
@@ -979,6 +998,12 @@ def output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> De
         summaries.append("file(s) the sub-task says to leave as they are were changed by "
                          "this run: " + listed)
         kinds.append("protected_modified")
+        check_entries.append(_checks.entry(
+            "output_postcondition", attempt,
+            "sent back a run that exited 0: it modified or deleted the path(s) this check "
+            "reads as files the sub-task says to leave unchanged; the engineer was told "
+            "not to write to, replace or remove them",
+            [p for p, _how in changed]))
         print(f"[output_postcondition] clean run, protected file(s) changed by this "
               f"attempt: {listed} → bounced with no model call",
               file=sys.stderr, flush=True)
@@ -1003,18 +1028,31 @@ def output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> De
         + [{"attempt": attempt, "missing": list(missing),
             "changed": [list(c) for c in changed]}],
     })
+    out.update(_checks.extend(state, check_entries))
+    if changed:
+        # The engineer has just been told which file to leave alone. On the last attempt
+        # the budget allows, that instruction gets one attempt to be acted on
+        # (`attempt_budget`; `{}` on any other attempt and after a first grant). A bounce
+        # for a declared output alone never does.
+        out.update(grant_grace_attempt(
+            state, ctx, "protected_file_bounce",
+            "the automatic post-run check sent attempt %d, the last one allowed, back for "
+            "changing %s, which the sub-task says to leave unchanged"
+            % (attempt, ", ".join(f"`{p}`" for p, _how in changed))))
     return out
 
 
 def route_after_output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> str:
-    """A bounced attempt goes straight back to the engineer (END at the attempt cap);
+    """A bounced attempt goes straight back to the engineer (END at the attempt cap,
+    which is `max_n_attempts`, or one more when this bounce was for a protected file on
+    the last attempt and the node granted the step's grace attempt: `attempt_budget`);
     anything else continues to the code gate as before.
 
     No model call and no data-safety branch on this edge — see the module docstring for
     why a missing OUTPUT must not be routed through the missing-INPUT layers."""
     if state.get("output_postcondition_rejected"):
         ctx = runtime.context
-        if state.get("attempts", 0) >= getattr(ctx, "max_n_attempts", 3):
+        if state.get("attempts", 0) >= attempt_cap(state, ctx):
             return END
         return "engineer"
     return "execution_evaluator"
@@ -1034,5 +1072,6 @@ __all__ = [
     "evaluator_objects_to_writing",
     "evaluator_requires_writing",
     "arbitrate_with_step_evaluator",
+    "settled_paths",
     "POSTCONDITION_MARKER",
 ]

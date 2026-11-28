@@ -58,6 +58,7 @@ from typing import Optional
 from langgraph.runtime import Runtime
 
 from cmbagent_lg.context import PlanContext
+from cmbagent_lg.self_debug import check_messages as _checks
 from cmbagent_lg.self_debug.api_preflight import route_after_format_engineer
 from cmbagent_lg.self_debug.nodes import (
     _codebase_dir,
@@ -440,7 +441,19 @@ def _persist_failure(state: DebugState, code: str, stderr: str) -> None:
               file=sys.stderr, flush=True)
 
 
-def _rejection(state: DebugState, ctx: PlanContext, kind: str, code: str, stderr: str) -> DebugState:
+# What the step evaluator's record says about each kind of refusal (`check_messages`).
+_REFUSAL_REASONS = {
+    "syntax": "refused to run the script: it does not parse ({detail})",
+    "demo_dataset": ("refused to run the script: it loads a bundled example dataset "
+                     "({detail}) instead of the run's own input files; the engineer was told "
+                     "to load the run's own files"),
+    "no_stdout": ("refused to run the script: it never prints; the engineer was told to "
+                  "print every result and keep the files it saves"),
+}
+
+
+def _rejection(state: DebugState, ctx: PlanContext, kind: str, code: str, stderr: str,
+               detail: str = "") -> DebugState:
     """Everything the executor would have set for a crashed run, minus the run."""
     _persist_failure(state, code, stderr)
     out: DebugState = {
@@ -454,6 +467,9 @@ def _rejection(state: DebugState, ctx: PlanContext, kind: str, code: str, stderr
         # Nothing ran, so there is no listing; None keeps an earlier attempt's out.
         "data_manifest_info": None,
     }
+    out.update(_checks.add(
+        state, "static_preflight", state.get("attempts", 0) or 0,
+        _REFUSAL_REASONS.get(kind, "refused to run the script").format(detail=detail)))
     # The executor captures the `safe_loading` fact on attempt 1 only. If attempt 1 is
     # refused here, attempt 2's executor would never set it — so take the same reading
     # now, from the same untouched `data/` (nothing has run, so nothing was fabricated).
@@ -496,7 +512,8 @@ def static_preflight(state: DebugState, runtime: Runtime[PlanContext]) -> DebugS
         if report is not None:
             print(f"[static_preflight] NOT executing — {report.splitlines()[0]}",
                   file=sys.stderr, flush=True)
-            return _rejection(state, ctx, "syntax", code, report)
+            return _rejection(state, ctx, "syntax", code, report,
+                              detail=report.splitlines()[0])
         # Before the print check: a script analysing the WRONG DATA is a worse defect
         # than a silent one, and its message is the more useful of the two.
         if getattr(ctx, "reject_demo_datasets", True):
@@ -505,7 +522,7 @@ def static_preflight(state: DebugState, runtime: Runtime[PlanContext]) -> DebugS
                 print(f"[static_preflight] NOT executing — the script loads the bundled "
                       f"example dataset {offender}", file=sys.stderr, flush=True)
                 return _rejection(state, ctx, "demo_dataset", code,
-                                  demo_dataset_message(offender))
+                                  demo_dataset_message(offender), detail=f"`{offender}`")
         if getattr(ctx, "require_stdout", True) and not writes_stdout(code):
             print("[static_preflight] NOT executing — the script never writes to stdout",
                   file=sys.stderr, flush=True)

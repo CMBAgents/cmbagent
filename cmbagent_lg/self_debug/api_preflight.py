@@ -70,6 +70,8 @@ from cmbagent_lg.context import PlanContext
 # redirection would silently observe nothing.
 from cmbagent_lg.self_debug import api_introspect as _ai
 from cmbagent_lg.self_debug import api_types as _at
+from cmbagent_lg.self_debug import check_messages as _checks
+from cmbagent_lg.self_debug.attempt_budget import attempt_cap
 from cmbagent_lg.self_debug.state import DebugState
 from cmbagent_lg.timing import timed_node
 
@@ -1995,7 +1997,9 @@ def api_preflight(state: DebugState, runtime: Runtime[PlanContext]) -> DebugStat
     if bounces >= getattr(ctx, "max_api_preflight_bounces", 4):
         return {"api_preflight_report": None}
     attempts = state.get("attempts", 0) or 0
-    at_last = attempts >= getattr(ctx, "max_n_attempts", 3)
+    # The last attempt: `max_n_attempts`, or one more once the step's grace attempt has
+    # been granted (`attempt_budget`).
+    at_last = attempts >= attempt_cap(state, ctx)
     if at_last and (attempts <= 1 or state.get("api_preflight_last_bounced")):
         return {"api_preflight_report": None}
 
@@ -2048,6 +2052,12 @@ def api_preflight(state: DebugState, runtime: Runtime[PlanContext]) -> DebugStat
            "api_preflight_bounced": bounced}
     if at_last:
         out["api_preflight_last_bounced"] = True
+    # For the step evaluator's record of what the no-model checks told the engineer.
+    out.update(_checks.add(
+        state, "api_preflight", attempts,
+        "did not run the script and gave the engineer what the installed packages "
+        "provide instead: the script uses name(s) they do not have ("
+        + ", ".join(f.named for f in findings) + ")"))
     return out
 
 
