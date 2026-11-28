@@ -451,7 +451,7 @@ def _cut_off_code_block(raw: str) -> int:
 #                                                       was GIVEN (retry report / bounce report)
 #   {work_dir}/data/                                ← the conventional output dir
 #   {work_dir}/<anything else>                        ← outputs a step writes elsewhere
-#                                                       (answer.json, work/spectra.npz)
+#                                                       (answer.json, work/arrays.npz)
 #   {work_dir}/logs/step_{N}_execution_verdict.json   ← did the code RUN cleanly
 #   {work_dir}/logs/step_{N}_data_manifest.json       ← which files the latest attempt
 #                                                       wrote, and the stdout path checks
@@ -510,7 +510,7 @@ def _signal_steer(returncode: Optional[int], stderr: Optional[str], ctx) -> str:
     cgroup OOM killer sends SIGKILL; a native crash raises SIGSEGV/SIGABRT) raises no
     Python exception, so both streams can come back EMPTY — and an empty failure reads
     to the engineer as "nothing happened", which is retried blind. Measured on the
-    qm9-joint fleet: 21 of 918 failed attempts were signal deaths with empty stdout AND
+    same fleet run: 21 of 918 failed attempts were signal deaths with empty stdout AND
     stderr. Names the mechanism and the concrete escape routes; quotes the run's own
     `hardware_constraints` because that is where the memory cap is stated. "" when the
     death was not by signal or stderr already carries a traceback that explains it.
@@ -1515,9 +1515,9 @@ def _missing_provided_input(state: DebugState, ctx: PlanContext) -> Optional[str
     path not on disk that the script does not itself write. Never raises.
 
     "Absent" is judged against everything the task names, not only `data/`: a script
-    that tried `data/qm9.csv` when the task says the file is at `/abs/dir/qm9.csv` hit a
+    that tried `data/table.csv` when the task says the file is at `/abs/dir/table.csv` hit a
     wrong PATH, not a missing INPUT — the traceback fixes that on retry, whereas a
-    terminal verdict here ends the plan (qm9-joint Project35/Iteration1).
+    terminal verdict here ends the plan (seen on one project of a fleet run).
     """
     if not getattr(ctx, "safe_loading", True):
         return None
@@ -1608,7 +1608,7 @@ def _intent_gate_unfulfillable(state: DebugState, ctx: PlanContext) -> bool:
     the fabrication guard (`_intent_gate_fabrication`) remains the backstop if a retry
     then "succeeds" by inventing data. Previously ANY non-package failure at attempt 1
     ended the step, so a first honest `ValueError` on a real input was final (measured:
-    47/465 qm9-joint iterations). A missing PACKAGE is excluded exactly as in
+    47 of 465 iterations of one fleet run). A missing PACKAGE is excluded exactly as in
     `_missing_provided_input` (recoverable, never terminal). Adjudication of the
     file-not-found shares `looks_like_file_not_found` / `_missing_required_input` with
     the `safe_loading` path, so both paths judge identically.
@@ -1660,7 +1660,7 @@ def missing_input(state: DebugState, runtime: Runtime[PlanContext]) -> DebugStat
         )
         if _intent_gate_fabrication(state, ctx):
             # The gate cannot tell fabrication from a load off a path the task
-            # never named (seen: the script guessed its way to a real qm9.csv
+            # never named (seen: the script guessed its way to a real input file
             # next to the nonexistent path it was given). Say exactly that
             # rather than asserting the data was invented.
             notes = preamble + (

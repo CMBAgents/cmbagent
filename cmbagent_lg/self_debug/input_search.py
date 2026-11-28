@@ -15,11 +15,11 @@ So before an input is declared missing, `search_missing_input` looks for it:
    directory (a misspelt or mis-cased file name next to where the script looked).
 
 Not every hit is the same input. A hit is STRONG when every directory between its root and the
-file also appears in the path the script used (`<root>/<run>/output_list_ps.txt` for a script
-that opened `<root>/<run>/power_spectra/output_list_ps.txt`, or a path with the user directory
+file also appears in the path the script used (`<root>/<run>/output_list.txt` for a script
+that opened `<root>/<run>/tables/output_list.txt`, or a path with the user directory
 mistyped); it is WEAK when it sits under a directory the script did not name (another run,
-snapshot or redshift: a different input of the same name). A close name whose numbers differ
-(`snapshot_0078` for `snapshot_0077`, `z1.0` for `z0.5`) is never a hit, only a hint in the
+or another output of the same run: a different input of the same name). A close name whose
+numbers differ (`part_0078` for `part_0077`, `v1.0` for `v0.5`) is never a hit, only a hint in the
 terminal note: it is the neighbouring input, not a misspelling.
 
 A STRONG hit makes the attempt an ordinary failure (`veto`). A WEAK hit or a close name does so
@@ -157,8 +157,8 @@ _DIGITS = re.compile(r"\d+")
 
 
 def numbers_differ(a: str, b: str) -> bool:
-    """Do two names differ in their numbers (`snapshot_0077` / `snapshot_0078`, `z0.5` / `z1.0`,
-    `L1000N1800` / `L1000N3600`)? Such names are neighbouring inputs, not misspellings."""
+    """Do two names differ in their numbers (`part_0077` / `part_0078`, `v0.5` / `v1.0`,
+    `N1000M1800` / `N1000M3600`)? Such names are neighbouring inputs, not misspellings."""
     return _DIGITS.findall(a) != _DIGITS.findall(b)
 
 

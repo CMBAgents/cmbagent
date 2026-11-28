@@ -200,8 +200,8 @@ def format_plan(state: PlanState, runtime: Runtime[PlanContext]) -> PlanState:
 
 @timed_node("format_review")
 def format_review(state: PlanState, runtime: Runtime[PlanContext]) -> PlanState:
-    """Format the review via `with_structured_output(Review)`, then snapshot
-    (plan, review) into `history` so every subsequent planner pass sees the
+    """Format the review via `with_structured_output(Review)`, then append
+    (plan, review) to `history` so every subsequent planner pass sees the
     full prior transcript (not just the latest review)."""
     sys = SystemMessage(
         "You are a formatter. Convert the user's text into a Review object. "

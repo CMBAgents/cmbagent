@@ -71,7 +71,7 @@ fits the budget."""
 # what the engineer was told (it cannot otherwise judge a substitution the operator
 # asked for), but it must not read the engineer's how-to-code guidance as instructions
 # to itself. See `PlanContext.shared_append_instructions` for the full contract and the
-# metabric measurement that motivates it.
+# fleet measurement that motivates it.
 _ENGINEER_TEXT_HEADER = (
     "INSTRUCTIONS THE ENGINEER WAS GIVEN FOR THIS RUN (shown so you judge the script "
     "against the same facts and the same definition of a finished step that the "
@@ -520,15 +520,15 @@ def step_evaluator_instructions(
         # Trailing newline separates this from the STDOUT header the template appends
         # directly after the placeholder; empty, the prompt must have no stray blank line.
         input_dir_state = STEP_EVALUATOR_YAML.get("input_dir_empty_fact", "") + "\n"
-    # Two rules about WHAT COUNTS AS A FINISHED STEP, both measured on the metabric
-    # fleet as causes of a step arguing itself to death:
-    #   negative_result_rules — a bullet phrased as an outcome ("show SMDs below 0.1")
-    #     is a requirement to MEASURE, so an honest unwelcome value completes the step.
-    #     Project1/Iteration2 step 5 was refused 8× because three of twenty SMDs stayed
-    #     above the threshold.
+    # Two rules about WHAT COUNTS AS A FINISHED STEP, both measured on one fleet run
+    # as causes of a step arguing itself to a halt:
+    #   negative_result_rules — a bullet phrased as an outcome ("show that the
+    #     differences are below 0.1") is a requirement to MEASURE, so an honest
+    #     unwelcome value completes the step. One step was refused 8× because three of
+    #     twenty measured differences stayed above the threshold.
     #   infeasible_rules — the escape hatch (`StepVerdict.infeasible_requirements`) for
-    #     a method or column that does not exist here. Project3/Iteration1 step 4 was
-    #     refused 8× for not using a Fine-Gray implementation no installed library has.
+    #     a method or column that does not exist here. One step was refused 8× for not
+    #     using an implementation of the requested method that no installed library has.
     # Engineer steps only — this template is the self_debug one, which only the engineer
     # path renders, and the check keeps that true for a caller driving the graph with
     # another agent's step. Always present otherwise: a rule the evaluator is not shown

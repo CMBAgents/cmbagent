@@ -137,10 +137,10 @@ def _report(module_name, symbol=None, max_names=60):
             low = symbol.lower().strip("_")
             stems = [low] + [low[:i] for i in range(len(low), 2, -1)][:4]
             # Truncating the WHOLE name never reaches a rename that shares only a leading WORD.
-            # Measured in biopython 1.87: difflib.get_close_matches("CodonUsage", dir(Bio.SeqUtils),
-            # cutoff=0.5) is [], and the truncation stems stop at `codonus`, which is not a
-            # substring of `codonadaptationindex` — so the report said "No similarly-named symbol
-            # found" while CodonAdaptationIndex sat in the very same module. Split the name into
+            # Measured on a real rename of the shape `WordUsage` -> `WordAdaptationIndex`:
+            # difflib.get_close_matches finds nothing at cutoff 0.5, and the truncation stems stop at
+            # `wordus`, which is not a substring of `wordadaptationindex` — so the report said "No
+            # similarly-named symbol found" while the replacement sat in the very same module. Split the name into
             # words (underscores + camelCase) and prefix-match the leading ones instead.
             # 4-char floor: shorter leading words are generic verbs (get/set/add/to/is) that match
             # a large fraction of any module and would push the real candidate past the cap.
@@ -266,7 +266,7 @@ _BAD_ARITY = (r"(?:(?P<cls>\w+)\.)?(?P<func>\w+)\(\) takes [^\n']*positional arg
 _ARTIST_SET_KWARG = r"(?P<cls>\w+)\.set\(\) got an unexpected keyword argument '(?P<kw>\w+)'"
 
 # The missing-argument counterpart, raised by Python's own call binding whatever the signature's
-# `*args`/`**kwargs`: `modelTinker10() missing 1 required positional argument: 'z'`. The names
+# `*args`/`**kwargs`: `model_v10() missing 1 required positional argument: 'z'`. The names
 # are quoted and joined with ", " and " and ".
 _MISSING_ARG = (r"(?:(?P<cls>\w+)\.)?(?P<func>\w+)\(\) missing \d+ required "
                 r"(?:positional|keyword-only) arguments?: (?P<names>'\w+'(?:(?:,? and |, )'\w+')*)")
@@ -276,7 +276,7 @@ _MISSING_ARG = (r"(?:(?P<cls>\w+)\.)?(?P<func>\w+)\(\) missing \d+ required "
 # silent when that resolution is not unique (see SHAPE_SNIPPET).
 # Assigning a property that has no setter (CPython >= 3.11 wording).
 _NO_SETTER = r"property '(?P<attr>\w+)' of '(?P<type>\w+)' object has no setter"
-# Calling a value: `pars.N_eff()` where `N_eff` is a property returning a float.
+# Calling a value: `pars.n_items()` where `n_items` is a property returning a float.
 _NOT_CALLABLE = r"'(?P<type>\w+)' object is not callable"
 # ctypes' own arity check on a foreign function with `argtypes`; it names no function.
 _CTYPES_ARITY = r"this function takes at least (?P<n>\d+) arguments? \((?P<m>\d+) given\)"
@@ -285,7 +285,7 @@ _CTYPES_ARITY = r"this function takes at least (?P<n>\d+) arguments? \((?P<m>\d+
 _EXPECTED_INSTANCE = r"expected (?P<type>\w+) instance, got (?P<got>\w+)"
 _REAL_NUMBER = r"must be real number, not (?P<got>\w+)"
 # A library's OWN unknown-argument exception, raised by a `**kwargs` forwarder after it found no
-# home for a keyword (`camb.baseconfig.CAMBUnknownArgumentError: Unrecognized parameter: n_eff`).
+# home for a keyword (`pkg.base.PkgUnknownArgumentError: Unrecognized parameter: n_x`).
 # Anchored on an exception CLASS name that says so, never on free message text.
 _UNKNOWN_ARG = (r"^(?:[\w.]+\.)?(?P<exc>\w*(?:Unknown|Unrecogni[sz]ed|Unexpected|Invalid)\w*"
                 r"(?:Argument|Parameter|Param|Keyword|Kwarg|Option)\w*): "
@@ -298,7 +298,7 @@ _ERROR_PATTERNS = (
     re.compile("AttributeError: " + _MODULE_ATTR),
     # ImportError: cannot import name 'lpmn' from 'scipy.special' (/path/__init__.py)
     re.compile("ImportError: " + _IMPORT_NAME),
-    # ModuleNotFoundError: No module named 'Bio.SeqUtils.CodonUsage'
+    # ModuleNotFoundError: No module named 'pkg.utils.OldTools'
     re.compile("ModuleNotFoundError: " + _MISSING_SUBMODULE),
 )
 _INSTANCE_PATTERN = re.compile("AttributeError: " + _INSTANCE_ATTR)
@@ -705,7 +705,7 @@ def _defining_class(cls, name):
 def _split_own(cls, public):
     """`(own, inherited_from_builtin, [builtin base names])` — never raises.
 
-    Example: `Bio.SeqUtils.CodonAdaptationIndex` subclasses `dict`, so most of its public
+    Example: a library class that subclasses `dict`, so most of its public
     attributes are inherited dict methods (clear/get/keys/…) while its own real API methods
     (calculate, optimize) sit unmarked among them. Presenting all of them as equals buries the
     real answer. `object` counts as builtin too, though it contributes no public names.
@@ -784,10 +784,10 @@ def _render(cls, label, type_name, attr, max_names=60):
     low = symbol.lower().strip("_")
     stems = [low] + [low[:i] for i in range(len(low), 2, -1)][:4]
     # Truncating the WHOLE name never reaches a rename that shares only a leading WORD.
-    # Measured in biopython 1.87: difflib.get_close_matches("CodonUsage", dir(Bio.SeqUtils),
-    # cutoff=0.5) is [], and the truncation stems stop at `codonus`, which is not a
-    # substring of `codonadaptationindex` — so the report said "No similarly-named symbol
-    # found" while CodonAdaptationIndex sat in the very same module. Split the name into
+    # Measured on a real rename of the shape `WordUsage` -> `WordAdaptationIndex`:
+    # difflib.get_close_matches finds nothing at cutoff 0.5, and the truncation stems stop at
+    # `wordus`, which is not a substring of `wordadaptationindex` — so the report said "No
+    # similarly-named symbol found" while the replacement sat in the very same module. Split the name into
     # words (underscores + camelCase) and prefix-match the leading ones instead.
     # 4-char floor: shorter leading words are generic verbs (get/set/add/to/is) that match
     # a large fraction of any module and would push the real candidate past the cap.
@@ -984,11 +984,11 @@ def _full_class_report(spec, max_names=60):
     expansion step of the bypass-after-fault guard's proactive nudge, which already knows a
     MODULE-level symbol is absent and wants to hand over its replacement CLASS'S own method
     inventory too, not just the constructor signature `module_shape_report` already prints — a
-    constructor signature alone (e.g. `CodonAdaptationIndex(sequences, table=...)`) does not
+    constructor signature alone (e.g. `TableIndex(rows, table=...)`) does not
     reveal the class's own method names, so guessing at plausible ones instead of the real
     method is a predictable failure mode this closes. Reuses `_resolve_dotted`, `_split_own`
     and `_render_members` — the SAME helpers `_render` is built from — rather than a second copy
-    of the member-listing logic. `spec` = {"callable": "Bio.SeqUtils.CodonAdaptationIndex"}, a
+    of the member-listing logic. `spec` = {"callable": "pkg.utils.TableIndex"}, a
     dotted path the caller has already resolved. "" when the path does not resolve or does not
     name a class (a function/constant replacement is skipped, not forced into a class-shaped
     report).
@@ -1069,7 +1069,7 @@ def introspect_callable_class_local(spec: dict) -> str:
 
     For the PRE-execution caller (`api_preflight`), which cannot use `introspect_class_local`:
     with no traceback, only the call that produced `obj` is knowable. `spec` =
-    {"callable": "anndata.read_h5ad", "attr": "concatenate", "static_only": True}. Same seam and
+    {"callable": "pkg.read_table", "attr": "concatenate", "static_only": True}. Same seam and
     contract as `introspect_class_local`: answers from the installed package, never raises.
     """
     ns: dict = {}
@@ -2169,7 +2169,7 @@ def _retry_body(kind: str, m: "re.Match", code, stderr, work_dir, apf, why: list
             base["missing"] = _QUOTED_NAME_RE.findall(m.group("names"))
         report = ""
         if cls_name:
-            # CPython names the class that DEFINES the method (`CAMBparams.set_cosmology()`):
+            # CPython names the class that DEFINES the method (`Params.set_values()`):
             # resolve it from the script's imports, whatever object the call was made on.
             modules, froms = _script_imports(code, work_dir, apf)
             spec = dict(base, type=cls_name, method=func, modules=modules, froms=froms)

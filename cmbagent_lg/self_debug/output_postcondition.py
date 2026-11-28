@@ -2,7 +2,7 @@
 
 Runs between `executor` and `execution_evaluator`, with `ast`-free text parsing and no
 model call, and asks one question of the finished run: the sub-task named an output
-artifact by PATH — "save the cleaned cohort to `data/cohort.parquet`" — is that file
+artifact by PATH — "save the cleaned table to `data/results.parquet`" — is that file
 actually there?
 
 A clean exit with the file missing is otherwise discovered only by `step_evaluator`,
@@ -16,7 +16,8 @@ hand the verdict to `execution_evaluator`. Whether a declared file is on disk is
 FACT, so the node writes the `ExecutionVerdict` itself, appends the `error_history`
 entry and demotes `step_{N}.py`/`.log` exactly as the code gate would, and
 `route_after_output_postcondition` sends the attempt straight back to the engineer
-(or to END at the attempt cap, so the bounce stays bounded by `max_n_attempts`).
+(or to END at the attempt cap, so the bounce stays bounded by `max_n_attempts`, plus the
+step's one grace attempt when it has been granted: see the end of this docstring).
 Asking a model to confirm a `stat()` call would cost one round-trip per bounce for
 nothing, and would make a deterministic bounce depend on the model agreeing.
 
@@ -34,8 +35,8 @@ executor re-snapshots the run directory (recursively, see `attempt_manifest`) at
 start of every attempt and diffs it afterwards, so `data_manifest` is exactly "written
 or modified by THIS attempt", at any depth; a bare existence check
 would be waved through by a file an EARLIER step or an earlier attempt left on disk.
-That is not hypothetical — it is the measured case: metabric Project3/Iteration1 step 5
-declared `data/loocv_results.parquet`, a stale copy from a previous run was sitting in
+That is not hypothetical — it is the measured case: a step of a fleet run
+declared `data/results.parquet`, a stale copy from a previous run was sitting in
 `data/`, and the eight attempts that never wrote it would all have passed an
 existence check. It is also consistent with how the engine treats attempts: each one is
 a complete standalone script (see `executor`), so a step writes its own declared outputs
@@ -101,10 +102,22 @@ engineer's next prompt carries both messages and says which one stands
 (`output_conflict_note`). With the sentence reading above the measured case never gets
 here; this is the net for wording the patterns do not parse.
 
+A CONFLICT SETTLED ON THE LAST ATTEMPT GETS ONE GRACE ATTEMPT (`attempt_budget`). When
+the arbitration above settles a path on the last attempt `max_n_attempts` allows, or this
+node sends that attempt back for a changed protected file, the engineer has just been
+told which instruction stands and the step would end before it could act on it. That
+case, and no other, raises the cap by one, once per step. A bounce for a declared output
+that was not written does not.
+
+THE STEP EVALUATOR IS TOLD (`check_messages`). Each bounce here, and each path the
+arbitration settles, is recorded as one entry of `deterministic_messages`, which the
+step evaluator's prompt shows labelled as produced by code, so it knows why the script
+changed between two of its verdicts.
+
 CONSERVATIVE in five independent ways, because a false positive burns an attempt on
 correct code:
   1. only SAVE-shaped declarations count. For each candidate path the nearest preceding
-     verb decides: `load the cohort from data/raw.csv` is an INPUT (an absent input is
+     verb decides: `load the table from data/raw.csv` is an INPUT (an absent input is
      the `safe_loading` layer's business — bouncing it here would pressure the engineer
      into inventing one), `write it to data/clean.csv` is an output; a path under a
      prohibition or a condition is not a declaration (see above);
@@ -119,10 +132,10 @@ correct code:
      directory the walk does not enter or one too large to list file by file
      (`partial_dirs`) — counts as written when it changed (mtime or ctime) after the
      attempt started. Never a bare existence check: a stale copy is older than the
-     attempt, so the metabric case above is still caught. The manifest is never cut for
+     attempt, so the stale-copy case above is still caught. The manifest is never cut for
      display (only the evaluator's rendering is), so a step that also writes hundreds of
      other files is still judged on the full list. A declared path in a
-     subdirectory of `data/` (`data/plots/km.png`) is judged from the manifest like any
+     subdirectory of `data/` (`data/plots/fig.png`) is judged from the manifest like any
      other, since the snapshot is recursive.
 """
 

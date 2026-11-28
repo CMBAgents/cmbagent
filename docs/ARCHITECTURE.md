@@ -86,7 +86,7 @@ START ─(route_start)┤        ▲                  │                       
   `engineer`.
 - `static_preflight` runs on every attempt (no flag, no model call): a script that does not
   `ast.parse` — or, with `reject_demo_datasets` (default on), one that loads a bundled example
-  dataset (`lifelines.datasets.load_rossi`, `sklearn.datasets.load_*`/`fetch_*`,
+  dataset (`<package>.datasets.load_<name>()`, `sklearn.datasets.load_*`/`fetch_*`,
   `seaborn.load_dataset`, `plotly.data`, `bokeh.sampledata`, `keras`/`torchvision.datasets`, …)
   instead of the project's own files — or, with `require_stdout` (default on), one with no
   `print`/`sys.stdout` write anywhere — is refused. `route_after_static_preflight` then returns `execution_evaluator` with
@@ -315,9 +315,9 @@ quoted, `INPUT-ONLY (input_files/…:line — not computed by this run)`, or `NO
 **Input-sourced descriptions — the one place a model may weaken a deterministic finding.**
 `apply_overrides` keeps a claim hard when its numbers were located ONLY in a file the run
 was GIVEN. Two real fleet runs quote the same `input_files/data_description.md` and need
-opposite verdicts: metabric's *"646 Died of Disease vs. 496 Died of Other Causes"* is a
-correct description of the provided cohort (charging it as fabrication failed five
-fulfilled steps and a finished report), while project99's *"We established that atom
+opposite verdicts: one run's *"646 records in the first category vs. 496 in the second"* is a
+correct description of the provided data (charging it as fabrication failed five
+fulfilled steps and a finished report), while project99's *"We established that the
 counts alone explain nearly all variance"* is a result the run never computed. Provenance
 cannot separate them, so a demotion to advisory requires ALL of: the numbers are
 input-located; the sentence carries **no** result-assertion marker from the closed

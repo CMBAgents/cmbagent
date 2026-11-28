@@ -4,13 +4,13 @@
 done here". The CODE gate has no such concept and cannot have one: a crashed attempt
 never produces a `StepVerdict`, so no field on that schema can reach it. Its only
 hatches are `missing_module` / `renamed_api` → `escalation` and an absent input →
-`missing_input`, which leaves a model that cannot be fitted on this cohort as an
+`missing_input`, which leaves a model that cannot be fitted on this data as an
 ordinary crash, retried until the budget is gone. This module names that failure; the
 plan-level backstop for it is `deep_research._step_exhausted`, which makes an exhausted
-step replannable regardless of which gate rejected it. Measured on metabric Project4 step 5: four of eight attempts died at the
-code gate, three of them with the same lifelines
-`ConvergenceError('delta contains nan value(s)')` raised from
-`_newton_raphson_for_efron_model`, because the clusters x INTCLUST interaction design is
+step replannable regardless of which gate rejected it. Measured on one step of a fleet run: four of eight attempts died at the
+code gate, three of them with the same
+`ConvergenceError('delta contains nan value(s)')` raised from a fitting library's
+Newton-Raphson solver, because the interaction design the step asked for is
 rank-deficient on 1,392 samples. No amount of retrying makes 1,392 samples fill those
 cells; the PLAN had to change, and nothing in the engine said so.
 
@@ -160,7 +160,7 @@ def retries_spent(state: DebugState, ctx) -> bool:
     `max_data_infeasibility_repeats` (default 3) counts observations of ONE marker: the
     first reveals the fault, the next two are the engineer's chances to get past it (a
     penalizer, a simpler design, pooled categories), and a third identical traceback is
-    the engine buying nothing - the shape metabric Project4 step 5 produced. False
+    the engine buying nothing - the shape the measured step produced. False
     whenever the feature is off, no marker was seen, or the budget remains.
     """
     if not getattr(ctx, "stop_on_repeated_data_infeasibility", True):

@@ -23,7 +23,7 @@ runs, then after each step, next to `deep_research_run.json`), so a caller can t
 a finished analysis from a halted or still-running one WITHOUT parsing the run
 summary or guessing from the shape of downstream files. Denario's results stage
 previously had no such signal: a halted run's step-summary dump was written as
-`results.md` and consumed as if it were a report (298/465 qm9-joint iterations).
+`results.md` and consumed as if it were a report (298 of 465 iterations of one fleet run).
 
     {
       "status":           "in_progress" | "halted" | "complete",

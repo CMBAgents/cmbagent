@@ -3,8 +3,8 @@
 `StepVerdict.infeasible_requirements` lets the step evaluator end a step by asserting
 that a requirement cannot be met here. That assertion is a FACT ABOUT THE ENVIRONMENT OR
 THE DATA, and the bug this whole channel exists to fix was an evaluator asserting exactly
-such a fact and being wrong: it demanded
-`sksurv.linear_model.FineGrayPHSurvivalAnalysis`, which does not exist in any installed
+such a fact and being wrong: it demanded a class by a dotted path
+(`<package>.linear_model.<RequestedModel>`) that does not exist in any installed
 release, and refused the engineer's correct substitution eight times. Taking the same
 agent's word that something does NOT exist would reproduce the bug with the sign flipped
 — and worse, it would hand any model a universal bypass: echo every unmet requirement
@@ -32,10 +32,10 @@ So the engine checks the claim against what it already observed. Three verdicts:
                          harness (`case5_partial_infeasible`, phase `over_declared`): all
                          six bullets called impossible on the words "The data is too
                          sparse", while the run's own stdout held the cross-tabulation,
-                         both cause-specific Cox fits and the Aalen-Johansen CIF, and its
+                         both fitted models and the estimated curve, and its
                          manifest held the six files it wrote.
-  `unverified`        the claim names nothing the engine can resolve — "the cohort has no
-                     samples with both methylation and treatment recorded". That cannot
+  `unverified`        the claim names nothing the engine can resolve — "the table has no
+                     rows with both measurement A and measurement B recorded". That cannot
                      be checked automatically and may well be true, so it is ALLOWED, but
                      marked: it reaches the step summary, the run outcome and
                      `analysis_status.json`, and it counts against a per-plan budget
@@ -43,8 +43,8 @@ So the engine checks the claim against what it already observed. Three verdicts:
                      a paper whose every hard step was declared impossible on one agent's
                      word.
 
-A missing PACKAGE is deliberately NOT a confirmation. `sksurv.X` on a machine without
-scikit-survival installed does not resolve, but the package can be installed — the
+A missing PACKAGE is deliberately NOT a confirmation. `somepkg.X` on a machine without
+`somepkg` installed does not resolve, but the package can be installed — the
 engineer's escalation path exists for exactly that — so the root being absent lands in
 `unverified`, never in `verified_absent`.
 """
@@ -59,7 +59,7 @@ from typing import List, Optional, Tuple
 from cmbagent_lg.self_debug.state import DebugState
 
 
-# A dotted identifier: `sksurv.linear_model.FineGrayPHSurvivalAnalysis`, `lifelines.X`.
+# A dotted identifier: `somepkg.linear_model.RequestedModel`, `otherpkg.X`.
 # At least two parts, because a bare word is not a resolvable claim. Backticks, quotes
 # and surrounding prose are stripped by the regex boundaries.
 _DOTTED_RE = re.compile(r"(?<![\w.])([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)(?![\w])")

@@ -7,11 +7,11 @@ questions of the source text alone, with `ast` and no model call:
      executor's traceback says nothing the parser did not already say;
   2. does it load a BUNDLED EXAMPLE DATASET instead of the project's own data?
      (`PlanContext.reject_demo_datasets`, default on.) A script that fits
-     `lifelines.datasets.load_rossi()` — the Rossi recidivism demo — runs cleanly,
-     prints plausible numbers and reports results for the wrong cohort entirely; the
+     `<package>.datasets.load_<name>()` — a library's demo table — runs cleanly,
+     prints plausible numbers and reports results for the wrong data entirely; the
      step evaluator reads the code (head and tail) and stdout, and in that case
-     passed the step on its plausible numbers. Seen once on the breast-cancer
-     fleet, and it is the one failure mode whose output is indistinguishable from
+     passed the step on its plausible numbers. Seen once on a fleet run,
+     and it is the one failure mode whose output is indistinguishable from
      success. The rule is generic: a few general-purpose libraries' example-data
      modules by name, and any package's `datasets` / `sampledata` submodule called
      without a file argument;
@@ -21,7 +21,7 @@ questions of the source text alone, with `ast` and no model call:
      `sys.stdout` write anywhere runs to completion, writes its files, and is then
      rejected as unverifiable.
 
-Measured on the qm9-joint fleet (918 failed execution attempts): 47 silent scripts and
+Measured on one fleet run (918 failed execution attempts): 47 silent scripts and
 9 SyntaxErrors, each costing a subprocess run plus the execution_evaluator and (for the
 silent ones) the step_evaluator call before the engineer saw the same feedback this
 node produces in microseconds.
@@ -43,8 +43,8 @@ subprocess/`os.system` call whose child inherits stdout). The demo-dataset check
 only accessors that can ONLY return bundled/downloaded example data, exempts the
 synthetic generators (`sklearn.datasets.make_*`) and the generic directory readers
 (`torchvision.datasets.ImageFolder`) that do read real data, and stands down entirely
-when the sub-task itself names the dataset — a plan that legitimately says "cluster
-sklearn's iris data" must not be blocked. A false negative merely runs the script as
+when the sub-task itself names the dataset — a plan that legitimately asks for one of
+those example tables by name must not be blocked. A false negative merely runs the script as
 before; a false positive would burn an attempt on correct code. Never raises.
 """
 
@@ -177,8 +177,8 @@ def writes_stdout(code: str) -> bool:
 
 # ── demo-dataset gate ────────────────────────────────────────────────────────
 #
-# One breast-cancer-fleet script silently fitted lifelines' Rossi recidivism demo
-# instead of the real cohort: rc 0, sensible-looking survival curves, and nothing in
+# One script of a fleet run silently fitted a library's demo table
+# instead of the provided data: rc 0, sensible-looking fitted curves, and nothing in
 # stdout to give it away. No model call can catch that reliably, but the import/call
 # that loads a bundled dataset is plain in the source text.
 #
@@ -391,8 +391,8 @@ def _explicit_module(dotted: str) -> bool:
 
 def _step_names_dataset(step, offender: str) -> bool:
     """Did the SUB-TASK itself ask for this dataset? Then it is the project's data for
-    this run and the gate stands down — a plan may legitimately say "cluster sklearn's
-    iris data". Matched on the accessor's own leaf name and on its module path."""
+    this run and the gate stands down — a plan may legitimately name one of a library's
+    example tables. Matched on the accessor's own leaf name and on its module path."""
     text = " ".join(
         [getattr(step, "sub_task", "") or ""]
         + list(getattr(step, "bullet_points", None) or [])
@@ -403,8 +403,8 @@ def _step_names_dataset(step, offender: str) -> bool:
     needles = {offender.casefold(), parts[-1].casefold()}
     if len(parts) > 1:
         needles.add(".".join(parts[:-1]).casefold())
-    # The bare dataset name as a human would write it: `load_breast_cancer` → "breast
-    # cancer" / "breast_cancer".
+    # The bare dataset name as a human would write it: `load_some_table` → "some
+    # table" / "some_table".
     leaf = parts[-1]
     for prefix in ("load_", "fetch_", "get_"):
         if leaf.startswith(prefix) and len(leaf) > len(prefix) + 2:

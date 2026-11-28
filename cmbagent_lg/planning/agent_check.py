@@ -1,7 +1,7 @@
 """Researcher steps that need code: a plan-time check and a run-time signal.
 
 The researcher writes reports; it cannot execute code. Plans from some open models give it
-computation steps anyway ("compute the statistics of the catalogue", "load the snapshot
+computation steps anyway ("compute the statistics of the table", "load the data file
 and fit ..."), and the researcher then spends every attempt saying it cannot execute code.
 
 Two deterministic, model-free checks, both conservative and both only when an `engineer`

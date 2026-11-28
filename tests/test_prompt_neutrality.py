@@ -1,10 +1,11 @@
 """The harness is general: no prompt, template, injected note, report text or log message names a science
-domain, a dataset or a domain library. cmbagent_lg also runs cancer-genomics and molecular-property fleets, so
+domain, a dataset or a domain library, and neither does a docstring or a comment of the package. cmbagent_lg
+runs fleets in several unrelated fields, so
 package names reach a model only from the run's own context (PlanContext fields the caller sets, such as
 `hardware_constraints` or `input_roots`) or from deterministic introspection of the installed environment, and
 every rule is phrased generically.
 
-Scanned:
+Scanned, as text a model reads:
   * every string value of every template (`cmbagent_lg/**/templates/*.yaml`);
   * every string literal in `cmbagent_lg/**/*.py` that is not a docstring: module-level prompt strings, the
     fixed text of note builders and retry or bounce reports, f-string parts, log messages, tool descriptions given
@@ -13,21 +14,43 @@ Scanned:
     package defines (what `with_structured_output` sends, class docstrings and `Field` descriptions included),
     the per-run plan models, and the researcher's tools as `bind_tools` sends them;
   * the note builders, called on synthetic records.
-Other comments and docstrings are not text a model reads and are not scanned.
 
-Whitespace is collapsed before matching, so a term split across a line break in a YAML block or a string
-continuation is still found. `_ALLOWED` holds an exact text only where a test below proves the use is generic.
+Scanned, as text only a maintainer reads (it is where the examples of the next prompt come from):
+  * every docstring of `cmbagent_lg/**/*.py` (module, class, function);
+  * every comment of those files, consecutive comment lines read as one block;
+  * the top-level comments of the templates.
+An example in a docstring or a comment uses neutral names (`data/results.parquet`, `data/table.csv`, "the fitted
+model", "group A", `pkg.utils.OldTools`), and an incident is told without the name of its dataset, field or
+library ("one step of a fleet run").
+
+Not scanned, each for a reason:
+  * the package's own name (`cmbagent_lg`, `CMBAGENT_LG_*`): the patterns do not match inside an identifier, and
+    `test_the_packages_own_name_is_not_a_hit` pins that;
+  * code itself: identifiers, imports and attribute names (a third-party API name used in code is what the code
+    does, not an example of a domain);
+  * licence text: the package's files carry none, and `LICENSE` is outside the package;
+  * the legacy `cmbagent/` AG2 package, deliberately: that package is the domain application, with agents and
+    tools whose purpose is specific to one field. This test covers the harness, `cmbagent_lg/`, only, and must
+    not be extended to it;
+  * `tests/`: a test may quote a real traceback or a real third-party API to pin a behaviour.
+
+Whitespace is collapsed before matching, so a term split across a line break in a YAML block, a string
+continuation, a docstring or a comment block is still found. `_ALLOWED` holds an exact text only where a test
+below proves the use is generic. `_ALLOWED_IN_COMMENTS` holds, per file and term, the number of docstrings and
+comment blocks that may use the term, with the reason; another use in the same file changes the count and fails.
 
     PYTHONPATH=. python -m pytest tests/test_prompt_neutrality.py
 """
 
 import ast
 import importlib
+import io
 import json
 import os
 import pkgutil
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 import yaml
@@ -83,7 +106,11 @@ DENYLIST = {
     "survey": r"(?<![a-z])(?:sdss|desi|lsst|euclid|des y\d)(?![a-z])",
     # survival analysis and clinical
     "fine-gray": r"fine" + _SEP + r"gray",
-    "kaplan-meier": r"kaplan" + _SEP + r"meier",
+    "kaplan-meier": r"kaplan",
+    "aalen-johansen": r"aalen|johansen",
+    "demo table": r"(?<![a-z])rossi(?![a-z])|recidivism|whas500",
+    "breast": r"(?<![a-z])breast",
+    "methylation": r"methylat",
     "cox": r"(?<![a-z])cox(?![a-z])",
     "competing risks": r"competing" + _SEP + r"risks?",
     "survival": r"(?<![a-z])survival(?![a-z])",
@@ -109,6 +136,8 @@ DENYLIST = {
     "qm9": r"(?<![a-z])qm9(?![a-z])",
     "rdkit": r"rdkit",
     "chembl": r"chembl|pubchem",
+    "biopython": r"biopython|(?-i:\bBio\.[A-Z])",
+    "codon": r"codon",
 }
 _PATTERNS = {term: re.compile(rx, re.I) for term, rx in DENYLIST.items()}
 
@@ -119,6 +148,17 @@ _ALLOWED = {
     # `test_allowed_uses_are_generic`.
     ("cmbagent_lg/self_debug/attempt_manifest.py", "snapshot", "snapshot_tree"),
     ("cmbagent_lg/self_debug/attempt_manifest.py", "snapshot", "diff_snapshots"),
+}
+
+# Docstrings and comments: (file, term) -> (how many docstrings and comment blocks of the file use the term, why
+# the use is not a domain term). The count is exact, so a new use in the same file is looked at before it passes.
+_DIRECTORY_SNAPSHOT = ("the word in its computing sense: the before/after listing of the run directory that "
+                       "`attempt_manifest.snapshot_tree` takes around each attempt, never a simulation output")
+_ALLOWED_IN_COMMENTS = {
+    ("cmbagent_lg/self_debug/attempt_manifest.py", "snapshot"): (5, _DIRECTORY_SNAPSHOT),
+    ("cmbagent_lg/self_debug/nodes.py", "snapshot"): (4, _DIRECTORY_SNAPSHOT),
+    ("cmbagent_lg/self_debug/output_postcondition.py", "snapshot"): (1, _DIRECTORY_SNAPSHOT),
+    ("cmbagent_lg/self_debug/state.py", "snapshot"): (2, _DIRECTORY_SNAPSHOT),
 }
 
 
@@ -161,6 +201,75 @@ def _source_strings(path: Path):
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
             yield node.lineno, node.value
+
+
+def _source_docstrings(path: Path):
+    """`(line, text)` of every docstring in `path` (module, class, function)."""
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                yield body[0].value.lineno, body[0].value.value
+
+
+def _source_comments(path: Path):
+    """`(line, text)` of every comment in `path`. Comments on consecutive lines are one block, so a term split
+    across two comment lines is found; `line` is the block's first line."""
+    block, start, last = [], None, None
+    for tok in tokenize.generate_tokens(io.StringIO(path.read_text()).readline):
+        if tok.type != tokenize.COMMENT:
+            continue
+        line = tok.start[0]
+        if block and line != last + 1:
+            yield start, " ".join(block)
+            block = []
+        if not block:
+            start = line
+        block.append(tok.string.lstrip("#").strip())
+        last = line
+    if block:
+        yield start, " ".join(block)
+
+
+def _template_comments(path: Path):
+    """`(line, text)` of the top-level comment blocks of a YAML template (a `#` in the first column; a `#`
+    inside a block scalar is prompt text, which the string scan reads)."""
+    block, start, last = [], None, None
+    for line, text in enumerate(path.read_text().splitlines(), start=1):
+        if not text.startswith("#"):
+            continue
+        if block and line != last + 1:
+            yield start, " ".join(block)
+            block = []
+        if not block:
+            start = line
+        block.append(text.lstrip("#").strip())
+        last = line
+    if block:
+        yield start, " ".join(block)
+
+
+def _comment_and_docstring_hits() -> dict:
+    """`{(file, term): [(line, kind, excerpt), ...]}` over the docstrings and comments of the package."""
+    hits: dict = {}
+
+    def add(path, line, kind, text):
+        for term in _terms(text):
+            m = _PATTERNS[term].search(_norm(text))
+            excerpt = _norm(text)[max(0, m.start() - 50):m.end() + 40]
+            hits.setdefault((_rel(path), term), []).append((line, kind, excerpt))
+
+    for path in sorted(PKG.rglob("*.py")):
+        for line, text in _source_docstrings(path):
+            add(path, line, "docstring", text)
+        for line, text in _source_comments(path):
+            add(path, line, "comment", text)
+    for path in sorted(PKG.rglob("templates/*.yaml")):
+        for line, text in _template_comments(path):
+            add(path, line, "comment", text)
+    return hits
 
 
 def _rel(path: Path) -> str:
@@ -241,6 +350,67 @@ def test_allowed_uses_are_generic():
     for path, _term, text in _ALLOWED:
         assert path == "cmbagent_lg/self_debug/attempt_manifest.py"
         assert text.isidentifier() and callable(getattr(am, text, None)) and text in am.__all__, text
+
+
+def test_no_domain_terms_in_docstrings_or_comments():
+    hits = _comment_and_docstring_hits()
+    new = {k: v for k, v in hits.items() if k not in _ALLOWED_IN_COMMENTS}
+    assert not new, "domain-specific text in a docstring or a comment of the harness:\n" + "\n".join(
+        f"{f}:{line} [{t}] {kind}: ...{excerpt}..."
+        for (f, t), found in sorted(new.items()) for line, kind, excerpt in found)
+
+
+def test_the_allowed_comment_uses_are_counted_and_have_a_reason():
+    hits = _comment_and_docstring_hits()
+    for key, (count, reason) in sorted(_ALLOWED_IN_COMMENTS.items()):
+        assert isinstance(reason, str) and len(reason.split()) >= 8, (key, "an allowed use needs its reason")
+        found = hits.get(key, [])
+        # Removed uses leave the list; a new use in the same file is read before the count is raised.
+        assert len(found) == count, (
+            f"{key[0]}: {len(found)} docstring(s) or comment block(s) use {key[1]!r}, the list allows {count} "
+            f"({reason}). Lines: {[line for line, _k, _e in found]}")
+
+
+def test_the_packages_own_name_is_not_a_hit():
+    # The package is named after the application it was first built for. Its name, its environment variables
+    # and the sibling application's name are identifiers, not domain text.
+    assert not _terms("cmbagent_lg; CMBAGENT_LG_REMOTE_EXECUTOR; cmbagent-lg-cost; the cmbagent package; "
+                      "`cmbagent_lg.self_debug`")
+    # The domain term itself is still caught wherever it stands alone.
+    assert _terms("the CMB power") == {"cmb"} and _terms("cmb_maps.npy") == {"cmb"}
+
+
+def test_the_comment_scan_sees_what_it_should():
+    src = ('"""Module doc about the halo\nmodel."""\n'
+           'import os  # read the redshift list\n'
+           '# a comment that mentions dark\n'
+           '# energy over two lines\n'
+           'X = "a string about galaxies"\n'
+           'class C:\n    """Class doc: the cohort."""\n'
+           '    def f(self):\n        """Method doc."""\n        # plain comment\n        return 1\n')
+    tmp = Path(__file__).with_name("_neutrality_comment_probe.py")
+    tmp.write_text(src)
+    try:
+        docs = list(_source_docstrings(tmp))
+        comments = list(_source_comments(tmp))
+    finally:
+        tmp.unlink()
+    assert sorted(docs) == [(1, "Module doc about the halo\nmodel."), (8, "Class doc: the cohort."),
+                            (10, "Method doc.")]
+    # A trailing comment and the comment lines right under it are one block.
+    assert comments == [(3, "read the redshift list a comment that mentions dark energy over two lines"),
+                        (11, "plain comment")]
+    assert [sorted(_terms(t)) for _l, t in docs] == [["halo"], ["cohort"], []]
+    assert _terms(comments[0][1]) == {"redshift", "dark energy"}
+    # The string literal is the other scan's, not this one's.
+    assert not any("galaxies" in t for _l, t in docs + comments)
+    yaml_src = "# a top-level comment on the snapshot\nname: x\ninstructions: |\n    # a heading in the prompt\n"
+    tmp = Path(__file__).with_name("_neutrality_comment_probe.yaml")
+    tmp.write_text(yaml_src)
+    try:
+        assert list(_template_comments(tmp)) == [(1, "a top-level comment on the snapshot")]
+    finally:
+        tmp.unlink()
 
 
 def test_note_builders_on_synthetic_records_are_neutral():

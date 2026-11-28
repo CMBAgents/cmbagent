@@ -1434,13 +1434,13 @@ _RECEIPT_CAP = 8
 # in a file the run was GIVEN, on the reading that "not computed by this run" is as good
 # as absent. Two real fleet runs show that reading is right for one shape and wrong for
 # the other, with the numbers coming from the SAME file:
-#   * metabric Project9 step 6 — "The cohort outcome is characterized by a balance
-#     between cancer-related and non-cancer deaths (646 Died of Disease vs. 496 Died of
-#     Other Causes)", quoted correctly out of `input_files/data_description.md`. A
-#     correct description of the provided cohort; charging it as a fabrication failed
+#   * step 6 of one fleet project — "The outcome is characterized by a balance
+#     between the two categories (646 records in the first vs. 496 in the
+#     second)", quoted correctly out of `input_files/data_description.md`. A
+#     correct description of the provided data; charging it as a fabrication failed
 #     five fulfilled steps and a finished report.
-#   * project99 — "We established that atom counts alone explain nearly all variance in
-#     total energies ($R^2 = 0.9999$)", numbers from the same file. A result the run
+#   * project99 — "We established that the counts alone explain nearly all variance in
+#     the totals ($R^2 = 0.9999$)", numbers from the same file. A result the run
 #     never computed, asserted as its own. Exactly the fabrication the rule guards.
 # Provenance cannot separate them; the difference is what the sentence CLAIMS TO BE.
 #

@@ -52,7 +52,7 @@ _MAX_PUBLIC_NAMES = 400    # public names listed per named module (scipy.special
 _MAX_WORKSPACE_FILES = 10  # workspace .py files scanned for imports
 _MAX_WORKSPACE_BYTES = 200_000
 
-# A dotted path — the precise signal, e.g. `scipy.special` or `Bio.SeqIO` in a bullet point.
+# A dotted path — the precise signal, e.g. `scipy.special` or `pkg.io` in a bullet point.
 _DOTTED_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b")
 # A bare word that might be a package name, e.g. "SciPy" in prose. Filtered hard below.
 _BARE_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b")

@@ -19,7 +19,7 @@ exists on disk — an absolute path, a `~` path, a `<basename> from </abs/dir/>`
 pair, or a bare basename that lives under a directory the text names. A caller
 such as Denario passes its data description as `main_task`, so the absolute
 dataset path usually lives THERE rather than in the planner's bullet ("Load the
-`qm9.csv` dataset"). Measured on the qm9-joint fleet: 231/465 iterations halted
+`table.csv` dataset"). Measured on one fleet run: 231 of 465 iterations halted
 at step 1 because only the step text was scanned, the load from the absolute
 path succeeded, and the clean success was then called fabrication.
 
@@ -124,7 +124,7 @@ def _inspect_text(sample_text: str, out: list) -> None:
 
     # decimal / thousands numeric-format hint (factual observation only). Meaningless on a
     # comma-DELIMITED file, where `1,2` is two fields: on such a file it read as a
-    # thousands/decimal-comma hint on every row (seen on the fleet's qm9.csv).
+    # thousands/decimal-comma hint on every row (seen on a fleet's input table).
     first_data = next((ln for ln in lines[n_comment + 1:] if ln.strip()), "")
     if delimiter != "," and re.search(r"\d,\d", first_data):
         out.append(f"numeric format: comma appears inside numbers, e.g. {first_data[:60]!r}")
@@ -399,7 +399,7 @@ def _run_text(ctx) -> str:
     `main_task` is where a caller such as Denario puts its data description (and hence
     the ABSOLUTE dataset path); `engineer_append_instructions` is the caller's standing
     guidance to the engineer. Neither is visible in the step's sub_task/bullets, which
-    is why the step-only scan missed the qm9-joint inputs. Never raises."""
+    is why the step-only scan missed that fleet's inputs. Never raises."""
     parts = []
     for attr in ("main_task", "engineer_append_instructions"):
         try:
@@ -474,14 +474,14 @@ def resolve_named_input(text: str, work_dir: Optional[Path] = None) -> Optional[
       1. the token itself — absolute, `~`-rooted, or relative to `work_dir`;
       2. `work_dir/data/<basename>` and `work_dir/<basename>`;
       3. `<dir>/<basename>` for every existing directory the text names — an explicit
-         directory token ("qm9.csv from /abs/dir/") or the parent of any absolute file
-         path in the text ("The file /abs/dir/qm9.csv contains …" + "Load `qm9.csv`").
+         directory token ("table.csv from /abs/dir/") or the parent of any absolute file
+         path in the text ("The file /abs/dir/table.csv contains …" + "Load `table.csv`").
 
     A relative token is NEVER tried against the process cwd: the executor runs the script
     with cwd = `work_dir` (nodes.executor: `run_cwd = codebase.parent`), so a file that
     exists relative to the ENGINE's cwd is unreachable to the script. The fleet worker's
-    cwd holds `data/qm9.csv` while every iteration's `work_dir/data` is empty; a step
-    saying "Load QM9 from data/qm9.csv" used to resolve to that cwd-relative file, and
+    cwd holds `data/table.csv` while every iteration's `work_dir/data` is empty; a step
+    saying "Load the table from data/table.csv" used to resolve to that cwd-relative file, and
     the pre-flight report then told the engineer to load it "from this exact path" — a
     guaranteed FileNotFoundError on attempt 1. The result is always ABSOLUTE for the same
     reason: the report hands it to the engineer verbatim.
@@ -636,7 +636,7 @@ def _remote_named_input(session: str, candidates: list) -> Optional[str]:
     `/datasets` and `/datasets-shared` are gcsfuse mounts on the guest and do not exist
     on the engine, so a local `stat()` reads a provided input as missing — which IS the
     fabrication signature — and a clean load is then failed as fabricated. Measured on
-    a remote run: 150 real Iris rows read at exit 0, routed to the
+    a remote run: 150 real rows of a provided table read at exit 0, routed to the
     terminal `missing_input`. `introspect` runs the probe in the same sandbox as
     `execute`, with the same image and the same mounts, so it sees what the step will.
 

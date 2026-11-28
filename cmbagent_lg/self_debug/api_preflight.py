@@ -66,7 +66,7 @@ from langgraph.runtime import Runtime
 from cmbagent_lg.context import PlanContext
 # Imported as a MODULE, never `from ... import introspect_local`: callers can redirect
 # introspection at a different interpreter (e.g. a pinned venv) by REBINDING these names on
-# `api_introspect` itself. A `from`-import would snapshot the original at import time and the
+# `api_introspect` itself. A `from`-import would bind the original at import time and the
 # redirection would silently observe nothing.
 from cmbagent_lg.self_debug import api_introspect as _ai
 from cmbagent_lg.self_debug import api_types as _at
@@ -691,7 +691,7 @@ def _submodule_on_disk(dotted: str) -> Optional[bool]:
 def _removed_submodule(module: str, root_import) -> Optional[Tuple[str, str]]:
     """`(parent, leaf)` when a DOTTED module is provably not a submodule of its installed parent.
 
-    A whole submodule removed from a release (`from Bio.SeqUtils.CodonUsage import ...`) does
+    A whole submodule removed from a release (`from pkg.utils.OldTools import ...`) does
     not import, so the caller's "absent, broken, or unasked → not ours to call" rule would wave
     it through. That rule is right for a missing top-level PACKAGE and wrong here: the parent IS
     installed and imports cleanly, so the leaf's absence is provable from the environment.
@@ -1212,7 +1212,7 @@ def calls_on_line(code: str, line: int) -> List[dict]:
     if an is None:
         return []
     # The call already RAN when this is asked, so the pre-run reasons to distrust an alias
-    # (`getattr(camb, "__version__", ...)` making `camb` "dynamic") do not apply. Still
+    # (`getattr(pkg, "__version__", ...)` making `pkg` "dynamic") do not apply. Still
     # required: the name is bound exactly once, by an import, and never assigned.
     loose: Dict[str, str] = {}
     from_locals: set = set()

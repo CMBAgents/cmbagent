@@ -108,9 +108,9 @@ class StepVerdict(BaseModel):
     # Engineer steps only. The escape hatch the verdict previously lacked: with no way
     # to say "this requirement cannot be satisfied with the installed environment or
     # the available data", the evaluator could only fail the step again, and the
-    # engineer could only resubmit. On the breast-cancer fleet eight projects spent
+    # engineer could only resubmit. On one fleet run eight projects spent
     # their whole 8-attempt budget that way (30% of all attempt wall-clock) on
-    # requirements such as a Fine-Gray regression that no installed library implements.
+    # requirements such as a regression method that no installed library implements.
     # Adjudicated by `infeasible_substitutions` below, NOT by the model: a declaration
     # only lands if it covers EVERY unmet item.
     infeasible_requirements: List[str] = Field(

@@ -342,7 +342,7 @@ def claim_auditor(
 
     reports = _reports_dir(state)
     if can_revise and reports is not None:
-        # Snapshot the flagged draft for the audit trail; the writer will
+        # Keep a copy of the flagged draft for the audit trail; the writer will
         # overwrite reports/step_{N}.md on the next pass. Never touch step_{N}.md
         # here (step_evaluator owns its failure-demotion).
         try:

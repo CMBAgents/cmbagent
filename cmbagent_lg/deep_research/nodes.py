@@ -578,7 +578,7 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
             # holds an earlier attempt's judgement. Preferring it unconditionally
             # reported the wrong cause to the operator and -- through
             # `_exhaustion_brief` -- sent the adaptive replanner after the wrong
-            # problem: Project7 died on a 41.2 TiB allocation in `parafac` but
+            # problem: one project died on a 41.2 TiB allocation in a decomposition call but
             # reported a stale verdict about `n_jobs` from eight minutes earlier.
             # When the last attempt failed in EXECUTION, that failure is the reason.
             _sv_text = (
@@ -748,7 +748,7 @@ def _last_step_failed(state: DeepResearchState) -> bool:
 #
 # A step that burns its whole engineer budget used to end the RUN: `self_debug`'s goal
 # gate ENDs on exhaustion, `adaptive_review` early-returned on any failed step, and
-# `route_after_review` halted. Eight breast-cancer-fleet projects died exactly there,
+# `route_after_review` halted. Eight projects of one fleet run died exactly there,
 # spending 30% of all attempt wall-clock re-arguing with the step evaluator. The plan
 # was the thing that needed rewriting, and the replanner was the one component the
 # failure switched off. These two predicates re-enable it for that case only.
@@ -765,13 +765,13 @@ def _step_exhausted(sub_state: dict, step: Step, ctx) -> bool:
         one the goal gate refused eight times, and that is the point rather than an
         oversight: `StepVerdict.infeasible_requirements` only exists on the goal-gate
         path, so a crashed attempt has no infeasible channel BY CONSTRUCTION, and
-        replan-on-exhaustion is the only backstop it has. On the metabric fleet roughly
+        replan-on-exhaustion is the only backstop it has. On that fleet run roughly
         half of the failed attempts in these loops never produced a `StepVerdict` at all
         (case3 6 of 8, case5 4 of 8, case4 3 of 7), so a mitigation confined to the
         verdict schema would leave half the wasted wall-clock untouched;
       * the code gate stopped it on a repeated DATA infeasibility
         (`execution_infeasible_signal`, see `self_debug/data_infeasibility.py`): a fit
-        that will not converge on this cohort is a fact about the data, and the plan is
+        that will not converge on this data is a fact about the data, and the plan is
         the only thing left that can change. It stops early, so its `attempts` are
         BELOW the cap — without this clause an early stop would halt the run sooner
         than the eight-attempt grind it replaces.

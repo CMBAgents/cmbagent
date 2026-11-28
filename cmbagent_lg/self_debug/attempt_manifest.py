@@ -2,10 +2,10 @@
 check of every file path the attempt's stdout names.
 
 The executor used to snapshot only the top level of `data/`, so a file written anywhere
-else (`answer.json` at the root of the run directory, `work/spectra.npz`,
+else (`answer.json` at the root of the run directory, `work/arrays.npz`,
 `data/plots/x.png`) was invisible: the step evaluator was told "no output files were
-produced" for steps whose files existed, and rejected them. Measured on the FLAMINGO
-calibration set (cases 4, 6, 8, 15), where the task asks for `answer.json` at an absolute
+produced" for steps whose files existed, and rejected them. Measured on four cases of a
+benchmark calibration set, where the task asks for `answer.json` at an absolute
 path in the run directory and plans write under `work/`.
 
 One representation, shared by every consumer (the step evaluator prompt,
@@ -15,7 +15,7 @@ listing):
   `data_manifest`       list of `{"path", "bytes", "modified", "change"}` — EVERY file
                         written or modified by THIS attempt (bounded only by the walk's
                         file cap, never cut for display). `path` is relative to the work
-                        directory (`answer.json`, `work/spectra.npz`, `data/plots/x.png`);
+                        directory (`answer.json`, `work/arrays.npz`, `data/plots/x.png`);
                         a file outside it that stdout named and this attempt wrote is
                         listed by its absolute path with `"source": "stdout"`. The field
                         keeps its old name: every entry the old top-level scan produced
@@ -72,7 +72,7 @@ does not lose its `data/summary.csv` to a display cap.
 SEMANTICS: "written or modified by THIS attempt". The snapshot is taken immediately
 before the script starts and again after it ends, and a file is listed only when it is
 new or its (size, mtime_ns, ctime_ns, inode) changed, so a stale file an earlier step or
-attempt left on disk is never listed — the metabric case in `output_postcondition`'s
+attempt left on disk is never listed — the stale-copy case in `output_postcondition`'s
 docstring. ctime is part of the key because userland cannot set it: `shutil.copy2`, tar
 or zip extraction, `rsync -a` and `wget` preserve or backdate mtime, and an atomic
 rename changes the inode.
@@ -96,7 +96,7 @@ coarse-granularity filesystems. A file's change time is `max(mtime, ctime)`.
 stdout paths are only ever `stat()`-ed, never opened: the classification is "is it in
 this attempt's snapshot diff" when the walk covered it, otherwise "was it changed after
 the attempt started". A relative token that does not resolve against the script's cwd is
-matched by path suffix against the walk (`spectrum.png` printed for `data/spectrum.png`,
+matched by path suffix against the walk (`curve.png` printed for `data/curve.png`,
 or a path printed after `os.chdir("work")`).
 
 REMOTE (`CMBAGENT_LG_REMOTE_EXECUTOR`): the data lives guest-side and the guest reports
@@ -363,7 +363,7 @@ png jpg jpeg gif webp svg pdf eps ps tif tiff bmp
 gz bz2 xz zip tar tgz
 """.split())
 # Extensions that are also common attribute or module names (`np.log`, `model.fit`,
-# `self.out`, `np.mat`, `ROOT.root`, `astropy.io.fits`, `norm.cdf`, `ruamel.yaml`). A
+# `self.out`, `np.mat`, `tree.root`, `pkg.io.fits`, `norm.cdf`, `ruamel.yaml`). A
 # bare token with one of them (no `/`) is kept only when it resolves to a real file;
 # it is never reported as absent.
 _AMBIGUOUS_EXTS = frozenset("log fit fits out mat root db ps md sav dat cdf yaml".split())
@@ -982,7 +982,7 @@ def expand_stdout_groups(stdout: str, run_cwd, work_dir, after: Optional[WalkRes
     written = set(written)
     cands = _group_candidates(stdout)
     # Tokens after a save verb first, then the latest others; a token that is not a
-    # glob or a directory in the run directory (`and/or`, `km/s`) does not use a slot,
+    # glob or a directory in the run directory (`and/or`, `m/s`) does not use a slot,
     # but at most `_GROUP_TRIES` tokens are resolved (one or two `stat`s each).
     order = ([i for i, c in enumerate(cands) if c[2]][::-1]
              + [i for i, c in enumerate(cands) if not c[2]][::-1])

@@ -147,8 +147,9 @@ class PlanContext:
     reassign_researcher_code_steps: bool = True
     # ── operator text, and WHICH AGENTS SEE IT ───────────────────────────
     # Three slots, because "who is this addressed to" is a real distinction and
-    # getting it wrong is expensive. Measured on the metabric fleet: the operator
-    # put both "no Fine-Gray implementation exists here, substitute and carry on"
+    # getting it wrong is expensive. Measured on a fleet run: the operator
+    # put both "no implementation of <the requested method> exists here, substitute
+    # and carry on"
     # and "a negative outcome completes a step" into `engineer_append_instructions`.
     # The engineer obeyed both; the step evaluator was never shown either and
     # refused the engineer's correct substitution eight times, until the step
@@ -178,26 +179,26 @@ class PlanContext:
     # check: a script with no `print(` / `sys.stdout` write anywhere is rejected
     # the same way, because the step evaluator can confirm results only from what
     # the script prints (it also reads the code, head and tail) and rejects a
-    # silent run as unverifiable regardless. Measured on the qm9-joint fleet
+    # silent run as unverifiable regardless. Measured on one fleet run
     # (918 failed attempts): 47 silent scripts, 9 SyntaxErrors — each one a
     # subprocess run plus one or two evaluator calls spent on a foregone verdict.
     # Set False for a run whose scripts legitimately produce no stdout.
     require_stdout: bool = True
     # Third static check (same node, same no-model cost): refuse a script that loads a
-    # BUNDLED EXAMPLE dataset — `lifelines.datasets.load_rossi()`,
+    # BUNDLED EXAMPLE dataset — `<package>.datasets.load_<name>()`,
     # `sklearn.datasets.load_*`/`fetch_*`, `seaborn.load_dataset`, `plotly.data`,
     # `bokeh.sampledata`, `keras`/`torchvision.datasets`, … — instead of the project's
-    # own files. Measured on the breast-cancer fleet: one script fitted the Rossi
-    # recidivism demo and reported it as the cohort result, with rc 0 and nothing in
-    # stdout to give it away, which no evaluator reading stdout can catch.
+    # own files. Measured on a fleet run: one script fitted a model to a library's
+    # demo table and reported it as the result for the provided data, with rc 0 and
+    # nothing in stdout to give it away, which no evaluator reading stdout can catch.
     # CONSERVATIVE: `sklearn.datasets.make_*` (synthetic generators) and the generic
     # directory readers (`torchvision.datasets.ImageFolder`) are exempt, and the check
     # stands down when the SUB-TASK itself names the dataset, so a plan that
-    # legitimately says "cluster sklearn's iris data" still runs.
+    # legitimately names one of those example tables still runs.
     reject_demo_datasets: bool = True
     # Deterministic POST-condition on a finished run (`self_debug/output_postcondition.py`,
     # no model call): when the sub-task declares an output artifact by path — a bullet
-    # saying "save the cohort to `data/cohort.parquet`" — and the script exits 0 without
+    # saying "save the table to `data/results.parquet`" — and the script exits 0 without
     # that file on disk, the attempt is bounced with the missing path named, instead of
     # spending the two evaluator calls it takes to discover the same thing. Only
     # SAVE-shaped declarations count, and only clear `data/...` paths; an absent INPUT is
@@ -210,9 +211,9 @@ class PlanContext:
     # fact about the DATA — a fit that will not converge, a rank-deficient design, a
     # perfectly separated logit — is NAMED on the record instead of being retried as an
     # anonymous crash, and the step stops once the SAME marker has come back
-    # `max_data_infeasibility_repeats` times. metabric Project4 step 5 spent four of
-    # eight attempts on one lifelines `ConvergenceError('delta contains nan value(s))'`
-    # from an interaction design that is rank-deficient on 1,392 samples; no retry can
+    # `max_data_infeasibility_repeats` times. One step of a fleet run spent four of
+    # eight attempts on one `ConvergenceError('delta contains nan value(s))'` of a
+    # fitting library, from an interaction design that is rank-deficient on 1,392 samples; no retry can
     # fix that, only a different plan, and `deep_research` routes the stopped step to
     # the adaptive replanner rather than halting.
     stop_on_repeated_data_infeasibility: bool = True
