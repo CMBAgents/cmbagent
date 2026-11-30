@@ -113,7 +113,12 @@ START ─(route_start)┤        ▲                  │                       
     `data/b.json`", "do not overwrite `data/a.json` unless it is invalid") or a negation
     precedes it in a shape the patterns do not parse ("Do not delete `data/a.json` and
     write the summary to `data/b.json`": `data/b.json` is unsure). A path one sentence
-    declares and another protects is unsure. Unsure paths are logged once per step
+    declares and another protects is unsure. A path the step is told to read is an input
+    even when a save word describes it ("Read only the saved artifacts: `data/a.npz`", "the
+    table already saved in `data/a.npz`", "use only persisted artifacts", "existing
+    outputs", "generated only from `data/a.npz`"); a keep-type verb protects ("Preserve
+    existing outputs (`data/a.csv`, ...)", "retain `data/a.json`"); a path offered as one of
+    two alternatives ("either update ... in place or write `data/b.json`") is unsure. Unsure paths are logged once per step
     (`[output_postcondition] step N: not sure whether ... → treated as neither`).
   - *Protected files*. A clean run that modified a protected file that was on disk when
     the attempt started (`change == "modified"` in the manifest) or deleted it
@@ -408,8 +413,17 @@ START → run_step → adaptive_review ─(route_after_review)─► replan_tail
 - `merge_plan` applies its safety rules in fixed order: an empty replan tail is a no-op; a tail
   naming an unknown agent rejects the whole replan; tail steps content-identical to a completed
   prefix step are de-duplicated (falling back to the no-op if that empties the tail); finally the
-  merged plan is capped by `maximum_number_of_steps_in_plan`, truncating the **tail only**.
-  Completed steps are never rewritten.
+  merged plan is capped by `maximum_number_of_steps_in_plan`, cutting the **tail only**.
+  Completed steps are never rewritten. The replanner is told the budget (`STEP BUDGET`: the cap,
+  the completed steps, and at most `cap − completed` new steps whose last must produce the task's
+  final outputs). When a tail is still too long, the cut keeps the step(s) that write the task's
+  deliverable (`deliverables.py`: a file the main task asks, with a base-form save verb, to be
+  written, named by a tail step under a write or assemble verb, not under a prohibition or after
+  a source preposition; else the tail's last step), fills the other slots with the tail's earliest
+  steps and drops the ones between. Each cut is recorded in the `adaptive_history` entry
+  (`truncation`: cap, completed, slots, proposed, deliverables, kept, dropped, the step kept as
+  the final one and why) and logged (`[merge_plan] the replanned tail has N step(s) and K slot(s)
+  remain ...`). A cut from the end used to drop the step that writes the answer.
 - `after_step` is exported by `deep_research/nodes.py` but is **not** a node in the compiled graph;
   it is the linear router that `route_after_review` reduces to when adaptive planning is off.
 - `build_deep_research_graph()` resolves node functions on the `nodes` module at build time, so a
@@ -524,7 +538,7 @@ researcher stay creative.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `safe_loading` | `bool` | **`True`** | Mandatory anti-fabrication layer, zero extra model calls: data-integrity rules in the step evaluator, plus a terminal not-fulfilled when a required input file the script does not itself write is genuinely absent. "Absent" means also not found by a bounded search of `data/` and `input_roots` for the same basename, or a close name in the path's existing parent (`self_debug/input_search.py`). A strong hit (every directory between its root and the file appears in the path the script used) is an ordinary retry with the locations in the engineer's prompt, on every attempt; a weak hit (under a directory the path did not name) or a close name is such a retry once per step and file name, with a do-not-substitute note; a close name differing in its numbers is only named in the terminal note. |
+| `safe_loading` | `bool` | **`True`** | Mandatory anti-fabrication layer, zero extra model calls: data-integrity rules in the step evaluator, plus a terminal not-fulfilled when a required input file the script does not itself write is genuinely absent. "Absent" means also not found by a bounded search of `data/` and `input_roots` for the same basename, or a close name in the path's existing parent (`self_debug/input_search.py`). A strong hit (every directory between its root and the file appears in the path the script used) is an ordinary retry with the locations in the engineer's prompt, on every attempt; a weak hit (under a directory the path did not name) or a close name is such a retry once per step and file name, with a do-not-substitute note; a close name differing in its numbers is only named in the terminal note. A path found nowhere inside the run's own working directory (outside `data/` and any input root within it) is an ordinary retry on every attempt, never a terminal missing input: only the run writes there. |
 | `reassign_researcher_code_steps` | `bool` | **`True`** | Researcher steps that need code go to the engineer (`planning/agent_check.py`): after `format_plan` / `format_tail`, a researcher step other than the last whose text asks, in an imperative clause, to compute, load data, read binary data files, run code or persist results to a data file; at run time, once, when an unfulfilled researcher report says it cannot execute code, or, on a step whose text asks for code work, when the verdict says the step needs code or the report says it cannot compute or write files; never on the last step of a plan of several steps. Recorded as `reassigned` in the step outcome. Needs an `engineer` agent. |
 | `enable_preflight` | `bool` | **`True`** | Deterministic, no-LLM `preflight` node inspects every file in `work_dir/data/` before the first attempt and injects a factual FILE REPORT. |
 | `enable_intent_gate` | `bool` | **`True`** | Fires only when `preflight` finds `data/` empty: one cheap classifier call decides whether the step needs provided input or whether creating the data *is* the step. Fails open. |
