@@ -92,15 +92,35 @@ def adaptive_replanner_instructions(ctx: PlanContext) -> str:
     )
 
 
+def step_budget_block(cap: int, slots: int) -> str:
+    """What the replanner is told about the plan cap: the completed steps are frozen, so the
+    tail has `slots` = cap − completed steps at most, and its last step must produce the
+    task's final outputs."""
+    if slots <= 0:
+        return (f"The plan is capped at {cap} steps and all {cap} are used by completed steps, "
+                "which are frozen: no step can be added. Return an EMPTY tail.")
+    return (
+        f"The plan is capped at {cap} steps. The completed steps are frozen and use "
+        f"{cap - slots} of them, so the replacement tail may have AT MOST {slots} "
+        f"step{'s' if slots != 1 else ''}. Plan within that number: merge work into fewer "
+        "steps rather than propose more, because steps beyond the limit are cut. The LAST step "
+        "of the tail must produce the task's final deliverables (the output files the task "
+        "asks for), and every remaining step must be one the deliverables need."
+    )
+
+
 def adaptive_replanner_user(
     completed_fmt: str, remaining_fmt: str, recommendations: List[str],
-    failure_block: str | None = None,
+    failure_block: str | None = None, step_budget: tuple | None = None,
 ) -> str:
     """The replanner's turn. `failure_block` is set only when the tail is being
     rewritten BECAUSE a step ran out of attempts (not because a result suggested a
-    better next step); None renders the prompt exactly as before."""
+    better next step); `step_budget` is `(cap, free slots)` when the plan has a step cap.
+    None for both renders the prompt exactly as before."""
     recs = "\n".join(f"- {r}" for r in recommendations) or "(none)"
     failure = f"----- WHY THE TAIL IS BEING REWRITTEN -----\n{failure_block}\n\n" if failure_block else ""
+    budget = (f"----- STEP BUDGET -----\n{step_budget_block(*step_budget)}\n\n"
+              if step_budget is not None else "")
     return (
         f"{failure}"
         "----- COMPLETED STEPS (fixed — do not reproduce) -----\n"
@@ -109,5 +129,6 @@ def adaptive_replanner_user(
         f"{remaining_fmt}\n\n"
         "----- REVIEWER RECOMMENDATIONS -----\n"
         f"{recs}\n\n"
+        f"{budget}"
         "Now describe the replacement tail as an ordered list of steps."
     )

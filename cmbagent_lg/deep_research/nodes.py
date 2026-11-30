@@ -28,6 +28,7 @@ from cmbagent_lg.deep_research.prompts import (
     adaptive_reviewer_instructions,
     adaptive_reviewer_user,
 )
+from cmbagent_lg.deep_research.deliverables import fit_tail, task_deliverables
 from cmbagent_lg.deep_research.file_schema import schema_line
 from cmbagent_lg.deep_research.schemas import AdaptiveReview
 from cmbagent_lg.deep_research.state import DeepResearchState
@@ -1024,7 +1025,8 @@ def replan_tail(
                 HumanMessage(
                     adaptive_replanner_user(completed_fmt, remaining_fmt,
                                             review.recommendations,
-                                            failure_block=failure_block)
+                                            failure_block=failure_block,
+                                            step_budget=_free_slots(ctx, n_done))
                 ),
             ],
             config={"tags": ["replan_tail"]},
@@ -1098,7 +1100,10 @@ def merge_plan(
       3. drop any new-tail step content-identical to a completed (frozen) prefix
          step, so already-done work is never re-executed;
       4. bound the merged length by `ctx.maximum_number_of_steps_in_plan`,
-         truncating the TAIL only (the frozen prefix is never touched).
+         cutting the TAIL only (the frozen prefix is never touched). The cut keeps the
+         step(s) that write the task's final deliverable (else the tail's last step) and
+         drops from the middle (`deliverables.fit_tail`); every cut is recorded in
+         `adaptive_history` ("truncation") and logged with the dropped steps.
     """
     ctx = _context(runtime)
     plan = state["plan"]
@@ -1135,26 +1140,66 @@ def merge_plan(
 
     merged_tasks = list(completed_prefix) + new_tail
 
-    # Enforce the plan-length cap by truncating the tail (never the prefix).
+    # Enforce the plan-length cap on the tail (never the prefix). The step that writes the
+    # task's deliverable is kept and the cut is made in the middle: a cut from the END
+    # dropped exactly that step (the replanner puts it last), leaving runs with no answer.
     cap = getattr(ctx, "maximum_number_of_steps_in_plan", None) if ctx else None
+    truncation = None
     if cap is not None and len(merged_tasks) > cap:
         keep = max(cap - len(completed_prefix), 0)
-        new_tail = new_tail[:keep]
+        names = task_deliverables(getattr(ctx, "main_task", None))
+        fit = fit_tail(new_tail, keep, names)
+        truncation = {
+            "cap": cap,
+            "completed": len(completed_prefix),
+            "slots": keep,
+            "proposed": len(new_tail),
+            "deliverables": names,
+            "kept": [{"tail_index": i + 1, "sub_task": st.sub_task} for i, st in fit.kept],
+            "dropped": [{"tail_index": i + 1, "sub_task": st.sub_task} for i, st in fit.dropped],
+            "kept_as_final": [i + 1 for i, _ in fit.final],
+            "final_reason": ("names a deliverable of the task" if fit.final_named
+                             else "last step of the proposed tail" if fit.final else None),
+        }
+        new_tail = [st for _, st in fit.kept]
         merged_tasks = list(completed_prefix) + new_tail
+        print(f"[merge_plan] the replanned tail has {truncation['proposed']} step(s) and "
+              f"{keep} slot(s) remain (cap {cap}, {len(completed_prefix)} completed): kept "
+              + (", ".join(f"#{k['tail_index']}" for k in truncation["kept"]) or "none")
+              + (f" (#{', #'.join(str(i) for i in truncation['kept_as_final'])} as the final "
+                 f"step: {truncation['final_reason']})" if truncation["kept_as_final"] else "")
+              + "; dropped " + "; ".join(f"#{d['tail_index']} {_one_line(d['sub_task'])}"
+                                         for d in truncation["dropped"]),
+              file=sys.stderr, flush=True)
 
     merged = Plan(sub_tasks=merged_tasks)
 
     history = list(state.get("adaptive_history", []))
-    history.append(
-        {
-            "after_step": n_done,
-            "recommendations": list(state["adaptive_review"].recommendations),
-            # Audit trail of what the adaptation swapped.
-            "old_tail": [s.sub_task for s in existing_tail],
-            "new_tail": [s.sub_task for s in new_tail],
-        }
-    )
+    entry = {
+        "after_step": n_done,
+        "recommendations": list(state["adaptive_review"].recommendations),
+        # Audit trail of what the adaptation swapped.
+        "old_tail": [s.sub_task for s in existing_tail],
+        "new_tail": [s.sub_task for s in new_tail],
+    }
+    if truncation is not None:
+        entry["truncation"] = truncation
+    history.append(entry)
     return {"plan": merged, "adaptive_history": history}
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _free_slots(ctx, n_done: int) -> Optional[tuple]:
+    """`(cap, slots)` for the replanner: the plan cap and how many steps the new tail may have
+    (completed steps are frozen), or None when the plan has no cap."""
+    cap = getattr(ctx, "maximum_number_of_steps_in_plan", None) if ctx else None
+    if cap is None:
+        return None
+    return cap, max(cap - n_done, 0)
 
 
 # ── adaptive routers ───────────────────────────────────────────────────────
