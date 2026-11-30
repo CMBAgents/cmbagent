@@ -1110,7 +1110,14 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
             "of this step; the engineer was asked to look for the installed replacement "
             "before computing the result by hand"))
     found = search_update.get("missing_input_search")
-    if isinstance(found, dict) and found.get("veto"):
+    if isinstance(found, dict) and found.get("veto") == "run_dir":
+        check_entries.append(_checks.entry(
+            "input_search", attempt,
+            "the script opened a path in the run's working directory, outside data/ and the input "
+            "roots, that does not exist: an ordinary failure, not a missing input; the engineer was "
+            "told to write it first or do without it",
+            [found.get("path")]))
+    elif isinstance(found, dict) and found.get("veto"):
         check_entries.append(_checks.entry(
             "input_search", attempt,
             "the script opened an input path that does not exist; the engineer was given "
@@ -1160,7 +1167,9 @@ def _missing_input_search_update(state: DebugState, ctx: PlanContext, verdict) -
         hit = search_found(record)
         print(f"[input_search] step {n} attempt {attempt}: {path!r} does not exist; "
               f"{summary_line(record)} → "
-              + (f"an ordinary failure (retry with the locations; {record['veto']} hit), NOT a missing input"
+              + ("an ordinary failure (the path is inside the run's working directory), NOT a missing input"
+                 if record.get("veto") == "run_dir" else
+                 f"an ordinary failure (retry with the locations; {record['veto']} hit), NOT a missing input"
                  if hit else
                  "no location taken as this input, the missing-input checks decide"
                  + (" (a weak hit or close name already had its one retry)"

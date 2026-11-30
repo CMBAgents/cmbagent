@@ -14,6 +14,7 @@ import types
 from pathlib import Path
 
 import pytest
+from langgraph.graph import END
 
 from cmbagent_lg.context import PlanContext
 from cmbagent_lg.planning.schemas import Step
@@ -287,3 +288,87 @@ def test_remote_executor_skips_the_search(layout, monkeypatch):
     monkeypatch.setenv("CMBAGENT_LG_REMOTE_EXECUTOR", "http://127.0.0.1:1")
     rec = isr.search_missing_input("/x/output_list.txt", wd, PlanContext(main_task="t", input_roots=[str(root)]))
     assert rec["skipped"] == "remote executor" and not isr.search_found(rec)
+
+
+# ── a missing path inside the run's own working directory ─────────────────────────
+#
+# Measured: a script assembled its answer and validated it against `<work_dir>/<name>.schema.json`,
+# which the task named but no step had written (the task gave the schema only in its text). The
+# search found no such file, and the step ended as UNFULFILLABLE after one attempt ("MISSING
+# input ... terminal not-fulfilled"), ending the run. Only the run writes in its working
+# directory, so a path there (outside data/ and the input roots) is an ordinary failure.
+
+
+def _with_earlier_outputs(wd):
+    (wd / "data" / "values.npz").write_text("x")          # an earlier step's output
+    (wd / "codebase").mkdir(exist_ok=True)
+
+
+def test_a_missing_file_in_the_run_directory_is_an_ordinary_failure(layout, monkeypatch, capsys):
+    wd, root = layout
+    _with_earlier_outputs(wd)
+    ctx = PlanContext(main_task="t", input_roots=[str(root)], max_n_attempts=3)
+    absent = str(wd / "result.schema.json")
+    state = _evaluate(_fnf_state(wd, absent), ctx, monkeypatch)
+    rec = state["missing_input_search"]
+    assert rec["found"] == [] and rec["close"] == [] and rec["veto"] == "run_dir"
+    assert nodes._missing_provided_input(state, ctx) is None
+    assert nodes.route_after_execution_evaluator(state, _rt(ctx)) == "engineer"
+    err = capsys.readouterr().err
+    assert "inside the run's working directory" in err and "NOT a missing input" in err
+    assert "MISSING input" not in err
+    note = nodes._input_search_note(state, attempts=2)
+    assert "MISSING FILE IN THE RUN DIRECTORY" in note and absent in note
+    assert "Do not invent input data" in note
+    msgs = state["deterministic_messages"]
+    assert msgs[-1]["check"] == "input_search" and "ordinary failure" in msgs[-1]["reason"]
+    # Every attempt, not once per step: the next attempt failing the same way is retried too.
+    state2 = _evaluate({**_fnf_state(wd, absent, attempts=2),
+                        "missing_input_searches": state["missing_input_searches"]}, ctx, monkeypatch)
+    assert state2["missing_input_search"]["veto"] == "run_dir"
+    assert nodes.route_after_execution_evaluator(state2, _rt(ctx)) == "engineer"
+    # At the attempt cap the step ends as an ordinary failure, not as unfulfillable.
+    state3 = _evaluate(_fnf_state(wd, absent, attempts=3), ctx, monkeypatch)
+    assert nodes.route_after_execution_evaluator(state3, _rt(ctx)) == END
+
+
+def test_a_relative_path_and_a_subdirectory_of_the_run_directory_count_too(layout, monkeypatch):
+    wd, root = layout
+    ctx = PlanContext(main_task="t", input_roots=[str(root)])
+    for path in ("result.schema.json", "checks/limits.json"):
+        state = _evaluate(_fnf_state(wd, path), ctx, monkeypatch)
+        assert state["missing_input_search"]["veto"] == "run_dir", path
+        assert nodes.route_after_execution_evaluator(state, _rt(ctx)) != "missing_input"
+
+
+def test_a_missing_file_under_data_or_outside_the_run_directory_stays_terminal(layout, monkeypatch):
+    wd, root = layout
+    ctx = PlanContext(main_task="t", input_roots=[str(root)])
+    for absent in (str(wd / "data" / "table_zzz.csv"), "data/table_zzz.csv",
+                   str(root / "run_a" / "table_zzz.hdf5"), str(wd.parent / "elsewhere" / "zzz.json")):
+        state = _evaluate(_fnf_state(wd, absent), ctx, monkeypatch)
+        assert state["missing_input_search"]["veto"] is None, absent
+        assert nodes.route_after_execution_evaluator(state, _rt(ctx)) == "missing_input", absent
+        assert nodes.missing_input(state, _rt(ctx))["unfulfillable"] is True
+
+
+def test_in_run_dir(tmp_path):
+    wd = tmp_path / "work"
+    (wd / "data").mkdir(parents=True)
+    inner_root = wd / "inputs"
+    inner_root.mkdir()
+    assert isr.in_run_dir(wd / "a.json", wd)
+    assert isr.in_run_dir(wd / "sub" / "a.json", wd)
+    assert not isr.in_run_dir(wd / "data" / "a.json", wd)
+    assert not isr.in_run_dir(wd, wd)
+    assert not isr.in_run_dir(tmp_path / "other" / "a.json", wd)
+    # An input root inside the working directory is input data, not the run's own files.
+    assert not isr.in_run_dir(inner_root / "a.json", wd, [inner_root])
+    assert isr.in_run_dir(inner_root / "a.json", wd, [])
+    # An input root that CONTAINS the working directory does not make the run's files inputs.
+    assert isr.in_run_dir(wd / "a.json", wd, [tmp_path])
+    # The working directory reached through a link.
+    link = tmp_path / "link"
+    os.symlink(wd, link)
+    assert isr.in_run_dir(wd / "a.json", link) and isr.in_run_dir(link / "a.json", wd)
+    assert not isr.in_run_dir(link / "data" / "a.json", wd)

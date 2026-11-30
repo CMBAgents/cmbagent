@@ -28,6 +28,15 @@ naming an input that is genuinely absent still reaches the missing-input route a
 The engineer's next prompt says the path does not exist, lists the locations found and says not
 to substitute a different input (`render_search_note`). Every search is logged
 (`logs/step_N_missing_input_search_A.json` and one stderr line). Never raises.
+
+A path found nowhere that lies INSIDE THE RUN'S OWN WORKING DIRECTORY, outside `data/` and
+outside any input root within it, is not a provided input either: only the run writes there, so
+the file is one an earlier step or the script itself was to make (measured: a script validated
+its answer against a schema file it expected next to the answer, which no step had written, and
+the run ended after one attempt as "missing input"). Such a search vetoes too (`veto` "run_dir",
+on every attempt), and the engineer is told to write the file first or do without it. A path
+under `data/`, under an input root or outside the working directory keeps the missing-input
+route when it is found nowhere.
 """
 
 from __future__ import annotations
@@ -229,11 +238,50 @@ def search_missing_input(path: Optional[str], work_dir, ctx, *, attempt: int = 0
                               close_hint=[str(c) for c in close if numbers_differ(c.name, base)],
                               close_parent=str(parent) if parent else None)
         record["veto"] = _veto(record, prior)
+        if record["veto"] is None and wd is not None and in_run_dir(wanted, wd, roots):
+            # Only this run writes here: the file is one an earlier step or this script was to
+            # make, not data that should exist. An ordinary failure, on every attempt.
+            record["veto"] = "run_dir"
         record["elapsed_s"] = round(time.monotonic() - t0, 3)
         return record
     except Exception as e:  # noqa: BLE001 — the search must never break the graph
         print(f"[input_search] search for {path!r} failed (non-fatal): {e}", file=sys.stderr, flush=True)
         return None
+
+
+def _under(p: Path, root: Path) -> bool:
+    try:
+        p.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def in_run_dir(wanted: Path, work_dir: Path, roots: Optional[List[Path]] = None) -> bool:
+    """Is `wanted` inside the run's working directory but outside `data/` and outside every input
+    root that lies within it? Such a path is not a provided input: only the run writes there.
+    Compared both as written and with symlinks resolved. Never raises."""
+    try:
+        wd_forms = {Path(os.path.abspath(work_dir))}
+        try:
+            wd_forms.add(Path(work_dir).resolve())
+        except OSError:
+            pass
+        want_forms = {Path(os.path.abspath(wanted))}
+        try:
+            want_forms.add(Path(wanted).resolve())
+        except OSError:
+            pass
+        for wd in wd_forms:
+            for w in want_forms:
+                if w == wd or not _under(w, wd):
+                    continue
+                inner = [wd / "data"] + [r for r in (roots or []) if _under(Path(r), wd)]
+                if not any(_under(w, Path(r)) for r in inner):
+                    return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _veto(record: dict, prior: Optional[list]) -> Optional[str]:
@@ -253,7 +301,8 @@ def _veto(record: dict, prior: Optional[list]) -> Optional[str]:
 
 
 def search_found(record: Optional[dict]) -> bool:
-    """Does this search make the attempt a wrong path rather than a missing input?"""
+    """Does this search make the attempt an ordinary failure rather than a missing input (a wrong
+    path, or a path inside the run's own working directory)?"""
     return bool(record and record.get("veto"))
 
 
@@ -266,8 +315,8 @@ def current_search(state) -> Optional[dict]:
 
 
 def found_elsewhere(state) -> bool:
-    """Did this attempt's search find the "missing" input somewhere (and may it veto)? Then it is
-    a wrong path, not a missing input."""
+    """Did this attempt's search find the "missing" input somewhere (and may it veto), or is the
+    path inside the run's own working directory? Then it is not a missing input."""
     return search_found(current_search(state))
 
 
@@ -288,6 +337,9 @@ def brief(record: dict) -> dict:
 def summary_line(record: dict) -> str:
     if record.get("skipped"):
         return f"search skipped ({record['skipped']})"
+    if record.get("veto") == "run_dir" and not record.get("found") and not record.get("close"):
+        return (f"no file named {record['basename']!r} under {len(record.get('roots') or [])} root(s); "
+                f"the path is inside the run's working directory, outside data/ and the input roots")
     if record.get("found"):
         more = record["n_found"] - len(record["found"])
         return (f"found {record['n_found']} file(s) named {record['basename']!r} "
@@ -316,6 +368,14 @@ def render_search_note(record: Optional[dict]) -> str:
     """The engineer's retry note when the search vetoed the missing-input route. Empty otherwise."""
     if not search_found(record):
         return ""
+    if record.get("veto") == "run_dir":
+        return (f"**MISSING FILE IN THE RUN DIRECTORY:** the previous script opened "
+                f"`{record['path']}`, which does NOT exist. It is inside this run's working "
+                f"directory, outside `data/` and the input roots, so it is not a provided input: no "
+                f"earlier step wrote it. If the task states its content, or this script can compute "
+                f"it, write it before reading it; otherwise do the work without it (for a check "
+                f"against a description the task gives in its text, use that text). Do not invent "
+                f"input data.")
     lines = [f"**WRONG INPUT PATH:** the previous script opened `{record['path']}`, which does "
              f"NOT exist."]
     if record.get("found"):
