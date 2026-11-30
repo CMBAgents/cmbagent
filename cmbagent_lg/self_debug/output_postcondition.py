@@ -75,6 +75,17 @@ line and of each bullet is read on its own, and a `data/...` path in it is one o
              phrase joined by a comma or "and"); the path is then NEITHER declared nor
              protected, and the node says so once per step in its log;
   nothing    an input, a path with no verb, or a prohibition on reading only.
+An input is also a path a save word describes as already on disk: "Read only the saved
+artifacts: `data/a.npz`", "the table already saved in `data/a.npz`", "use only persisted
+artifacts" (an adjectival participle is not a save verb), "the existing outputs" (nor is a
+qualified noun "outputs"), and a path after a source preposition that follows the save
+verb ("generated only from `data/a.npz`"). A keep-type verb protects ("Preserve existing
+outputs (`data/a.csv`, ...)", "retain `data/a.json`"), unless a destination or a copy
+follows it ("keep the results in `data/b.json`", "keep a copy at ..."). A path offered as
+one of two alternatives ("either update `data/a.json` in place or write `data/b.json`") is
+unsure. Measured: in one benchmark series nine of ten bounces for a declared output not
+written were on such paths, mostly inputs the step had been told to read, and in five of
+those steps the engineer then rewrote the inputs.
 Across the texts of one step, an unsure reading of a path, or one text declaring it and
 another protecting it, makes it unsure. The measured case: a bullet "Atomically save
 `data/b.json` with the same structure ... Do not overwrite or delete `data/a.json` ..."
@@ -184,6 +195,46 @@ _LOAD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A save verb's participle used as an adjective describes a file that is already on disk,
+# so it marks the path as an input, like a read verb: "Read only the saved artifacts:
+# `data/a.npz`", "the table already saved in `data/a.npz`", "use only persisted
+# artifacts", "the values stored earlier in `data/a.json`". It is adjectival when a
+# determiner or "already"/"previously"/"only" stands right before it, or when "earlier",
+# "previously" or "by/in an earlier step" follows it.
+_PARTICIPLE_RE = re.compile(
+    r"(?:saved|stored|exported|outputted|dumped|persisted|produced|generated|created"
+    r"|written)$", re.IGNORECASE)
+_ADJ_BEFORE_RE = re.compile(
+    r"\b(?:already|previously|earlier|formerly|the|a|an|its|their|these|those|this|that"
+    r"|all|any|only|our|each|every|prior|existing|cached|same)[\s-]+$", re.IGNORECASE)
+_ADJ_AFTER_RE = re.compile(
+    r"[\s-]+(?:earlier|previously|before|already|beforehand"
+    r"|(?:by|in|during)\s+(?:step\s*\d+|an?\s+(?:earlier|previous|prior)\b"
+    r"|the\s+(?:earlier|previous|prior|last|preceding)\b))", re.IGNORECASE)
+# The noun "output(s)" qualified as some other step's ("existing outputs", "Step 1
+# outputs", "the earlier outputs") names files already on disk, not a save.
+_OUTPUT_NOUN_RE = re.compile(r"outputs?$", re.IGNORECASE)
+_OUTPUT_QUALIFIER_RE = re.compile(
+    r"\b(?:existing|earlier|previous|prior|saved|persisted|stored|upstream|old|original"
+    r"|step\s*\d+|its|their)[\s-]+$", re.IGNORECASE)
+# The last preposition between a save verb and the path says which way the file goes:
+# "generated only from `data/a.npz`", "write the values from the fit to `data/b.json`".
+_SOURCE_PREP_RE = re.compile(
+    r"\b(?:(?P<src>from|using|out\s+of|based\s+on)|to|into|in|as|at|under|onto|inside"
+    r"|within)\b", re.IGNORECASE)
+# A step that keeps another step's files: "Preserve existing outputs (`data/a.csv`)",
+# "retain `data/a.json`". Not "keep the results in `data/b.json`" (a destination) and
+# not "keep a copy" (a new file).
+_PROTECT_VERB_RE = re.compile(r"\b(?:preserv(?:e|es|ing)|keep(?:s|ing)?|retain(?:s|ing)?)\b",
+                              re.IGNORECASE)
+_PROTECT_BLOCK_RE = re.compile(
+    r"\b(?:cop(?:y|ies)|backups?|record|log|track|using|then|but)\b|[;:]", re.IGNORECASE)
+_DEST_BEFORE_PATH_RE = re.compile(r"\b(?:in|into|to|at|as|under|inside|within)[\s`'\"(*\[]*$",
+                                  re.IGNORECASE)
+# "either update `a` in place or write `b`": a path offered as one of two alternatives.
+_EITHER_RE = re.compile(r"\beither\b", re.IGNORECASE)
+_OR_RE = re.compile(r"\bor\b", re.IGNORECASE)
+
 
 # ── reading the step's text ──────────────────────────────────────────────────
 #
@@ -264,13 +315,16 @@ _POST_PASSIVE_RE = re.compile(
 
 # What may follow a path a prohibition governs for the path to be protected: the end of
 # the sentence, punctuation, a further "or ..." / "and ...", or a phrase that only says
-# where or when ("in this step", "at all") or gives a reason ("because ..."). Any other
+# where or when ("in this step", "at all", "from the original step") or gives a reason
+# ("because ..."). Any other
 # continuation qualifies the prohibition ("do not write `a` in text mode" forbids a
 # manner, not the file) and the reading is unsure.
 _PLAIN_END_RE = re.compile(
     r"[\s`'\"*)\]]*(?:$|[.,;:!(—–]|-\s|(?:or|nor|and|because|since|which)\b"
     r"|(?:in|during|within|throughout)\s+(?:this|the|any)\s+(?:step|run|script|attempt)\b"
-    r"|at\s+all\b|again\b|under\s+any\b|in\s+any\s+(?:way|case)\b|either\b|whatsoever\b)",
+    r"|at\s+all\b|again\b|under\s+any\b|in\s+any\s+(?:way|case)\b|either\b|whatsoever\b"
+    r"|from\s+(?:step\s*\d+|(?:the|an?)\s+(?:(?:earlier|previous|prior|original|preceding"
+    r"|first|last)\s+)?step)\b)",
     re.IGNORECASE)
 
 # Conditions. "even if" and "whether or not" state the opposite of a condition, and
@@ -308,6 +362,7 @@ _WHY_PROTECT_CONDITION = "the sentence protects it only under a condition"
 _WHY_BOTH_IN_SENTENCE = "the sentence both saves it and says to leave it unchanged"
 _WHY_BOTH_IN_STEP = "one sentence of the sub-task saves it and another protects it"
 _WHY_QUALIFIED = "the words after it qualify the prohibition"
+_WHY_ALTERNATIVE = "the sentence offers it as one of two alternatives"
 
 
 class StepPaths(NamedTuple):
@@ -347,16 +402,77 @@ def _sentences(text: str) -> List[str]:
 
 def _affirmative(scope: str) -> Tuple[str, Optional[int]]:
     """The nearest-preceding-verb rule on `scope` (the text before the path):
-    `("declared", where the save verb starts)`, `("input", None)` or `("none", None)`."""
+    `("declared", where the save verb starts)`, `("input", None)` or `("none", None)`.
+
+    A save word that describes a file already on disk is not a save: an adjectival
+    participle with its own complement ("already saved in `a`", "the values stored
+    earlier in `a`") reads the path like a read verb, one in front of a noun ("the saved
+    artifacts", "the generated table") is skipped, and so is a qualified noun "outputs"
+    ("existing outputs"). After the save verb, a source preposition nearest the path
+    ("generated from `a`", "using `a`") makes it an input."""
     last_save = None
+    reads = [m.end() for m in _LOAD_RE.finditer(scope)]
     for m in _SAVE_RE.finditer(scope):
-        last_save = m
+        kind = _save_word_kind(scope, m)
+        if kind == "save":
+            last_save = m
+        elif kind == "read":
+            reads.append(m.end())
     if last_save is None:
         return "none", None  # no save verb at all → not a declared output
-    last_load = max((m.end() for m in _LOAD_RE.finditer(scope)), default=None)
+    last_load = max(reads, default=None)
     if last_load is not None and last_load > last_save.end():
         return "input", None  # the nearer verb reads it → an input, not an output
+    prep = None
+    for prep in _SOURCE_PREP_RE.finditer(scope, last_save.end()):
+        pass
+    if prep is not None and prep.group("src"):
+        return "input", None  # "generated only from `a`": the file is the source
     return "declared", last_save.start()
+
+
+def _save_word_kind(scope: str, m: "re.Match") -> str:
+    """What a `_SAVE_RE` match in `scope` is: "save" (a save verb), "read" (an adjectival
+    participle with its own complement, which describes a file already on disk) or
+    "skip" (an attributive participle, or the noun "outputs" qualified as an earlier
+    step's)."""
+    word = m.group(1)
+    before, after = scope[:m.start()], scope[m.end():]
+    if _OUTPUT_NOUN_RE.fullmatch(word):
+        return "skip" if _OUTPUT_QUALIFIER_RE.search(before) else "save"
+    if not _PARTICIPLE_RE.fullmatch(word):
+        return "save"
+    if _ADJ_AFTER_RE.match(after):
+        return "read"
+    if not _ADJ_BEFORE_RE.search(before):
+        return "save"
+    # "the saved artifacts": attributive, it qualifies a noun some other verb governs;
+    # "already saved in `a`", "the already saved `a`": it says where the file already is.
+    nxt = re.match(r"[\s`'\"(*\[]*([A-Za-z]+)?", after)
+    word_after = (nxt.group(1) or "").lower() if nxt else ""
+    if not word_after or _SOURCE_PREP_RE.fullmatch(word_after):
+        return "read"
+    return "skip"
+
+
+def _kept(scope: str) -> bool:
+    """Does a keep-type verb govern the path at the end of `scope` ("Preserve existing
+    outputs (`a`, `b`)", "retain `a`")? Not when another verb, a prohibition, a clause
+    break, a copy or a destination ("keep the results in `a`") stands between them."""
+    keep = None
+    for keep in _PROTECT_VERB_RE.finditer(scope):
+        pass
+    if keep is None:
+        return False
+    between = scope[keep.end():]
+    if (_PROTECT_BLOCK_RE.search(between) or _DEST_BEFORE_PATH_RE.search(between)
+            or _NEG_RE.search(between) or _MODIFY_RE.search(between)):
+        return False
+    if any(_save_word_kind(between, s) == "save" and not _OUTPUT_NOUN_RE.fullmatch(s.group(1))
+           for s in _SAVE_RE.finditer(between)):
+        return False
+    adjectives = {"existing", "provided", "given", "available", "supplied", "input", "inputs"}
+    return all(m.group(1).lower() in adjectives for m in _LOAD_RE.finditer(between))
 
 
 def _negated_verbs(seg: str) -> Optional[List[str]]:
@@ -410,10 +526,14 @@ def _pre_reading(pre: str, prev_end: Optional[int]) -> Tuple[str, Optional[str],
         neg = m
     reset_end = max((m.end() for m in _RESET_RE.finditer(pre)), default=0)
     if neg is None:
+        if _kept(pre):
+            return "protected", None, pre
         return _affirmative(pre)[0], None, pre
     if neg.start() < reset_end:
         # "do not overwrite `a`, but save the result to `b`": the negation is closed.
         scope = pre[reset_end:]
+        if _kept(scope):
+            return "protected", None, scope
         return _affirmative(scope)[0], None, scope
     seg = pre[neg.end():]
     after_path = prev_end is not None and prev_end > neg.end()
@@ -460,9 +580,10 @@ def _read_sentence(sent: str) -> List[Tuple[str, str, Optional[str]]]:
         nxt = groups[i + 1][0].start() if i + 1 < len(groups) else len(sent)
         pre, post = sent[:first], sent[last:nxt]
         status, why, scope = _pre_reading(pre, prev_end)
-        if status == "protected" and not _PLAIN_END_RE.match(sent, last):
+        post_protects = bool(_POST_STATE_RE.match(post) or _POST_PASSIVE_RE.match(post))
+        if status == "protected" and not post_protects and not _PLAIN_END_RE.match(sent, last):
             status, why = "unsure", _WHY_QUALIFIED
-        if _POST_STATE_RE.match(post) or _POST_PASSIVE_RE.match(post):
+        if post_protects:
             if status == "declared":
                 status, why = "unsure", _WHY_BOTH_IN_SENTENCE
             elif status != "unsure":
@@ -474,6 +595,12 @@ def _read_sentence(sent: str) -> List[Tuple[str, str, Optional[str]]]:
                     or _COND_POST_RE.match(_mask(post, _NOT_COND_RE))
                     or (verb_at is not None and _MODAL_RE.search(scope[:verb_at]))):
                 status, why = "unsure", _WHY_SAVE_CONDITION
+            else:
+                either = None
+                for either in _EITHER_RE.finditer(scope):
+                    pass
+                if either is not None and _OR_RE.search(sent, either.end()):
+                    status, why = "unsure", _WHY_ALTERNATIVE
         elif status == "protected" and _COND_ANY_RE.search(_mask(sent, _NOT_COND_RE)):
             status, why = "unsure", _WHY_PROTECT_CONDITION
         out += [(m.group(1), status, why) for m in group]
