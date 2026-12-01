@@ -91,3 +91,19 @@ a true 1.16).
 Changes made after these runs, from what they showed: the review step is capped at 60 tool calls and 30 minutes
 and a note's wording is no longer a finding (DeepSeek wf_r1), and the router no longer reads a short report among
 the task's own deliverables as a reason for `staged` (DeepSeek's choices on m04-1 and m07-1).
+
+## The review after a fix
+
+Each review round records the delivered files it read. The round after a fix is shown the previous round's
+findings and the delivered files from before the fix, and checks that each confirmed finding changed the values by
+the size and in the direction it implies, and that the changed lines apply the fix once.
+
+Case `or_ds_r3` (the coordinator's OpenRouter run at 126a3c3): round 1 named the extra power of the mass in the
+integrand; after the fix b_y went from 45 % high to 12-19 % low, and round 2, seeing only the new state, found
+nothing. Replayed with the follow-up section (our DeepSeek, 2 samples; Kimi, 2 samples;
+`~/cmb-runs/harness/replay_review_or_ds_r3.json`): 3 of 4 reviews raised one finding, the same one: the
+wavenumber and spectrum conversions from the library's h-units are inverted (`k = kh / h`, `P = pk * h**3`),
+with the evidence that the unrescaled normalisation printed 0.448 and the rescaling factor 3.24 where a native
+computation in the transcript gave 0.807. That error was already in the step-1 script and is what remains after the
+first fix; whether the follow-up section or the different reviewer models made the difference is not separated by
+this replay.
