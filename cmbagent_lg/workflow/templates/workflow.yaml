@@ -27,7 +27,8 @@ router: |
     - Choose single when one session can produce every deliverable: splitting such a task into steps makes each
       step rediscover the context and costs time without adding checks.
     - When the caller's instructions require a final written report by a separate writer, the workflow is staged
-      or open, never single.
+      or open, never single. A short note or report among the task's own deliverables is not that: the engineer
+      writes it in the same session. The agents listed are what is available, not what must be used.
     - A hint from the caller, if given, outweighs your own reading unless it contradicts the task.
 
     Give the workflow and two to four short reasons, each naming the feature of the task that decided it.
