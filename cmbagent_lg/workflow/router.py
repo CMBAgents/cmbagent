@@ -70,14 +70,16 @@ def choose_workflow(ctx: PlanContext) -> WorkflowChoice:
     fixed = getattr(ctx, "workflow", "auto")
     if fixed in WORKFLOWS:
         return WorkflowChoice(workflow=fixed, reasons=["set by the caller (PlanContext.workflow)"])
-    from cmbagent_lg.llms import chat_model, model_failure_types
+    from cmbagent_lg.llms import chat_model, invoke_with_transient_retry, model_failure_types
 
     model = getattr(ctx, "workflow_model", None) or ctx.planner_model
     try:
         structured = chat_model(model, "critic").with_structured_output(WorkflowChoice)
-        choice = structured.invoke([SystemMessage(router_prompt(ctx)),
-                                    HumanMessage("Choose the workflow and give your reasons.")],
-                                   config={"tags": ["workflow_router"]})
+        choice = invoke_with_transient_retry(
+            lambda: structured.invoke([SystemMessage(router_prompt(ctx)),
+                                       HumanMessage("Choose the workflow and give your reasons.")],
+                                      config={"tags": ["workflow_router"]}),
+            label="workflow router")
         if not isinstance(choice, WorkflowChoice):
             choice = WorkflowChoice.model_validate(choice)
     except (model_failure_types() + (ValueError, TypeError)) as e:
