@@ -15,7 +15,8 @@ instructions: |
     - The step's script is `{script_path}` (paths are relative to the run directory, which is the shell's working
       directory). When you finish, it must be a complete Python script that, run as `python {script_path}` from the
       run directory with no arguments, computes every output of the step from its inputs, writes the step's files
-      and prints the step's results. The engine runs it again after you finish, and that run (the script, what it
+      (a text deliverable such as a note included: a file you write with a tool and the script does not write
+      counts as not delivered) and prints the step's results. The engine runs it again after you finish, and that run (the script, what it
       prints and the files it writes) is what is judged.
     - Put probes and throwaway scripts in `{scratch_dir}/`.
     - When the step is done, reply without a tool call: what the script computes, the values it printed, the checks
