@@ -72,10 +72,10 @@ time. The router chose `single` in every run.
 
 | Run | Answer (max rel. error) | Wall | First correct answer on disk | Review |
 |---|---|---|---|---|
-| Kimi wf_r1 | pass, 7e-5 | 15 min | 13 min | 2 reviews, no finding |
-| Kimi wf_r2 | pass, 6e-5 | 21 min | 18 min (the loop's first answer was 70 % high; it found the error itself) | 2 reviews, no finding |
+| Kimi wf_r1 | pass, 7e-5 | 15 min | 9 min | 2 reviews, no finding |
+| Kimi wf_r2 | pass, 6e-5 | 21 min | 14 min (the loop's first answer was 70 % high; it found the error itself) | 2 reviews, no finding |
 | DeepSeek wf_r1 | pass, 1.2e-4 | 127 min | 36 min | round 1: five findings (one about a factor that cancels in the ratio, four about the note's wording); the fix step took 80 min; round 2: none |
-| DeepSeek wf_r2 | pass, 8e-5 | 139 min | about 120 min (first loop ended at its 150-call budget with no answer, the second finished from its account) | 2 reviews, no finding |
+| DeepSeek wf_r2 | pass, 8e-5 | 139 min | about 124 min (first loop ended at its 150-call budget with no answer, the second finished from its account) | 2 reviews, no finding |
 | DeepSeek wf_r3 | see the final report | | | |
 
 For comparison on the same task: opencode 3/3 DeepSeek in 12-58 min and Kimi 1/2; the staged loop runs of the
