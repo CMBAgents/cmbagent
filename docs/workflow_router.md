@@ -63,3 +63,31 @@ sessions can say so with `workflow_hint` or fix `workflow`.
 - Denario: no change needed. `Experiment(extra_context={"engineer_mode": "loop", "workflow": "auto"})` passes the
   settings; the router reads Denario's planner instructions (final researcher step) and chooses staged or open; the
   review runs before the final researcher step, so the Results section is written from the reviewed outputs.
+
+## Laptop results (1 December 2026)
+
+b_y sub-task of b12-3 (`~/flamingo-data-meta/opencode_b12-3/tasks/t1_by.md`), `workflow="auto"`, under the
+opencode sandbox profile, scored with the opencode runs' scorer (tolerance 4e-3). DeepSeek: one case per server at a
+time. The router chose `single` in every run.
+
+| Run | Answer (max rel. error) | Wall | First correct answer on disk | Review |
+|---|---|---|---|---|
+| Kimi wf_r1 | pass, 7e-5 | 15 min | 13 min | 2 reviews, no finding |
+| Kimi wf_r2 | pass, 6e-5 | 21 min | 18 min (the loop's first answer was 70 % high; it found the error itself) | 2 reviews, no finding |
+| DeepSeek wf_r1 | pass, 1.2e-4 | 127 min | 36 min | round 1: five findings (one about a factor that cancels in the ratio, four about the note's wording); the fix step took 80 min; round 2: none |
+| DeepSeek wf_r2 | pass, 8e-5 | 139 min | about 120 min (first loop ended at its 150-call budget with no answer, the second finished from its account) | 2 reviews, no finding |
+| DeepSeek wf_r3 | see the final report | | | |
+
+For comparison on the same task: opencode 3/3 DeepSeek in 12-58 min and Kimi 1/2; the staged loop runs of the
+same day 6/8 in 2-6 h; cmbagent's one-shot engineer 0/6 open-model cases on the b_y step (series 7567060).
+
+Denario results stage (laptop, `~/cmb-runs/denario/rentals`, Denario's `Experiment` with every role on Kimi,
+`engineer_mode="loop"`, `workflow="auto"`): the router chose `staged`; 5 of 5 steps fulfilled in about 85 min; the
+review before the final researcher step had no finding; the Results section (20,000 characters, 8 figures) reports
+the effects of the synthetic data within their stated intervals (rainfall rate ratio 0.939 for a true 0.942,
+temperature optimum 24.3 C, 95 % interval 23.6-25.0, for a true 23.9; the year effect 1.19, interval 1.12-1.25, for
+a true 1.16).
+
+Changes made after these runs, from what they showed: the review step is capped at 60 tool calls and 30 minutes
+and a note's wording is no longer a finding (DeepSeek wf_r1), and the router no longer reads a short report among
+the task's own deliverables as a reason for `staged` (DeepSeek's choices on m04-1 and m07-1).
