@@ -528,6 +528,10 @@ class PlanContext:
     # The model's context window, used when its registry entry gives no `context_tokens`; compaction starts when the
     # estimated prompt reaches the window minus the output limit minus a margin.
     engineer_loop_context_tokens: int = 65536
+    # Compaction starts at the latest at this many estimated prompt tokens, whatever the window: a loop's prompt
+    # resent at every call costs its length each time (one laptop Kimi loop spent 6M tokens in 100 calls with a
+    # 200k window and no compaction), and the passing opencode runs never went past 60k.
+    engineer_loop_compact_at_tokens: int = 90000
     # `max_tokens` of each loop call (None: the registry's).
     engineer_loop_max_output_tokens: int | None = 16000
     # The reasoning budget of each loop call, for servers whose registry entry sets one per role

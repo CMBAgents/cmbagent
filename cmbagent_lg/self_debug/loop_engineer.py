@@ -617,7 +617,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     model = loop_model(ctx, max_out)
     window = context_window(ctx)
     system_tokens = estimate_tokens([HumanMessage(system_prompt)])
-    trigger = max(8000, window - int(max_out or 16000) - system_tokens - 3000)
+    trigger = max(8000, min(window - int(max_out or 16000) - system_tokens - 3000,
+                            int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)) - system_tokens))
     keep = max(3000, min(12000, trigger // 3))
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),

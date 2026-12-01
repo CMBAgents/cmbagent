@@ -12,9 +12,11 @@ from __future__ import annotations
 import dataclasses
 
 DEFAULT_BUDGETS = {
-    "single": {"engineer_loop_max_wall_s": 5400.0, "engineer_loop_max_tool_calls": 150},
+    "single": {"engineer_loop_max_wall_s": 5400.0, "engineer_loop_max_tool_calls": 150,
+               "engineer_loop_max_tokens": 12_000_000},
     "staged": {},
-    "open": {"engineer_loop_max_wall_s": 3600.0, "engineer_loop_max_tool_calls": 120},
+    "open": {"engineer_loop_max_wall_s": 3600.0, "engineer_loop_max_tool_calls": 120,
+             "engineer_loop_max_tokens": 9_000_000},
 }
 
 
