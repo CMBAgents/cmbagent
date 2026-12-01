@@ -311,14 +311,16 @@ def test_loop_reminders_are_given_once_only(tmp_path, monkeypatch):
     assert res["stop"] == "done" and not res["script_exists"] and res["final_text"] == "still no"
 
 
-def test_loop_stops_at_the_tool_call_budget(tmp_path, monkeypatch):
-    replies = [call("shell", command=f"echo {i}") for i in range(10)]
-    res, _ = run(tmp_path, monkeypatch, replies, engineer_loop_max_tool_calls=3)
+def test_loop_stops_at_the_tool_call_budget_and_asks_for_an_account(tmp_path, monkeypatch):
+    replies = [call("shell", command=f"echo {i}") for i in range(3)] + [
+        lambda msgs: AIMessage("did 3 echoes" if "budget is used up" in str(msgs[-1].content) else "?")]
+    res, model = run(tmp_path, monkeypatch, replies, engineer_loop_max_tool_calls=3)
     assert res["stop"] == "tool-call budget" and res["tool_calls"] == 3
+    assert res["final_text"] == "did 3 echoes" and not model.replies
 
 
 def test_loop_stops_at_the_wall_time_budget(tmp_path, monkeypatch):
-    replies = [call("shell", command="sleep 2; echo a"), call("shell", command="echo b")]
+    replies = [call("shell", command="sleep 2; echo a"), AIMessage("account")]
     res, _ = run(tmp_path, monkeypatch, replies, engineer_loop_max_wall_s=1)
     assert res["stop"] == "wall-time budget" and res["tool_calls"] == 1
 
@@ -328,7 +330,8 @@ def test_loop_stops_at_the_token_budget(tmp_path, monkeypatch):
         m = call("shell", command=f"echo {n}")
         m.usage_metadata = {"input_tokens": 600, "output_tokens": 100, "total_tokens": 700}
         return m
-    res, _ = run(tmp_path, monkeypatch, [used(i) for i in range(5)], engineer_loop_max_tokens=1000)
+    res, _ = run(tmp_path, monkeypatch, [used(i) for i in range(2)] + [AIMessage("account")],
+                 engineer_loop_max_tokens=1000)
     assert res["stop"] == "token budget" and res["tool_calls"] == 2
 
 
@@ -348,6 +351,9 @@ def test_compaction_replaces_old_history_with_a_summary(tmp_path, monkeypatch):
     assert model.summaries >= 1
     last = " ".join(str(m.content) for m in model.seen[-1])
     assert "summary of the conversation" in last and "the summary" in last
+    assert res["compactions"] >= 1
+    kinds = [json.loads(x)["kind"] for x in (tmp_path / "logs" / "step_1_loop_attempt_1.jsonl").read_text().splitlines()]
+    assert "compaction" in kinds
 
 
 def test_background_processes_are_killed_when_the_loop_ends(tmp_path, monkeypatch):
@@ -450,3 +456,47 @@ def test_engineer_node_retry_restores_the_previous_script(tmp_path, monkeypatch)
     assert out["attempts"] == 2 and seen["script"] == "OLD = 1\n"
     assert "step_1_failure_1.py" in seen["system"] and "NameError: boom" in seen["system"]
     assert "```python\nOLD = 1" not in seen["system"]       # the old script is on disk, not pasted
+    assert "Report of the previous attempt" not in seen["system"]
+
+
+def test_engineer_node_passes_the_previous_loops_report(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import nodes
+
+    seen = []
+
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+        seen.append(system)
+        return {"final_text": f"report of attempt {attempt}: the table is in pkg/x.py", "stop": "wall-time budget",
+                "script_path": f"codebase/step_{n}.py"}
+
+    monkeypatch.setattr(L, "run_loop", fake_loop)
+    step = Step(sub_task="Compute", sub_task_agent="engineer", bullet_points=["b"])
+    rt = SimpleNamespace(context=ctx())
+    eng = nodes.engineer.__wrapped__ if hasattr(nodes.engineer, "__wrapped__") else nodes.engineer
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}, rt)
+    assert "no script" in out["loop_engineer_code"].python_code     # a failing script that says why
+    eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 1,
+         "current_code": out["loop_engineer_code"]}, rt)
+    assert "report of attempt 1: the table is in pkg/x.py" in seen[1]
+
+
+def test_parallel_shell_calls_keep_their_own_output(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = box(tmp_path)
+    cmds = [f"sleep 0.{i}; seq 1 {3000 + i}" for i in range(6)]
+    with ThreadPoolExecutor(6) as ex:
+        outs = list(ex.map(b.shell, cmds))
+    for i, out in enumerate(outs):
+        assert out.rstrip().endswith(str(3000 + i)) and not out.startswith("Error")
+    assert b.n_shell == 6
+
+
+def test_a_model_stuck_on_one_call_is_stopped(tmp_path, monkeypatch):
+    replies = [call("shell", command="echo same") for _ in range(6)] + [AIMessage("account")]
+    res, _ = run(tmp_path, monkeypatch, replies)
+    assert res["stop"] == "repeated-call budget"
+    assert res["tool_calls"] == 2 + L._MAX_REPEAT_REFUSALS

@@ -84,7 +84,9 @@ habits: |
       check that the package's convention (units, normalisation, definitions, interpolation) is the one the task
       states, and adapt where it is not.
     - Try small things first: a short probe of a call or of a data file costs seconds; a long script that fails
-      costs minutes.
+      costs minutes. Keep checks in proportion to the step's time budget: run a long accuracy or convergence
+      study only when the result depends on it, and write the step's script early so that a check that runs long
+      does not leave the step without it.
     - Repair by editing: when a run fails, read the error, change the lines that caused it with `edit`, and run
       again. Rewrite a whole file only when most of it must change.
     - Run and check before you declare the step done: run the final script, read what it prints, and compare the
@@ -111,7 +113,21 @@ not_run_since_change: |
     and check the results before you finish.
 
 repeated_call: |
-    This is the third identical `{tool}` call in a row; its result will not change. Do something different.
+    This is the third identical `{tool}` call in a row; it was not run, and its result would not change. Do
+    something different: use the result you already have, or write the step's script if it is not written yet.
+    Repeating the same call a few more times ends your work on this step.
+
+wrap_up: |
+    The step's budget is used up and no tool can be called any more. Reply with text only, for the engineer who
+    takes the step over: what you established (values, conventions, signatures, sources you read), what files you
+    wrote and what each holds, what works and what does not yet, and what remains to do, in order. Be specific and
+    brief.
+
+previous_report: |
+    Report of the previous attempt's engineer, written when that attempt ended (its probe scripts are in
+    `{scratch_dir}/`):
+
+    {report}
 
 budget_reached: |
     The step's {what} budget is used up; the loop has stopped.

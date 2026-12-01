@@ -30,6 +30,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from functools import partial
 from pathlib import Path
@@ -44,6 +45,7 @@ _GLOB_MAX = 300
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache"}
 _SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.I)
 _REPEAT_LIMIT = 3
+_MAX_REPEAT_REFUSALS = 4         # refusals in a row that end the loop (a model stuck on one call)
 _MAX_LENGTH_CONTINUATIONS = 3
 _MAX_BAD_CALL_NOTES = 5
 
@@ -109,10 +111,12 @@ class Toolbox:
         self.python = python or sys.executable
         self.groups: set[int] = set()       # process groups that may still have members
         self.n_shell = 0
+        self._lock = threading.Lock()     # parallel tool calls share the counters
         self.calls = 0
         self.recent: list[str] = []
         self.script_runs: list[dict] = []   # runs of the step's script: mtime at start, exit code
         self.max_calls: Optional[int] = None
+        self.refusals = 0                   # identical-call refusals in a row
 
     # paths
     def _path(self, path: str) -> Path:
@@ -144,9 +148,10 @@ class Toolbox:
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
-        self.n_shell += 1
+        with self._lock:
+            self.n_shell += 1
+            out_path = self.outputs_dir / f"shell_{self.n_shell:03d}.txt"
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
-        out_path = self.outputs_dir / f"shell_{self.n_shell:03d}.txt"
         runs_script = self.script_rel in command or str(self.script) in command
         mtime = self.script.stat().st_mtime if runs_script and self.script.exists() else None
         t0 = time.time()
@@ -378,14 +383,19 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     def wrap(name: str, fn: Callable) -> Callable:
         def run(**kwargs) -> str:
             key = name + json.dumps(kwargs, sort_keys=True, default=str)
-            box.recent = (box.recent + [key])[-_REPEAT_LIMIT:]
-            if box.max_calls is not None and box.calls >= box.max_calls:
+            with box._lock:
+                box.recent = (box.recent + [key])[-_REPEAT_LIMIT:]
+                over = box.max_calls is not None and box.calls >= box.max_calls
+                repeat = len(box.recent) == _REPEAT_LIMIT and len(set(box.recent)) == 1
+                if not over:
+                    box.calls += 1
+            if over:
                 out = notes["budget_reached"].format(what="tool-call").strip()
-            elif len(box.recent) == _REPEAT_LIMIT and len(set(box.recent)) == 1:
+            elif repeat:
                 out = notes["repeated_call"].format(tool=name).strip()
-                box.calls += 1
+                box.refusals += 1
             else:
-                box.calls += 1
+                box.refusals = 0
                 try:
                     out = fn(**kwargs)
                 except Exception as e:  # noqa: BLE001 - a tool never ends the loop
@@ -490,6 +500,11 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
     class LoopControl(AgentMiddleware):
         @hook_config(can_jump_to=["end"])
         def before_model(self, state, runtime) -> dict[str, Any] | None:
+            first = state["messages"][0] if state["messages"] else None
+            if (isinstance(first, HumanMessage) and (first.additional_kwargs or {}).get("lc_source") == "summarization"
+                    and first.id not in stats["summaries"]):
+                stats["summaries"].append(first.id)
+                transcript.add(kind="compaction", messages_after=len(state["messages"]), summary=first.text[:6000])
             why = None
             if box.calls >= limits["tool_calls"]:
                 why = "tool-call"
@@ -497,6 +512,8 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 why = "wall-time"
             elif stats["tokens"] >= limits["tokens"]:
                 why = "token"
+            elif box.refusals >= _MAX_REPEAT_REFUSALS:
+                why = "repeated-call"
             if why:
                 stats["stop"] = f"{why} budget"
                 transcript.add(kind="stop", reason=stats["stop"])
@@ -548,6 +565,24 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
     return LoopControl()
 
 
+def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, transcript: _Transcript) -> str:
+    """The model's account of a loop a budget ended: one call with no tools. "" when it fails."""
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+    msgs = list(messages)
+    if msgs and isinstance(msgs[-1], AIMessage) and msgs[-1].tool_calls:
+        msgs = msgs[:-1]          # a reply whose tool calls were not run
+    try:
+        reply = model.invoke([SystemMessage(system_prompt), *msgs, HumanMessage(note.strip())])
+    except Exception as e:  # noqa: BLE001 - the account is a courtesy to the next attempt
+        transcript.add(kind="wrap_up", error=f"{type(e).__name__}: {str(e)[:300]}")
+        return ""
+    stats["model_calls"] += 1
+    text = (reply.text or "").strip()
+    transcript.add(kind="wrap_up", text=text[:8000])
+    return text
+
+
 def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
              logs_dir: Optional[Path] = None, user_message: str = "Begin.", step=None) -> dict:
     """Run one loop for step `step_number`, attempt `attempt`, in `work_dir`. Returns the final reply text, why the
@@ -571,7 +606,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
-             "nudged_missing": False, "nudged_run": False, "stop": None}
+             "nudged_missing": False, "nudged_run": False, "stop": None, "summaries": []}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
               "tokens": int(ctx.engineer_loop_max_tokens)}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
@@ -603,6 +638,10 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                            config={"recursion_limit": 6 * limits["tool_calls"] + 50, "tags": ["engineer_loop"]})
         last_ai = next((m for m in reversed(out.get("messages", [])) if isinstance(m, AIMessage)), None)
         final_text = (last_ai.text if last_ai is not None else "") or ""
+        if stats["stop"] and stats["stop"].endswith("budget"):
+            # As opencode's last allowed step: one more call, without tools, for what was done and what remains,
+            # which the next attempt is given.
+            final_text = _wrap_up(model, system_prompt, out.get("messages", []), Y["wrap_up"], stats, transcript)
     except Exception as e:  # noqa: BLE001 - reported to the caller with what the loop left on disk
         error = e
     finally:
@@ -611,7 +650,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     res = {"final_text": final_text.strip(), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
-           "wall_s": round(time.time() - t0, 1), "background_killed": killed,
+           "wall_s": round(time.time() - t0, 1), "background_killed": killed, "compactions": len(stats["summaries"]),
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "

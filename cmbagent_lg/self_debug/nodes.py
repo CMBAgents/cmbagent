@@ -297,8 +297,13 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
             script.write_text(last_code)
         failures = sorted(codebase.glob(f"step_{n}_failure_*.py"), key=lambda p: p.stat().st_mtime)
         copy = f" (a copy of it is `codebase/{failures[-1].name}`)" if failures else ""
-        retry_block = LOOP_ENGINEER_YAML["retry_note"].format(
-            script_path=f"codebase/step_{n}.py", previous_copy=copy).strip() + "\n\n" + retry_block
+        note = LOOP_ENGINEER_YAML["retry_note"].format(script_path=f"codebase/step_{n}.py", previous_copy=copy).strip()
+        logs = _logs_dir(state)
+        prev = logs / f"step_{n}_loop_attempt_{attempts - 1}_report.md" if logs is not None else None
+        if prev is not None and prev.exists() and prev.read_text().strip():
+            note += "\n\n" + LOOP_ENGINEER_YAML["previous_report"].format(
+                scratch_dir=scratch, report=prev.read_text().strip()[:12000]).strip()
+        retry_block = note + "\n\n" + retry_block
     timeout = effective_code_execution_timeout(ctx, step)
     tool_facts = {"script_path": f"codebase/step_{n}.py", "scratch_dir": scratch,
                   "shell_timeout": min(300, timeout), "shell_timeout_max": timeout,
@@ -317,6 +322,9 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         res = _loop.run_loop(ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
     except transient_model_errors() as err:
         return _engineer_model_failure(state, n, attempts, err)
+    logs = _logs_dir(state)
+    if logs is not None and res.get("final_text"):
+        (logs / f"step_{n}_loop_attempt_{attempts}_report.md").write_text(res["final_text"])
     code = script.read_text() if script.exists() else None
     raw = _loop.as_engineer_answer(res, code)
     explanation = raw.split("**Python Code:**", 1)[0].replace("**Code Explanation:**", "", 1).strip()
