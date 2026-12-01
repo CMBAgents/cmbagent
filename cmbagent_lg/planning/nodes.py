@@ -191,6 +191,10 @@ def format_plan(state: PlanState, runtime: Runtime[PlanContext]) -> PlanState:
     # Researcher steps (other than the final report) that ask for code work go to the
     # engineer; deterministic, no model call.
     plan, moved = reassign_code_steps(plan, ctx, label="format_plan")
+    from cmbagent_lg.planning.plan_numbers import annotate_plan
+    from cmbagent_lg.workflow.router import tag_plan
+
+    plan = tag_plan(annotate_plan(plan, ctx), state)
     out: PlanState = {"current_plan": plan}
     if moved:
         out["plan_reassignments"] = list(state.get("plan_reassignments") or []) + [

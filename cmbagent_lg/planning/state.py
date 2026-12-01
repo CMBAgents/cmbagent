@@ -21,5 +21,8 @@ class PlanState(TypedDict, total=False):
     # Researcher steps the plan check moved to the engineer, one record per move and round
     # (`planning/agent_check.py`); the moved steps also carry `Step.reassigned_from`.
     plan_reassignments: List[dict]
+    # The workflow router's choice (`workflow/router.py`), attached to every plan this graph returns.
+    workflow: Optional[str]
+    workflow_reasons: List[str]
     # appended per node pass via @timed_node; concatenated by operator.add
     node_elapsed_s: Annotated[List[NodeTiming], operator.add]

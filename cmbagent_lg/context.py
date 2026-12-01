@@ -538,7 +538,31 @@ class PlanContext:
     # the step context stay.
     engineer_loop_habits: bool = True
 
+    # ── workflow (`workflow/`) ───────────────────────────────────────────────
+    # "auto": a router reads the task before the planner and chooses "single" (the whole task as ONE loop-engineer
+    # session), "staged" (planner + steps, state carried between steps) or "open" (staged, with longer loop budgets,
+    # for open-ended analyses written up by a final report step). A caller may fix one, or give a hint the router
+    # reads (`workflow_hint`). The choice and its reasons go to `logs/workflow.json`.
+    workflow: str = "auto"
+    workflow_hint: str = ""
+    # Model of the router's one call (None: `planner_model`).
+    workflow_model: str | None = None
+    # Loop budgets per workflow, applied as a floor on the engineer_loop_* fields when a step of that workflow runs.
+    # None: `workflow.budgets.DEFAULT_BUDGETS`.
+    workflow_budgets: dict | None = None
+    # The independent review after the last engineer step of every workflow (`workflow/review.py`): a reviewer reads
+    # the task, the code, what was run and printed and the outputs, and its findings become one more engineer step;
+    # at most `review_rounds` reviews, each of `review_samples` independent calls.
+    final_review: bool = True
+    review_rounds: int = 2
+    review_samples: int = 2
+    # Model of the review (None: `engineer_model`).
+    review_model: str | None = None
+
     def __post_init__(self):
+        if self.workflow not in ("auto", "single", "staged", "open"):
+            raise ValueError("PlanContext.workflow must be 'auto', 'single', 'staged' or 'open', got %r"
+                             % (self.workflow,))
         if self.engineer_mode not in ("one_shot", "loop"):
             raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))
         # A typo here would otherwise surface only at the first image review, whose model call has no handler, and

@@ -58,6 +58,8 @@ instructions: |
 
     {previous_steps_execution_summary}
 
+    {previous_accounts}
+
     ----- CURRENT SUB-TASK ----------------------
     {current_sub_task}
     ---------------------------------------------
@@ -95,6 +97,15 @@ habits: |
       cannot resolve instead of hiding it.
     - Every number the step delivers is written by the code that computes it, never typed from printed output, and
       never a factor fitted to make one result agree with another.
+
+previous_accounts: |
+    ----- ACCOUNTS OF THE PREVIOUS STEPS' ENGINEERS -----
+    Each previous step's engineer wrote, when it finished, what it established and where it left things (files,
+    functions, values read from sources, checks done). Start from these instead of rediscovering them; check a fact
+    again only when your sub-task depends on it in a way they did not test.
+
+    {accounts}
+    -----------------------------------------------------
 
 retry_note: |
     The script of the previous attempt is at `{script_path}`{previous_copy}. Read the feedback below, then repair

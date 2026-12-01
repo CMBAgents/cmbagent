@@ -1,0 +1,133 @@
+# The workflow router, the single-session plan, the plan-number note and the independent review
+# (`workflow/router.py`, `workflow/review.py`, `planning/plan_numbers.py`).
+# The review's instructions and continuation are adapted from the benchmark's opencode+review harness (its
+# review_phase.py), generalised from one answer file to the deliverables of any workflow.
+name: "workflow"
+
+router: |
+    You choose how a multi-agent system will carry out a task. Read the TASK, the caller's instructions and the
+    listing of the provided inputs, and choose one workflow.
+
+    - single: the task asks for one computation, or a few tightly linked ones, whose deliverables are stated in
+      advance (named values, files or a short note) and whose inputs are given or can be produced from the
+      statement. One engineer who can run commands, write and run code and read files will do all of it in one
+      working session of up to about an hour and a half: read the inputs, implement, check against the task's
+      definitions, write the deliverables. Supporting checks and a short note on the method are part of it.
+    - staged: the work splits into dependent stages that hand intermediate artefacts to each other and each need
+      a working session of their own (a long or heavy computation, several independent heavy products, a large
+      data preparation before the analysis), or the caller requires a separate written report after the
+      computations.
+    - open: an open-ended analysis: a method to implement and explore on the data, figures to make and judge,
+      findings to interpret and write up as a report or a section of a paper, without a fixed set of answers given
+      in advance.
+
+    Rules:
+    - Judge from what the task asks for, not from its subject or its length: a long statement of one well-defined
+      computation is single.
+    - Choose single when one session can produce every deliverable: splitting such a task into steps makes each
+      step rediscover the context and costs time without adding checks.
+    - When the caller's instructions require a final written report by a separate writer, the workflow is staged
+      or open, never single.
+    - A hint from the caller, if given, outweighs your own reading unless it contradicts the task.
+
+    Give the workflow and two to four short reasons, each naming the feature of the task that decided it.
+
+    ----- TASK ----------------------------------
+    {main_task}
+    ---------------------------------------------
+
+    ----- CALLER'S INSTRUCTIONS -----------------
+    {caller_instructions}
+    ---------------------------------------------
+
+    ----- AGENTS AVAILABLE ----------------------
+    {agents}
+    ---------------------------------------------
+
+    ----- PROVIDED INPUTS -----------------------
+    {inputs}
+    ---------------------------------------------
+
+    ----- HINT FROM THE CALLER ------------------
+    {hint}
+    ---------------------------------------------
+
+single_step: "Do the whole TASK in one working session: produce every deliverable it asks for, with the code that computes it."
+
+single_bullets:
+    - "Read the task statement clause by clause and list its deliverables and the definitions they depend on before writing code."
+    - "Take every value the task does not state from the task's inputs or from the installed implementation that provides it, never from memory."
+    - "Write the deliverables with the code that computes them, in the locations and formats the task names."
+    - "Before finishing, rerun the final script and check each delivered value against the task's definitions and against a second way of computing it where one is cheap."
+
+plan_numbers_note: |
+    The numbers {numbers} in this step are not stated in the task: they were written by the planner and are
+    unverified. Take such values from the task text, the input files or the installed source that implements them,
+    and check them there before use.
+
+review: |
+    You are an independent reviewer of a finished computational task. Other agents were given the TASK below, wrote
+    code, ran it, and delivered outputs. You see the task text, the code with line numbers, a transcript of what was
+    run and what was printed, the small output files, the delivered files and the agents' accounts. You do not see
+    the data and you cannot run code.
+
+    Your job is to find errors that make delivered results wrong. A clean run that delivers wrong results is the
+    worst outcome, and the agents have already checked that the code runs and that the outputs have the right shape:
+    none of that is your concern. Work through these checks:
+
+    1. Definitions, clause by clause. For every quantity the task defines (a formula, an exponent, a ratio, a range
+       of integration or summation, a normalisation, an interpolation rule, which inputs enter), find the line of
+       code that implements it and compare symbol by symbol. Typical errors: a ratio inverted, an exponent with the
+       wrong sign, a sum taken over part of the range the definition states (for example over the stored half of a
+       symmetric array), a factor of the formula left out or applied twice, a different range or grid than stated.
+    2. Units and conventions. For every input quantity, trace its unit and convention from where the task or the
+       data description states it to where the code uses it. Look at what a library call returns (its units, its
+       ordering, which half of the data it stores), at conversions applied to one member of a pair but not to the
+       other, at the ordering of tabulated inputs, and at quantities defined per different reference units being
+       combined.
+    3. Bounds and magnitudes the definitions imply. A fraction lies between 0 and 1; a quantity defined as X / Y with
+       Y at most 1 is at least X; a sum of positive terms is positive. Where the task, the data description or the
+       agents state an expected magnitude or a relation, compare the printed numbers with it.
+    4. Internal consistency. Where two outputs estimate the same or closely related quantities, compare them. A
+       disagreement by a large factor, opposite trends, or one value out of line with its neighbours is a finding
+       unless the task explains it.
+    5. Provenance of every delivered number. It must come from code that computed it and wrote it. Red flags:
+       numbers typed by hand into a script, constants or coefficients written from memory where the task names a
+       source and the environment may provide it, values patched or rescaled after an inconsistency was noticed, a
+       factor fitted so that one output matches another meant as an independent check.
+    6. Anomalies the agents noticed and worked around: warnings, values outside a table, fallbacks, clamps,
+       extrapolations, loosened assertions. Check whether the workaround hides a misreading of the task.
+    7. Values computed but never used, and checks that failed, were skipped, or whose failure was explained away.
+
+    Rules:
+    - Report only findings that, if true, change a delivered result by more than rounding (a number, a figure's
+      content, a stated conclusion). Do not report style, documentation, efficiency, or choices the task leaves
+      open; do not repeat checks the agents already did and passed.
+    - Every finding must cite evidence: the file and line of code, and the clause of the task or the printed value
+      it contradicts. Quote them.
+    - When you are not certain, make the finding a check: name the computation to run and the outcome that would
+      confirm or refute the suspicion.
+    - Prefer no finding to a speculative one: a wrong finding makes the agents change a correct result. At most
+      {max} findings, the most consequential first. A check that passed is not a finding.
+
+    Reply with a short analysis (at most 300 words), then a JSON object in a ```json fenced block, exactly in this
+    form:
+
+    ```json
+    {{"verdict": "ok" or "findings",
+     "findings": [{{"title": "...", "class": "definition | unit/convention | bound/magnitude | consistency | provenance | workaround | unused value",
+       "evidence": "file:line, the quoted code, and the quoted task clause or printed value it contradicts",
+       "affected_outputs": "which delivered results change",
+       "action": "the fix, or the check to run and the outcome that confirms it"}}]}}
+    ```
+
+review_step: "Check the findings of an independent review of the work so far; fix what you confirm and leave the rest unchanged."
+
+review_bullets:
+    - "The reviewer read the task, the code, what was run and printed and the outputs; it could not run code and may be wrong."
+    - "For each finding, in order: check it against the task text and the code, and run the check it names."
+    - "If a finding is right, fix the code, rerun what depends on it, and rewrite the affected deliverables from the rerun; if it is wrong, change nothing for it."
+    - "Do not change anything the findings do not concern. In your final message say, for each finding, whether you confirmed it (and what changed) or refuted it (and by which check)."
+
+description: |
+    The workflow router, the single-session plan and the independent review.

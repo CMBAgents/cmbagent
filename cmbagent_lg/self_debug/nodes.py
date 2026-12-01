@@ -271,6 +271,34 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     }
 
 
+_ACCOUNT_CHARS = 6000          # per previous step
+_ACCOUNTS_CHARS = 18000        # all previous steps together (the most recent kept whole first)
+
+
+def _previous_step_accounts(logs: Optional[Path], n: int) -> str:
+    """The last loop account of each earlier step (`logs/step_K_loop_attempt_J_report.md`, J highest), newest step
+    first within `_ACCOUNTS_CHARS`, then put back in step order. "" when there is none."""
+    if logs is None or n <= 1:
+        return ""
+    found = {}
+    for p in logs.glob("step_*_loop_attempt_*_report.md"):
+        m = re.match(r"step_(\d+)_loop_attempt_(\d+)_report\.md$", p.name)
+        if m and int(m.group(1)) < n:
+            k, j = int(m.group(1)), int(m.group(2))
+            if k not in found or j > found[k][0]:
+                found[k] = (j, p)
+    blocks, total = [], 0
+    for k in sorted(found, reverse=True):
+        text = found[k][1].read_text(errors="replace").strip()
+        if len(text) > _ACCOUNT_CHARS:
+            text = text[:_ACCOUNT_CHARS] + "\n[account cut]"
+        if total + len(text) > _ACCOUNTS_CHARS:
+            break
+        blocks.append((k, f"Step {k}:\n{text}"))
+        total += len(text)
+    return "\n\n".join(b for _, b in sorted(blocks))
+
+
 def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], retry_block: str, attempts: int,
                            last_code: Optional[str], check_entries: list) -> DebugState:
     """One attempt of the loop engineer (`engineer_mode = "loop"`, `loop_engineer.py`): a tool-calling loop in the
@@ -312,6 +340,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
                   "max_wall_min": int(round(ctx.engineer_loop_max_wall_s / 60))}
     system = loop_engineer_instructions(
         ctx, step, retry_block, tool_facts,
+        previous_accounts=_previous_step_accounts(_logs_dir(state), n),
         previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
         preflight_report=(state.get("preflight_report") if attempts <= 1 else None),
         needs_provided_input=state.get("needs_provided_input"),

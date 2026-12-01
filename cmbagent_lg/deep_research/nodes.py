@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -357,6 +358,7 @@ def run_step(
     # crashes or is killed inside step 1 must not look like "no run" or "complete".
     if not state.get("step_outcomes"):
         _checkpoint(state.get("work_dir"), plan, [], [])
+        _write_workflow_record(state.get("work_dir"), plan, runtime.context)
 
     # Step banner — the interleaved [time]/[escalation] lines from the nested
     # sub-graph run otherwise blur step boundaries together.
@@ -421,9 +423,45 @@ def run_step(
     return _step_result(state, runtime, plan, step, n, sub_state, reassigned)
 
 
+def _write_workflow_record(work_dir, plan, ctx) -> None:
+    """`logs/workflow.json`: the workflow the plan runs under, why, and the loop budgets of its steps."""
+    if not work_dir:
+        return
+    from cmbagent_lg.workflow.budgets import step_context
+
+    sctx = step_context(ctx, plan)
+    rec = {"workflow": getattr(plan, "workflow", None) or "staged (no router)",
+           "reasons": getattr(plan, "workflow_reasons", None) or [],
+           "requested": getattr(ctx, "workflow", None), "hint": getattr(ctx, "workflow_hint", None),
+           "n_steps": len(plan.sub_tasks), "engineer_mode": getattr(sctx, "engineer_mode", None),
+           "loop_budgets": {k: getattr(sctx, k, None) for k in ("engineer_loop_max_wall_s",
+                                                                "engineer_loop_max_tool_calls")},
+           "final_review": getattr(ctx, "final_review", None)}
+    try:
+        logs = Path(work_dir) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "workflow.json").write_text(json.dumps(rec, indent=1))
+    except OSError as e:
+        print(f"[deep_research] workflow record not written: {e}", file=sys.stderr, flush=True)
+
+
+class _StepRuntime:
+    """A runtime whose context is the step's (`workflow.budgets.step_context`)."""
+
+    def __init__(self, runtime, ctx):
+        self._runtime, self.context = runtime, ctx
+
+    def __getattr__(self, name):
+        return getattr(self._runtime, name)
+
+
 def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
     """Run the step's sub-graph: `(sub_state, step, plan, reassigned)`, with `sub_state` None for an agent that
-    is not supported. A researcher step whose run says it needs code is run once more by the engineer."""
+    is not supported. A researcher step whose run says it needs code is run once more by the engineer. The step runs
+    with the context of its plan's workflow (`workflow.budgets.step_context`)."""
+    from cmbagent_lg.workflow.budgets import step_context
+
+    runtime = _StepRuntime(runtime, step_context(runtime.context, plan))
     reassigned = None
     if step.sub_task_agent == "engineer":
         sub_state = self_debug_graph.invoke(invoke_input, context=runtime.context)
@@ -915,6 +953,9 @@ def adaptive_review(
     """
     ctx = _context(runtime)
     plan = state["plan"]
+    if state.get("review_inserted"):
+        # The independent review has just inserted the step that checks its findings: run it as it is.
+        return {"adaptive_review": None, "review_inserted": False}
 
     exhausted = _replannable_exhaustion(state, runtime)
     if not getattr(ctx, "adaptive_planning", True) or (   # disabled → zero-overhead
@@ -1076,7 +1117,9 @@ def format_tail(
         from cmbagent_lg.planning.agent_check import reassign_code_steps
 
         tail, _ = reassign_code_steps(Plan(**dyn.model_dump()), ctx, label="format_tail")
-        return {"new_tail": tail}
+        from cmbagent_lg.planning.plan_numbers import annotate_plan
+
+        return {"new_tail": annotate_plan(tail, ctx)}
     except Exception as e:  # noqa: BLE001 — a parse failure is a no-op, never a crash
         print(f"[format_tail] formatter failed — fail-safe (keep existing tail): {e}",
               file=sys.stderr, flush=True)
@@ -1172,7 +1215,7 @@ def merge_plan(
                                          for d in truncation["dropped"]),
               file=sys.stderr, flush=True)
 
-    merged = Plan(sub_tasks=merged_tasks)
+    merged = state["plan"].model_copy(update={"sub_tasks": merged_tasks})   # keeps the workflow fields
 
     history = list(state.get("adaptive_history", []))
     entry = {

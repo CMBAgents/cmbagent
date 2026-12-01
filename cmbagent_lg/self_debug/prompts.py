@@ -401,6 +401,7 @@ def loop_engineer_instructions(
     needs_provided_input: bool | None = None,
     input_dir_empty: bool | None = None,
     api_digest: str | None = None,
+    previous_accounts: str = "",
 ) -> str:
     """The loop engineer's system prompt (`loop_engineer.yaml`): the deliverable, the working habits (dropped when
     `engineer_loop_habits` is False), the tools' limits from `tool_facts`, the script rules, and the same step context
@@ -423,6 +424,8 @@ def loop_engineer_instructions(
             retry_context=retry_context,
             previous_steps_execution_summary=previous_steps_execution_summary,
             preflight_report=preflight_block,
+            previous_accounts=(LOOP_ENGINEER_YAML["previous_accounts"].format(accounts=previous_accounts.strip())
+                               if previous_accounts and previous_accounts.strip() else ""),
             **tool_facts,
         )
     )

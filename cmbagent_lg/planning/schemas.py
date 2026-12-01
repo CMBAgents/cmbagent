@@ -37,6 +37,11 @@ class Plan(BaseModel):
     """The structured plan. Equivalent to cmbagent's `PlannerResponse`."""
 
     sub_tasks: List[Step]
+    # Set by the engine (`workflow/router.py`), never by the planner: the workflow this plan runs under and why.
+    workflow: Optional[str] = Field(
+        default=None, description="Workflow chosen by the engine.", json_schema_extra={"internal": True})
+    workflow_reasons: Optional[List[str]] = Field(
+        default=None, description="Why the engine chose the workflow.", json_schema_extra={"internal": True})
 
     def format(self) -> str:
         out = ""

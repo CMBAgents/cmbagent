@@ -474,12 +474,13 @@ def loop_model(ctx, max_output: Optional[int]):
     return base.model_copy(update=update) if update else base
 
 
-def context_window(ctx) -> int:
-    """The model's context window: its registry entry's `context_tokens`, else `engineer_loop_context_tokens`."""
+def context_window(ctx, model: Optional[str] = None) -> int:
+    """The context window of `model` (default: the engineer's): its registry entry's `context_tokens`, else
+    `engineer_loop_context_tokens`."""
     from cmbagent_lg.llms import endpoints
 
     try:
-        e = endpoints().get(ctx.engineer_model or "") or {}
+        e = endpoints().get(model or ctx.engineer_model or "") or {}
     except Exception:  # noqa: BLE001 - a registry problem surfaces at the model call, not here
         e = {}
     return int(e.get("context_tokens") or getattr(ctx, "engineer_loop_context_tokens", 65536))

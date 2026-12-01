@@ -1,6 +1,6 @@
 """Compiled deep_research graph — one Plan in, executed step-by-step out.
 
-    START → run_step → adaptive_review ─(route_after_review)─► replan_tail
+    START → run_step → independent_review → adaptive_review ─(route_after_review)─► replan_tail
                             │ no / disabled                          │
                             ├──────────► run_step (next step)        ▼
                             └──────────► END                     format_tail
@@ -29,16 +29,19 @@ from cmbagent_lg.deep_research.state import DeepResearchState
 def build_deep_research_graph():
     """Compile and return the deep_research graph (adaptive by default)."""
     from cmbagent_lg.deep_research import nodes
+    from cmbagent_lg.workflow import review
 
     return (
         StateGraph(DeepResearchState, context_schema=PlanContext)
         .add_node("run_step", nodes.run_step)
+        .add_node("independent_review", review.independent_review)
         .add_node("adaptive_review", nodes.adaptive_review)
         .add_node("replan_tail", nodes.replan_tail)
         .add_node("format_tail", nodes.format_tail)
         .add_node("merge_plan", nodes.merge_plan)
         .add_edge(START, "run_step")
-        .add_edge("run_step", "adaptive_review")
+        .add_edge("run_step", "independent_review")
+        .add_edge("independent_review", "adaptive_review")
         .add_conditional_edges(
             "adaptive_review",
             nodes.route_after_review,
