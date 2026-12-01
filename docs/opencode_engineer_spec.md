@@ -80,8 +80,14 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
 - Output limit: a reply cut at the output limit gets opencode's continuation note, at most three times.
 - Compaction: LangChain's `SummarizationMiddleware` with opencode's summary template, triggered when the estimated
   prompt nears the context minus the output limit (DeepSeek: 65536 and 16000).
-- Repeated identical tool calls (three in a row) return a note instead of running again.
+- Repeated identical tool calls (three in a row) return a note instead of running again; four such refusals in a
+  row end the loop (laptop runs: Kimi K3.1 Pro repeated one call 35 times in a row, never reading the note).
+- A loop ended by a budget gets one more call without tools for an account of what was established and what
+  remains (opencode's `MAX_STEPS_PROMPT`), saved as `logs/step_N_loop_attempt_K_report.md` and given to the next
+  attempt with the path of its probe scripts; without it a 45-minute loop that wrote no script left nothing to the
+  next.
 - Reasoning budget: `engineer_loop_reasoning_budget` (None: the registry's coder setting; 0: no budget; N: N tokens).
 - The loop leaves `codebase/step_N.py`; the executor runs it again and everything after (static and API pre-flights,
   `output_postcondition`, the two evaluators, the replanner) is unchanged and reads what it reads now: the script,
-  its printed output and the files it wrote. The transcript is kept in `logs/step_N_loop_attempt_K.jsonl`.
+  its printed output and the files it wrote. The transcript is kept in `logs/step_N_loop_attempt_K.jsonl`
+  (model replies, tool calls and outputs, compactions, the stop reason).
