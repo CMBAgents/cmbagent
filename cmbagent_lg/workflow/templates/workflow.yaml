@@ -122,6 +122,25 @@ review: |
        "action": "the fix, or the check to run and the outcome that confirms it"}}]}}
     ```
 
+review_followup: |
+    ##### THE PREVIOUS REVIEW ROUND #####
+    A previous review raised the findings below, and an engineer then changed the work; its account of what it
+    confirmed and changed is among the accounts above. The delivered files as they were BEFORE that change are shown
+    here; the current ones are under DELIVERED FILES.
+
+    For every finding the engineer says it confirmed and fixed, check that the change of the delivered values has the
+    size and the direction the finding implies: a factor said to be missing or extra predicts the ratio of the new
+    values to the old ones and how that ratio varies across the outputs; a corrected exponent, unit or convention
+    predicts its own pattern. Read the changed lines of code and check that they apply the fix once, no more and no
+    less. A change of another size or direction, a fix applied twice or to the wrong term, or values that moved where
+    the finding predicts no change, is a new finding: state what the finding predicted and what changed.
+
+    --- findings of the previous round ---
+    {findings}
+
+    --- delivered files before the change ---
+    {before}
+
 review_step: "Check the findings of an independent review of the work so far; fix what you confirm and leave the rest unchanged."
 
 review_bullets:

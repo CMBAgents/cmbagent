@@ -211,19 +211,36 @@ def test_review_runs_after_the_last_engineer_step_only(tmp_path):
 def test_findings_become_the_next_step(tmp_path, monkeypatch):
     calls = []
 
-    def fake(work_dir, c, model_name=None):
-        calls.append(1)
+    def fake(work_dir, c, model_name=None, previous=None):
+        calls.append(previous)
         return {"findings": [{"title": "exponent sign", "evidence": "step_1.py:2", "action": "use x**-2"}]}
 
     monkeypatch.setattr(review, "review_once", fake)
     out = review.independent_review(_state(_run_dir(tmp_path), [ENG, RES]), SimpleNamespace(context=ctx()))
-    assert len(calls) == 2                                                  # review_samples
+    assert calls == [None, None]                                            # review_samples, a first review
     steps = out["plan"].sub_tasks
     assert [s.sub_task_agent for s in steps] == ["engineer", "engineer", "researcher"]
     assert any("exponent sign" in b for b in steps[1].bullet_points) and steps[1].kind == "review"
     assert out["plan"].workflow == "single" and out["review_rounds_done"] == 1 and out["review_inserted"]
     rec = json.loads((tmp_path / "logs" / "review_round_1.json").read_text())
-    assert rec["findings_sent"][0]["title"] == "exponent sign"
+    assert rec["findings_sent"][0]["title"] == "exponent sign" and rec["delivered"] == {"q.json": '{"q": 4}'}
+
+
+def test_the_round_after_a_fix_sees_the_findings_and_the_values_before_the_fix(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    (wd / "logs" / "review_round_1.json").write_text(json.dumps({
+        "findings_sent": [{"title": "a factor 1/x is missing", "action": "divide by x"}],
+        "delivered": {"q.json": '{"q": 8}'}}))
+    seen = []
+    monkeypatch.setattr(review, "review_once", lambda w, c, model_name=None, previous=None:
+                        seen.append(previous) or {"findings": []})
+    review.independent_review({**_state(wd, [ENG]), "review_rounds_done": 1}, SimpleNamespace(context=ctx()))
+    assert seen[0] == {"findings": [{"title": "a factor 1/x is missing", "action": "divide by x"}],
+                       "delivered": {"q.json": '{"q": 8}'}}
+    text = " ".join(review.render(review.collect(wd, ctx()), previous=seen[0]).split())
+    assert "THE PREVIOUS REVIEW ROUND" in text and "a factor 1/x is missing" in text and '{"q": 8}' in text
+    assert "size and the direction the finding implies" in text and '{"q": 4}' in text
+    assert "THE PREVIOUS REVIEW ROUND" not in review.render(review.collect(wd, ctx()))
 
 
 def test_no_finding_ends_the_reviews(tmp_path, monkeypatch):

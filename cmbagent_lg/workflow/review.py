@@ -141,7 +141,32 @@ def collect(work_dir, ctx) -> dict:
     return b
 
 
-def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDINGS) -> str:
+def render_followup(previous: Optional[dict]) -> str:
+    """The section of a review that follows a fix: the previous round's findings and the delivered files as they were
+    before the fix (`previous`: {"findings": [...], "delivered": {path: text}}). "" for a first review."""
+    if not previous or not previous.get("findings"):
+        return ""
+    before = "\n\n".join(f"=== {p} ===\n{_clip(t, 8000)}" for p, t in (previous.get("delivered") or {}).items())
+    return WORKFLOW_YAML["review_followup"].format(findings="\n".join(format_findings(previous["findings"])),
+                                                   before=before or "(no delivered file was recorded)")
+
+
+def delivered_files(work_dir) -> dict:
+    """{path: text} of the delivered files a review reads (the small top-level files of the run directory)."""
+    return {d["path"]: d["text"] for d in collect_delivered(Path(work_dir))}
+
+
+def collect_delivered(wd: Path) -> list:
+    out = []
+    for p in sorted(wd.iterdir()) if wd.is_dir() else []:
+        if p.is_file() and not p.is_symlink() and p.suffix in (".json", ".md", ".txt", ".csv") \
+                and p.stat().st_size <= 60_000:
+            out.append({"path": p.name, "text": _read(p, 60_000)})
+    return out
+
+
+def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDINGS,
+           previous: Optional[dict] = None) -> str:
     """The reviewer's prompt within `budget` characters: task, delivered files and accounts first, then the code
     (newest first), then the transcript and small outputs shrunk until everything fits."""
     head = WORKFLOW_YAML["review"].format(max=max_findings)
@@ -177,10 +202,12 @@ def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDI
         outs = _clip(outs, rest // 4)
         tr = tr[-(rest - len(outs)):]
     other = "; ".join(b["other"][:60]) or "none"
+    followup = render_followup(previous)
     return (f"{head}\n\n##### TASK #####\n{task}\n\n##### CODE (line numbers added) #####\n{code}\n\n"
             f"##### TRANSCRIPT: what was run and what was printed #####\n{tr or '(none)'}\n\n"
             f"##### SMALL OUTPUT FILES #####\n{outs or 'none'}\n\n##### OTHER FILES (not shown) #####\n{other}\n\n"
-            f"##### ENGINEERS' ACCOUNTS AND REPORTS #####\n{reports}\n\n##### DELIVERED FILES #####\n{delivered}\n")
+            f"##### ENGINEERS' ACCOUNTS AND REPORTS #####\n{reports}\n\n##### DELIVERED FILES #####\n{delivered}\n"
+            + (f"\n{followup}\n" if followup else ""))
 
 
 def parse(text: str):
@@ -210,8 +237,9 @@ def format_findings(findings: list) -> list:
     return out
 
 
-def review_once(work_dir, ctx, model_name: Optional[str] = None) -> dict:
-    """One review: collect, render, call (one more call when the reply has no JSON), parse."""
+def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optional[dict] = None) -> dict:
+    """One review: collect, render (with the previous round's findings and delivered files when it follows a fix),
+    call (one more call when the reply has no JSON), parse."""
     from langchain_core.messages import HumanMessage
 
     from cmbagent_lg.llms import chat_model, invoke_with_transient_retry, model_failure_types
@@ -219,7 +247,7 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None) -> dict:
 
     model_name = model_name or getattr(ctx, "review_model", None) or ctx.engineer_model
     budget = BUDGET["large"] if context_window(ctx, model_name) >= 150_000 else BUDGET["small"]
-    prompt = render(collect(work_dir, ctx), budget)
+    prompt = render(collect(work_dir, ctx), budget, previous=previous)
     rec = {"model": model_name, "prompt_chars": len(prompt)}
     t0 = time.time()
     parsed, text = None, ""
@@ -276,7 +304,17 @@ def independent_review(state, runtime):
         return {}
     k = state.get("review_rounds_done", 0) + 1
     samples = max(1, int(getattr(ctx, "review_samples", 1)))
-    records = [review_once(state["work_dir"], ctx) for _ in range(samples)]
+    logs = Path(state["work_dir"]) / "logs"
+    previous = None
+    if k > 1:
+        # The round after a fix sees what the last round found and the delivered files from before the fix.
+        try:
+            last = json.loads((logs / f"review_round_{k - 1}.json").read_text())
+            previous = {"findings": last.get("findings_sent") or [], "delivered": last.get("delivered") or {}}
+        except (OSError, ValueError):
+            previous = None
+    delivered = delivered_files(state["work_dir"])
+    records = [review_once(state["work_dir"], ctx, previous=previous) for _ in range(samples)]
     findings, titles = [], set()
     for r in records:
         for f in r.get("findings") or []:
@@ -285,11 +323,11 @@ def independent_review(state, runtime):
                 titles.add(t)
                 findings.append(f)
     findings = findings[:MAX_FINDINGS * samples]
-    logs = Path(state["work_dir"]) / "logs"
     try:
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"review_round_{k}.json").write_text(json.dumps(
-            {"round": k, "after_step": n, "reviews": records, "findings_sent": findings}, indent=1, default=str))
+            {"round": k, "after_step": n, "reviews": records, "findings_sent": findings, "delivered": delivered,
+             "follows_fix": previous is not None}, indent=1, default=str))
     except OSError:
         pass
     print(f"[independent_review] round {k} after step {n}: {len(findings)} finding(s) from {samples} review(s)"
