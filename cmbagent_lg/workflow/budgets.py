@@ -20,10 +20,21 @@ DEFAULT_BUDGETS = {
 }
 
 
-def step_context(ctx, plan):
-    """`ctx` for a step of `plan`: the `single` workflow runs its step with the loop engineer, and each workflow's
-    budgets are a floor on the run's own engineer_loop_* values. `ctx` itself when nothing changes."""
+# The step that checks a review's findings checks a handful of claims against work already done: a cap, not a
+# floor. A laptop single-workflow fix step given the full single budget spent 80 minutes and 125 calls on five
+# findings, four of them about the wording of a note.
+REVIEW_STEP_CAP = {"engineer_loop_max_wall_s": 1800.0, "engineer_loop_max_tool_calls": 60}
+
+
+def step_context(ctx, plan, step=None):
+    """`ctx` for `step` of `plan`: the `single` workflow runs its step with the loop engineer, each workflow's
+    budgets are a floor on the run's own engineer_loop_* values, and a review step's budgets are capped
+    (`REVIEW_STEP_CAP`). `ctx` itself when nothing changes."""
     wf = getattr(plan, "workflow", None)
+    if getattr(step, "kind", None) == "review":
+        base = step_context(ctx, plan)
+        cap = {k: v for k, v in REVIEW_STEP_CAP.items() if getattr(base, k, None) is None or getattr(base, k) > v}
+        return dataclasses.replace(base, **cap) if cap else base
     if not wf:
         return ctx
     table = getattr(ctx, "workflow_budgets", None) or DEFAULT_BUDGETS

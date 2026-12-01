@@ -461,7 +461,7 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
     with the context of its plan's workflow (`workflow.budgets.step_context`)."""
     from cmbagent_lg.workflow.budgets import step_context
 
-    runtime = _StepRuntime(runtime, step_context(runtime.context, plan))
+    runtime = _StepRuntime(runtime, step_context(runtime.context, plan, step))
     reassigned = None
     if step.sub_task_agent == "engineer":
         sub_state = self_debug_graph.invoke(invoke_input, context=runtime.context)

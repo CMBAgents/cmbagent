@@ -298,7 +298,7 @@ def independent_review(state, runtime):
         # Nothing to check: no further review either (the work has not changed since).
         return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
     plan = state["plan"]
-    step = Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer",
+    step = Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer", kind="review",
                 bullet_points=list(WORKFLOW_YAML["review_bullets"]) + format_findings(findings))
     tasks = list(plan.sub_tasks)
     tasks.insert(n, step)

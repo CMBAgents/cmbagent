@@ -31,6 +31,9 @@ class Step(BaseModel):
         description="Agent this step was reassigned from by the engine.",
         json_schema_extra={"internal": True},
     )
+    # Set by the engine: "review" for the step that checks an independent review's findings (`workflow/review.py`).
+    kind: Optional[str] = Field(
+        default=None, description="Kind of step set by the engine.", json_schema_extra={"internal": True})
 
 
 class Plan(BaseModel):

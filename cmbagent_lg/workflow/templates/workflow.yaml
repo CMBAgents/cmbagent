@@ -102,7 +102,8 @@ review: |
     Rules:
     - Report only findings that, if true, change a delivered result by more than rounding (a number, a figure's
       content, a stated conclusion). Do not report style, documentation, efficiency, or choices the task leaves
-      open; do not repeat checks the agents already did and passed.
+      open; do not repeat checks the agents already did and passed. A wrong statement in a note or a report is a
+      finding only when the task asks for that statement as a deliverable.
     - Every finding must cite evidence: the file and line of code, and the clause of the task or the printed value
       it contradicts. Quote them.
     - When you are not certain, make the finding a check: name the computation to run and the outcome that would

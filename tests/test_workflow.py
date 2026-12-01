@@ -220,7 +220,7 @@ def test_findings_become_the_next_step(tmp_path, monkeypatch):
     assert len(calls) == 2                                                  # review_samples
     steps = out["plan"].sub_tasks
     assert [s.sub_task_agent for s in steps] == ["engineer", "engineer", "researcher"]
-    assert any("exponent sign" in b for b in steps[1].bullet_points)
+    assert any("exponent sign" in b for b in steps[1].bullet_points) and steps[1].kind == "review"
     assert out["plan"].workflow == "single" and out["review_rounds_done"] == 1 and out["review_inserted"]
     rec = json.loads((tmp_path / "logs" / "review_round_1.json").read_text())
     assert rec["findings_sent"][0]["title"] == "exponent sign"
@@ -273,3 +273,10 @@ def test_the_workflow_record_is_written(tmp_path):
     rec = json.loads((tmp_path / "logs" / "workflow.json").read_text())
     assert rec["workflow"] == "single" and rec["engineer_mode"] == "loop"
     assert rec["loop_budgets"]["engineer_loop_max_wall_s"] == 5400
+
+
+def test_a_review_step_runs_with_capped_budgets():
+    plan = Plan(sub_tasks=[], workflow="single")
+    step = Step(sub_task="check", sub_task_agent="engineer", bullet_points=[], kind="review")
+    c = budgets.step_context(ctx(), plan, step)
+    assert c.engineer_mode == "loop" and c.engineer_loop_max_tool_calls == 60 and c.engineer_loop_max_wall_s == 1800
