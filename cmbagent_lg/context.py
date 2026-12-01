@@ -515,7 +515,32 @@ class PlanContext:
     # structured-output role); it is a two-field yes/no judgement.
     intent_gate_model: str | None = None
 
+    # ── engineer mode ────────────────────────────────────────────────────────
+    # "one_shot" (default): one model call writes the whole script of an attempt. "loop": the attempt is a
+    # tool-calling loop (`self_debug/loop_engineer.py`) in which the model runs commands, reads files and edits its
+    # script, and leaves `codebase/step_N.py`, which the executor then runs as before; everything after the engineer
+    # is unchanged. The budgets below end one loop (one attempt); each attempt starts a new loop.
+    engineer_mode: str = "one_shot"
+    engineer_loop_max_tool_calls: int = 100
+    engineer_loop_max_wall_s: float = 2700.0
+    # Input plus output tokens summed over the loop's model calls.
+    engineer_loop_max_tokens: int = 6_000_000
+    # The model's context window, used when its registry entry gives no `context_tokens`; compaction starts when the
+    # estimated prompt reaches the window minus the output limit minus a margin.
+    engineer_loop_context_tokens: int = 65536
+    # `max_tokens` of each loop call (None: the registry's).
+    engineer_loop_max_output_tokens: int | None = 16000
+    # The reasoning budget of each loop call, for servers whose registry entry sets one per role
+    # (`reasoning_budget_tokens`): None keeps the registry's coder setting, 0 removes it (thinking bounded only by the
+    # output limit), N sets it to N tokens.
+    engineer_loop_reasoning_budget: int | None = None
+    # False drops the working-habits section of the loop's system prompt (an ablation); the tools, the deliverable and
+    # the step context stay.
+    engineer_loop_habits: bool = True
+
     def __post_init__(self):
+        if self.engineer_mode not in ("one_shot", "loop"):
+            raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))
         # A typo here would otherwise surface only at the first image review, whose model call has no handler, and
         # end the run there.
         if self.vlm_thinking_level not in VLM_THINKING_LEVELS:

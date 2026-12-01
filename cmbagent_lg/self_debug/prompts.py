@@ -12,6 +12,7 @@ ENGINEER_YAML = load_yaml(_TEMPLATES, "engineer.yaml")
 EVALUATOR_YAML = load_yaml(_TEMPLATES, "evaluator.yaml")
 STEP_EVALUATOR_YAML = load_yaml(_TEMPLATES, "step_evaluator.yaml")
 ESCALATION_YAML = load_yaml(_TEMPLATES, "escalation.yaml")
+LOOP_ENGINEER_YAML = load_yaml(_TEMPLATES, "loop_engineer.yaml")
 
 
 _TRUNCATE_HEAD = 1500
@@ -386,6 +387,43 @@ def engineer_instructions(
             previous_steps_execution_summary=previous_steps_execution_summary,
             data_loading_guidance=data_loading_guidance,
             preflight_report=preflight_block,
+        )
+    )
+
+
+def loop_engineer_instructions(
+    ctx: PlanContext,
+    step: Step,
+    retry_context: str,
+    tool_facts: dict,
+    previous_steps_execution_summary: str = "",
+    preflight_report: str | None = None,
+    needs_provided_input: bool | None = None,
+    input_dir_empty: bool | None = None,
+    api_digest: str | None = None,
+) -> str:
+    """The loop engineer's system prompt (`loop_engineer.yaml`): the deliverable, the working habits (dropped when
+    `engineer_loop_habits` is False), the tools' limits from `tool_facts`, the script rules, and the same step context
+    and pre-run facts `engineer_instructions` gives the one-shot engineer."""
+    preflight_block = render_preflight_block(ctx, preflight_report) + render_intent_gate_directive(
+        ctx, needs_provided_input, input_dir_empty
+    ) + render_input_roots_block(ctx)
+    if api_digest:
+        preflight_block = preflight_block + api_digest + "\n"
+    habits = LOOP_ENGINEER_YAML["habits"] if getattr(ctx, "engineer_loop_habits", True) else ""
+    return LOOP_ENGINEER_YAML["instructions"].format_map(
+        SafeDict(
+            habits=habits,
+            main_task=ctx.main_task,
+            engineer_append_instructions=engineer_append_block(ctx),
+            hardware_constraints=ctx.hardware_constraints,
+            code_execution_timeout=effective_code_execution_timeout(ctx, step),
+            current_sub_task=step.sub_task,
+            current_instructions="\n".join(f"- {b}" for b in step.bullet_points),
+            retry_context=retry_context,
+            previous_steps_execution_summary=previous_steps_execution_summary,
+            preflight_report=preflight_block,
+            **tool_facts,
         )
     )
 

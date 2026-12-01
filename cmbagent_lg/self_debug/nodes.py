@@ -180,10 +180,12 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
             _persist_api_report(state, attempts, "bounce", api_preflight_report,
                                 index=state.get("api_preflight_bounces"))
 
+    # The loop engineer finds the previous script on disk (`_loop_engineer_attempt`), so it is not pasted again.
+    loop_mode = getattr(ctx, "engineer_mode", "one_shot") == "loop"
     retry_block = render_retry_context(
         attempts=attempts,
         max_attempts=cap,
-        last_code=last_code,
+        last_code=None if loop_mode else last_code,
         last_stderr=last_stderr,
         last_stdout=last_stdout,
         last_returncode=last_returncode,
@@ -213,6 +215,9 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         # Only on the grace attempt itself: that it is extra, and why it was granted.
         grace_note=grace_note(state, attempts, ctx),
     )
+
+    if loop_mode:
+        return _loop_engineer_attempt(state, runtime, retry_block, attempts, last_code, check_entries)
 
     system = engineer_instructions(
         ctx,
@@ -257,6 +262,68 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     # re-render it on every later retry and keep routing state that no longer applies.
     return {
         "raw_engineer": msg.text,
+        "attempts": attempts,
+        "api_preflight_report": None,
+        "bypass_after_fault_report": None,
+        "engineer_model_error": None,
+        "engineer_model_failures": 0,
+        **_checks.extend(state, check_entries),
+    }
+
+
+def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], retry_block: str, attempts: int,
+                           last_code: Optional[str], check_entries: list) -> DebugState:
+    """One attempt of the loop engineer (`engineer_mode = "loop"`, `loop_engineer.py`): a tool-calling loop in the
+    run directory that leaves `codebase/step_N.py`, which goes to `format_engineer` as `loop_engineer_code` and from
+    there through the usual pre-flights, executor and evaluators. On a retry the previous attempt's script is put
+    back at that path when the evaluator moved it away, so the loop repairs it in place. A model failure that
+    survives the loop's retries, with no script on disk, is handled as the one-shot engineer's
+    (`_engineer_model_failure`)."""
+    from cmbagent_lg.self_debug import loop_engineer as _loop
+    from cmbagent_lg.self_debug.prompts import LOOP_ENGINEER_YAML, loop_engineer_instructions
+
+    ctx = runtime.context
+    step = state["step"]
+    n = state.get("step_number", 1) or 1
+    codebase = _codebase_dir(state)
+    if codebase is None:
+        raise ValueError("engineer_mode='loop' needs a work_dir: the loop works in the run directory")
+    (codebase.parent / "data").mkdir(parents=True, exist_ok=True)
+    script = codebase / f"step_{n}.py"
+    scratch = f"codebase/step_{n}_scratch"
+    (codebase / f"step_{n}_scratch").mkdir(exist_ok=True)
+    if attempts > 1:
+        if not script.exists() and last_code:
+            script.write_text(last_code)
+        failures = sorted(codebase.glob(f"step_{n}_failure_*.py"), key=lambda p: p.stat().st_mtime)
+        copy = f" (a copy of it is `codebase/{failures[-1].name}`)" if failures else ""
+        retry_block = LOOP_ENGINEER_YAML["retry_note"].format(
+            script_path=f"codebase/step_{n}.py", previous_copy=copy).strip() + "\n\n" + retry_block
+    timeout = effective_code_execution_timeout(ctx, step)
+    tool_facts = {"script_path": f"codebase/step_{n}.py", "scratch_dir": scratch,
+                  "shell_timeout": min(300, timeout), "shell_timeout_max": timeout,
+                  "max_lines": _loop.MAX_LINES, "max_kb": _loop.MAX_BYTES // 1024,
+                  "max_tool_calls": ctx.engineer_loop_max_tool_calls,
+                  "max_wall_min": int(round(ctx.engineer_loop_max_wall_s / 60))}
+    system = loop_engineer_instructions(
+        ctx, step, retry_block, tool_facts,
+        previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
+        preflight_report=(state.get("preflight_report") if attempts <= 1 else None),
+        needs_provided_input=state.get("needs_provided_input"),
+        input_dir_empty=state.get("input_dir_empty"),
+        api_digest=_first_attempt_api_facts(ctx, step, state.get("work_dir"), attempts),
+    )
+    try:
+        res = _loop.run_loop(ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
+    except transient_model_errors() as err:
+        return _engineer_model_failure(state, n, attempts, err)
+    code = script.read_text() if script.exists() else None
+    raw = _loop.as_engineer_answer(res, code)
+    explanation = raw.split("**Python Code:**", 1)[0].replace("**Code Explanation:**", "", 1).strip()
+    body = code if code and code.strip() else raw.split("```python\n", 1)[1].rsplit("\n```", 1)[0]
+    return {
+        "raw_engineer": raw,
+        "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
         "attempts": attempts,
         "api_preflight_report": None,
         "bypass_after_fault_report": None,
@@ -374,6 +441,11 @@ def format_engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugSt
         return {"current_code": _failing_script(
             model_error, "The engineer's model call failed, so no script was written; this attempt fails and is "
                          "retried."), "engineer_model_error": None}
+    loop_code = state.get("loop_engineer_code")
+    if loop_code is not None:
+        print(f"[format_engineer] script from the loop engineer ({loop_code.python_code.count(chr(10))} lines); "
+              f"no extraction", file=sys.stderr, flush=True)
+        return {"current_code": loop_code, "loop_engineer_code": None}
     raw = state.get("raw_engineer") or ""
     if not raw.strip():
         print("[format_engineer] the engineer returned an empty answer; this attempt fails", file=sys.stderr, flush=True)

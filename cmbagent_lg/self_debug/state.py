@@ -201,6 +201,9 @@ class DebugState(TypedDict, total=False):
 
     # Engineer
     raw_engineer: str
+    # The loop engineer's script for this attempt (`engineer_mode = "loop"`), taken by `format_engineer` as it is,
+    # with no extraction from prose; None on every other path.
+    loop_engineer_code: Optional[EngineerResponse]
     current_code: EngineerResponse
 
     # Executor
