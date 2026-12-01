@@ -105,5 +105,8 @@ nothing. Replayed with the follow-up section (our DeepSeek, 2 samples; Kimi, 2 s
 wavenumber and spectrum conversions from the library's h-units are inverted (`k = kh / h`, `P = pk * h**3`),
 with the evidence that the unrescaled normalisation printed 0.448 and the rescaling factor 3.24 where a native
 computation in the transcript gave 0.807. That error was already in the step-1 script and is what remains after the
-first fix; whether the follow-up section or the different reviewer models made the difference is not separated by
-this replay.
+first fix. The control replay without the follow-up section (same models and samples,
+`replay_review_or_ds_r3_nofollowup.json`) also gave 3 of 4: on this case the follow-up section did not change the
+detection; the difference from the original round 2 is the reviewer (our quantised DeepSeek and Kimi against
+OpenRouter's DeepSeek) and sampling. The section stays, since the over-correction it targets is still possible, but
+its value is not demonstrated yet.
