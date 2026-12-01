@@ -56,7 +56,6 @@ single_step: "Do the whole TASK in one working session: produce every deliverabl
 
 single_bullets:
     - "Read the task statement clause by clause and list its deliverables and the definitions they depend on before writing code."
-    - "Take every value the task does not state from the task's inputs or from the installed implementation that provides it, never from memory."
     - "Write the deliverables with the code that computes them, in the locations and formats the task names."
     - "Before finishing, rerun the final script and check each delivered value against the task's definitions and against a second way of computing it where one is cheap."
 
