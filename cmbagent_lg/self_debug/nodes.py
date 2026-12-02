@@ -942,18 +942,20 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
               flush=True)
         history = None
     timed_out = False
+    argv, env = _run_policy(ctx, state, n, code_path, run_cwd, codebase)
     t0 = time.perf_counter()
     try:
         # Popen + communicate rather than subprocess.run, so a timeout can kill the whole
         # process GROUP: `start_new_session=True` makes the script its own group leader,
         # so its multiprocessing workers die with it instead of being orphaned.
         proc = subprocess.Popen(
-            [sys.executable, str(code_path)],
+            argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             cwd=str(run_cwd),
             start_new_session=True,
+            env=env,
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -1048,25 +1050,51 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     return out
 
 
+def _loop_step(ctx: PlanContext, codebase) -> bool:
+    """The step's script was written by the loop engineer (local execution, with a run directory)."""
+    from cmbagent_lg.workflow import remote_execution
+
+    return getattr(ctx, "engineer_mode", "one_shot") == "loop" and codebase is not None and not remote_execution()
+
+
+def _run_policy(ctx: PlanContext, state: DebugState, n: int, code_path: Path, run_cwd, codebase) -> tuple:
+    """(argv, env) of the executor's run. A loop step's script runs under the loop shell's policy
+    (`loop_engineer.loop_env` and `sandboxed`: no secret variables, the scratch HOME of the step's loop, the
+    interpreter first on PATH, the credential sandbox where it works), the policy under which the loop ran and
+    checked it, so the executor's run and the loop's recorded final run are the same run. Any other step: the
+    engine's own environment, as before (env None)."""
+    argv = [sys.executable, str(code_path)]
+    if not _loop_step(ctx, codebase):
+        return argv, None
+    from cmbagent_lg.self_debug import loop_engineer as _loop
+
+    logs = _logs_dir(state)
+    return _loop.sandboxed(argv), _loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n))
+
+
 def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int, step, run_cwd: Path,
                           data_dir: Optional[Path], data_baseline: dict) -> Optional[DebugState]:
     """The executor's result taken from the loop's recorded final run of this very script (`final_run.py`), or None
     to run the script as usual. Used when `loop_trust_final_run` is on and `final_run.reusable` holds: the run
-    exited 0 with the engine's interpreter, the script has the recorded hash, no other script of `codebase/`
-    changed and the run directory is exactly as the run left it. The manifest is built from the run's own before and
-    after walks, the step history and `step_N.log` are written as after a run, so everything downstream reads what
-    a rerun would have given it."""
+    exited 0 with the engine's interpreter and the environment the executor would give the script, the record and its
+    stream files carry the digests the loop handed over in graph state, the script has the recorded hash, nothing
+    under `codebase/` changed and the run directory is exactly as the run left it, and can be compared whole. The
+    manifest is built from the run's own before and after walks, the step history and `step_N.log` are written as
+    after a run, so everything downstream reads what a rerun would have given it."""
     offered = state.get("loop_final_run") or {}
     if not getattr(ctx, "loop_trust_final_run", True):
         print(f"[executor] step {n}: loop_trust_final_run is off; the loop's final run is not reused, the script "
               f"runs again", file=sys.stderr, flush=True)
         return None
     logs = _logs_dir(state)
-    rec = _final_run.load(logs, n) if logs is not None else None
-    if rec is not None and (rec.get("attempt") != offered.get("attempt")
-                            or rec.get("script_sha256") != offered.get("script_sha256")):
-        rec = None
-    ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable)
+    rec, digest = _final_run.load(logs, n) if logs is not None else (None, None)
+    env = None
+    if _loop_step(ctx, _codebase_dir(state)):
+        from cmbagent_lg.self_debug import loop_engineer as _loop
+
+        env = _final_run.env_digest(_loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n)))
+    ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable, offer=offered, record_digest=digest,
+                                  env=env) if env is not None else (False, "the step was not run by the loop engineer")
     if not ok:
         print(f"[executor] step {n}: the loop's final run is not reused ({why}); the script runs again",
               file=sys.stderr, flush=True)

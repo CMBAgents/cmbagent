@@ -85,7 +85,7 @@ def test_a_model_that_stops_without_running_gets_the_run_made_and_shown(tmp_path
     assert res["final_text"] == "checked" and res["final_run_ok"] and res["final_run_state"] == "ok"
     assert res["final_run"]["by"] == "loop" and res["final_run"]["returncode"] == 0
     assert any("it was run for you" in t and "reply without a tool call" in t for t in texts(model))
-    rec = FR.load(tmp_path / "logs", 1)
+    rec, _ = FR.load(tmp_path / "logs", 1)
     assert rec["by"] == "loop" and rec["returncode"] == 0 and rec["script_sha256"] == FR.sha256_text(GOOD)
     assert [w["path"] for w in rec["written"]] == ["data/result.json"] and rec["written"][0]["sha256"]
     events = [json.loads(x) for x in (tmp_path / "logs" / "step_1_loop_attempt_1.jsonl").read_text().splitlines()]
@@ -127,12 +127,28 @@ def test_a_crash_at_the_last_line_is_caught_inside_the_loop(tmp_path, monkeypatc
     assert "Traceback" in crash["output"] and "Exit code: 1" in crash["output"] and "--- stderr ---" in crash["output"]
 
 
-def test_the_send_backs_are_bounded(tmp_path, monkeypatch):
+def test_a_failed_run_is_sent_back_once_and_a_kept_reply_ends_the_loop(tmp_path, monkeypatch):
+    """The loop runs the script (exit 3, shown); the model replies without a change and is sent back once; the same
+    reply again is its account of why the step cannot be done, not a slip: the loop ends."""
     (tmp_path / "data").mkdir()
     bad = "if __name__ == '__main__':\n    print('x')\n    raise SystemExit(3)\n"
-    res, _ = run(tmp_path, monkeypatch, [call("write", path="codebase/step_1.py", content=bad)]
-                 + [AIMessage(f"done {i}") for i in range(L._MAX_FINAL_RUN_TURNS + 1)])
+    res, model = run(tmp_path, monkeypatch, [call("write", path="codebase/step_1.py", content=bad)]
+                     + [AIMessage(f"done {i}") for i in range(5)])
     assert res["stop"] == "done" and not res["final_run_ok"] and res["final_run_state"] == "failed"
+    assert res["final_text"] == "done 2" and res["final_runs"] == 1 and len(model.replies) == 2
+    assert sum("The last run of" in t for t in texts(model)) == 1
+
+
+def test_the_send_backs_are_bounded(tmp_path, monkeypatch):
+    """A model that changes the script each time but never makes it pass gets at most `_MAX_FINAL_RUN_TURNS`
+    send-backs."""
+    (tmp_path / "data").mkdir()
+    replies = [call("write", path="codebase/step_1.py", content="raise SystemExit(3)\n")]
+    for i in range(L._MAX_FINAL_RUN_TURNS + 2):
+        replies += [AIMessage(f"done {i}"),
+                    call("write", path="codebase/step_1.py", content=f"print({i})\nraise SystemExit(3)\n")]
+    res, _ = run(tmp_path, monkeypatch, replies)
+    assert res["final_runs"] == L._MAX_FINAL_RUN_TURNS and not res["final_run_ok"]
     assert res["final_text"] == f"done {L._MAX_FINAL_RUN_TURNS}"
 
 
@@ -261,7 +277,7 @@ def test_another_script_in_codebase_changed_makes_it_run_again(tmp_path, monkeyp
     (tmp_path / "codebase" / "helpers.py").write_text("K = 8\n")
     out = _execute(_state(tmp_path, offer=FR.summary(rec)), ctx())
     assert out["execution_reused"] is None
-    assert "another script in codebase/" in capsys.readouterr().err
+    assert "a file under codebase/ was added, removed or changed after the run (helpers.py)" in capsys.readouterr().err
 
 
 def test_the_setting_off_runs_the_script_again(tmp_path, monkeypatch, capsys):
@@ -283,7 +299,7 @@ def test_an_offer_from_another_attempt_is_not_taken(tmp_path, monkeypatch, capsy
     offer = {**FR.summary(rec), "attempt": 2}
     out = _execute(_state(tmp_path, offer=offer), ctx())
     assert out["execution_reused"] is None
-    assert "no final run is recorded" in capsys.readouterr().err
+    assert "does not match the loop's (attempt)" in capsys.readouterr().err
 
 
 def test_the_engineer_node_offers_only_a_current_successful_run_of_its_script(tmp_path, monkeypatch):
@@ -323,46 +339,72 @@ def test_timing_record_has_phases_steps_and_loops(tmp_path, monkeypatch):
     from cmbagent_lg.workflow import run_timing as T
 
     c = ctx()
-    T._PENDING.clear()                                                     # another test's planning, held in-process
+    other = ctx(main_task="another run, planned in the same process and never executed")
     T.add(c, None, "router", 1.5)                                          # before the run directory is known
     T.add(c, None, "planning", 2.0)
+    T.add(other, None, "planning", 100.0)
     _, rec = _final_run(tmp_path)
-    _execute(_state(tmp_path, offer=FR.summary(rec)), c, no_run=True, monkeypatch=monkeypatch)
-    T.loop_done(c, str(tmp_path), 1, 1, {"wall_s": 30.0, "model_s": 20.0, "tool_s": 9.0, "final_run_s": 0.0,
-                                         "model_calls": 4, "tool_calls": 6, "stop": "done", "final_run_state": "ok"})
+    T.claim(c, str(tmp_path))                                              # the run of `c` starts
+    out = _execute(_state(tmp_path, offer=FR.summary(rec)), c, no_run=True, monkeypatch=monkeypatch)
+    T.loop_done(c, str(tmp_path), 1, 1, {"wall_s": 30.0, "model_s": 20.0, "tool_s": 9.0, "final_run_s": 4.0,
+                                         "compaction_s": 5.0, "compactions": 2, "model_calls": 4, "tool_calls": 6,
+                                         "stop": "done", "final_run_state": "ok"})
     T.review_done(c, str(tmp_path), 3.0, {"review_rounds_done": 1})
+    T.node_done("run_step", 50.0, ({"step_index": 1, "work_dir": str(tmp_path)}, SimpleNamespace(context=c)), {})
     d = json.loads((tmp_path / "logs" / "timing.json").read_text())
-    assert d["phases"]["router"]["s"] == 1.5 and d["phases"]["planning"]["s"] == 2.0
-    assert d["phases"]["executor"]["reused"] == 1 and d["steps"]["1"]["executor_runs"][0]["reused"] is True
-    assert d["steps"]["1"]["loops"][0]["model_s"] == 20.0 and d["review_rounds"][0]["round"] == 1
+    assert d["phases"]["router"] == {"s": 1.5, "n": 1} and d["phases"]["planning"] == {"s": 2.0, "n": 1}
+    ex = d["phases"]["executor"]
+    assert ex["n"] == 1 and ex["reused"] == 1 and ex["reused_script_s"] == pytest.approx(rec["wall_s"], abs=1e-3)
+    assert ex["s"] < 1.0                                    # the reused run's script time is not counted as spent
+    run0 = d["steps"]["1"]["executor_runs"][0]
+    assert run0["reused"] is True and run0["script_s"] == pytest.approx(out["execution_elapsed_s"], abs=1e-3)
+    loop = d["steps"]["1"]["loops"][0]
+    assert (loop["wall_s"], loop["model_s"], loop["tool_s"], loop["final_run_s"], loop["compaction_s"],
+            loop["compactions"]) == (30.0, 20.0, 9.0, 4.0, 5.0, 2)
+    assert d["review_rounds"] == [{"round": 1, "s": 3.0, "findings_step_inserted": False}]
+    assert d["phases"]["review"] == {"s": 3.0, "n": 1} and d["steps"]["1"]["wall_s"] == 50.0
     assert d["total_s"] == pytest.approx(sum(v["s"] for v in d["phases"].values()), abs=1e-3)
-    T.add(PlanContext(main_task="t"), str(tmp_path / "other"), "router", 1.0)  # default context: nothing written
+    assert d["total_s"] == pytest.approx(1.5 + 2.0 + 3.0 + ex["s"], abs=1e-2)
+    # another run's planning stays with that run; the default context writes nothing
+    T.claim(other, str(tmp_path / "b"))
+    assert json.loads((tmp_path / "b" / "logs" / "timing.json").read_text())["phases"]["planning"]["s"] == 100.0
+    T.add(PlanContext(main_task="t"), str(tmp_path / "other"), "router", 1.0)
     assert not (tmp_path / "other").exists()
+
+
+def test_a_timing_write_that_fails_never_fails_the_node(tmp_path, monkeypatch):
+    from cmbagent_lg.workflow import run_timing as T
+
+    monkeypatch.setattr(T, "_update", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    T.add(ctx(), str(tmp_path), "executor", 1.0)
+    T.node_done("executor", 1.0, ({"work_dir": str(tmp_path), "step_number": 1}, SimpleNamespace(context=ctx())),
+                {"execution_elapsed_s": 1.0})
+    T.loop_done(ctx(), str(tmp_path), 1, 1, {})
 
 
 def test_the_loop_reports_model_and_tool_time(tmp_path, monkeypatch):
     (tmp_path / "data").mkdir()
-    res, _ = run(tmp_path, monkeypatch, [
+    slow_model = Scripted(replies=[
         call("write", path="codebase/step_1.py", content=GOOD),
         call("shell", command="sleep 0.3"),
-        call("shell", command="python codebase/step_1.py"),
-        AIMessage("done"),
-    ])
-    assert res["tool_s"] >= 0.3 and res["model_s"] >= 0 and res["final_run_s"] == 0
-    assert res["final_run_ok"] and res["final_run"]["by"] == "model"
-
-
-def test_a_run_cut_by_a_short_timeout_is_made_again_with_the_engines(tmp_path, monkeypatch):
-    (tmp_path / "data").mkdir()
-    slow = "import time\nif __name__ == '__main__':\n    time.sleep(1.5)\n    print('slow value 7')\n"
-    res, model = run(tmp_path, monkeypatch, [
-        call("write", path="codebase/step_1.py", content=slow),
-        call("shell", command="python codebase/step_1.py", timeout_s=1),
         AIMessage("done"),
         AIMessage("checked"),
-    ])
-    assert res["final_text"] == "checked" and res["final_run_ok"] and res["final_runs"] == 2
-    assert any("stopped at 1 s, before the step's execution timeout" in t for t in texts(model))
+    ], seen=[])
+    orig = slow_model._generate
+
+    def slow(*a, **k):
+        time.sleep(0.1)
+        return orig(*a, **k)
+
+    object.__setattr__(slow_model, "_generate", slow)
+    monkeypatch.setattr(L, "loop_model", lambda c, m: slow_model)
+    script = "import time\nif __name__ == '__main__':\n    time.sleep(0.4)\n    print('v')\n"
+    slow_model.replies[0] = call("write", path="codebase/step_1.py", content=script)
+    res = L.run_loop(ctx(), "SYSTEM", tmp_path, 1, 1)
+    assert res["model_calls"] == 4 and res["model_s"] >= 0.4
+    assert 0.3 <= res["tool_s"] < 1.0                          # the model's calls; the loop's own run is apart
+    assert res["final_run_s"] >= 0.4 and res["final_run"]["by"] == "loop" and res["final_run_ok"]
+    assert res["wall_s"] >= res["model_s"] + res["final_run_s"]
 
 
 def test_the_whole_step_graph_takes_the_loops_run_and_judges_it(tmp_path, monkeypatch):
@@ -432,3 +474,178 @@ def test_an_earlier_runs_final_run_and_timing_are_set_aside(tmp_path):
     _set_aside_loop_logs(str(tmp_path))
     assert not (logs / "step_1_final_run.json").exists() and not (logs / "timing.json").exists()
     assert len(list(logs.glob("earlier_run_*/timing.json"))) == 1
+
+
+# ── review fixes: what the reuse covers, and how it is checked ──────────
+
+
+CONFIGURED = ("import json\nif __name__ == '__main__':\n    n = json.load(open('codebase/conf/settings.json'))['n']\n"
+              "    print('n', n)\n    json.dump({'n': n}, open('data/result.json', 'w'))\n")
+
+
+def _offer(rec):
+    return FR.summary(rec)
+
+
+def test_a_changed_file_in_a_codebase_subdirectory_is_run_again(tmp_path, monkeypatch, capsys):
+    """A configuration file under codebase/ changed after the final run: the loop runs the script again, and the
+    executor does not take the old run."""
+    (tmp_path / "codebase" / "conf").mkdir(parents=True)
+    (tmp_path / "codebase" / "conf" / "settings.json").write_text('{"n": 100}')
+    state, rec = _final_run(tmp_path, code=CONFIGURED)
+    assert state == "ok"
+    (tmp_path / "codebase" / "conf" / "settings.json").write_text('{"n": 100000}')
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "x", "codebase/step_1.py", shell_timeout=20, shell_timeout_max=30)
+    b.final_runs.append(rec)
+    st, _, why = b.final_run_state()
+    assert st == "stale" and "conf/settings.json" in why
+    out = _execute(_state(tmp_path, code=CONFIGURED, offer=_offer(rec)), ctx())
+    assert out["execution_reused"] is None and "n 100000" in out["execution_stdout"]
+
+
+def test_changes_the_manifest_walk_does_not_list_are_seen(tmp_path, monkeypatch, capsys):
+    """Hidden files and tracker directories are skipped by the manifest walk; a change there after the run still
+    makes the executor run the script."""
+    for rel in (".state/marker", "mlruns/0/meta.yaml"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("before")
+    for rel in (".state/marker", "mlruns/0/meta.yaml"):
+        _, rec = _final_run(tmp_path)
+        time.sleep(0.01)
+        (tmp_path / rel).write_text("after the run")
+        out = _execute(_state(tmp_path, offer=_offer(rec)), ctx())
+        assert out["execution_reused"] is None, rel
+        assert "files the manifest walk does not list" in capsys.readouterr().err
+
+
+def test_a_run_directory_the_walk_cannot_list_whole_is_never_reused_but_ends_the_loop(tmp_path, monkeypatch,
+                                                                                      capsys):
+    """A directory over the walk's per-directory limit: the executor refuses the reuse, while the loop accepts its
+    own successful run (no forced runs inside the loop)."""
+    monkeypatch.setenv("CMBAGENT_LG_MANIFEST_MAX_DIR_ENTRIES", "20")
+    (tmp_path / "data" / "tiles").mkdir(parents=True)
+    for i in range(30):
+        (tmp_path / "data" / "tiles" / f"t{i}.txt").write_text(str(i))
+    res, model = run(tmp_path, monkeypatch, [
+        call("write", path="codebase/step_1.py", content=GOOD),
+        call("shell", command="python codebase/step_1.py"),
+        AIMessage("done"),
+    ])
+    assert res["final_run_ok"] and res["final_runs"] == 1 and res["final_text"] == "done"
+    out = _execute(_state(tmp_path, offer=res["final_run"]), ctx())
+    assert out["execution_reused"] is None
+    assert "cannot be compared whole (the directory data/tiles has more entries" in capsys.readouterr().err
+
+
+def test_a_walk_cut_at_its_file_cap_never_forces_runs_inside_the_loop(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CMBAGENT_LG_MANIFEST_MAX_FILES", "5")
+    (tmp_path / "data").mkdir()
+    for i in range(10):
+        (tmp_path / f"f{i}.txt").write_text(str(i))
+    res, _ = run(tmp_path, monkeypatch, [
+        call("write", path="codebase/step_1.py", content=GOOD),
+        call("shell", command="python codebase/step_1.py"),
+        AIMessage("done"),
+    ])
+    assert res["final_run_ok"] and res["final_runs"] == 1
+    out = _execute(_state(tmp_path, offer=res["final_run"]), ctx())
+    assert out["execution_reused"] is None and "cannot be compared whole" in capsys.readouterr().err
+
+
+def test_a_symlinked_directory_prevents_reuse(tmp_path, monkeypatch, capsys):
+    outside = tmp_path.parent / (tmp_path.name + "_outside")
+    outside.mkdir()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "linked").symlink_to(outside, target_is_directory=True)
+    _, rec = _final_run(tmp_path)
+    out = _execute(_state(tmp_path, offer=_offer(rec)), ctx())
+    assert out["execution_reused"] is None and "symlinked directory linked" in capsys.readouterr().err
+
+
+ENV_SCRIPT = ("import os\nif __name__ == '__main__':\n    print('home', os.environ['HOME'])\n"
+              "    print('key', os.environ.get('SAMPLE_SERVICE_API_KEY'))\n"
+              "    print('backend', os.environ.get('MPLBACKEND'))\n")
+
+
+def test_the_executor_runs_a_loop_step_under_the_loop_shells_policy(tmp_path, monkeypatch):
+    """Same environment as the loop's run (no secret variables, the step's scratch HOME, the plotting backend);
+    a one-shot step keeps the engine's environment."""
+    monkeypatch.setenv("SAMPLE_SERVICE_API_KEY", "abcdefgh12345678")
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+    (tmp_path / "data").mkdir()
+    loop_out = _execute(_state(tmp_path, code=ENV_SCRIPT), ctx())["execution_stdout"]
+    assert "key None" in loop_out and "backend Agg" in loop_out
+    assert f"home {tmp_path}/logs/step_1_loop_outputs/home" in loop_out
+    one = tmp_path / "one"
+    (one / "data").mkdir(parents=True)
+    one_out = _execute(_state(one, code=ENV_SCRIPT), PlanContext(main_task="t"))["execution_stdout"]
+    assert "key abcdefgh12345678" in one_out and f"home {os.environ['HOME']}" in one_out
+
+
+def test_a_changed_environment_prevents_reuse(tmp_path, monkeypatch, capsys):
+    _, rec = _final_run(tmp_path)
+    monkeypatch.setenv("SOME_SETTING_THE_SCRIPT_MAY_READ", "changed")
+    out = _execute(_state(tmp_path, offer=_offer(rec)), ctx())
+    assert out["execution_reused"] is None and "another environment" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tamper", ["stdout", "record", "missing_stream"])
+def test_a_record_or_stream_changed_on_disk_is_not_trusted(tmp_path, monkeypatch, capsys, tamper):
+    _, rec = _final_run(tmp_path)
+    offer = _offer(rec)
+    if tamper == "stdout":
+        Path(rec["stdout_path"]).write_text("value 99\n")
+    elif tamper == "missing_stream":
+        Path(rec["stderr_path"]).unlink()
+    else:
+        path = FR.record_path(tmp_path / "logs", 1)
+        d = json.loads(path.read_text())
+        d["walk_before"] = {"files": {}}
+        path.write_text(json.dumps(d))
+    out = _execute(_state(tmp_path, offer=offer), ctx())
+    assert out["execution_reused"] is None and "value 42" in out["execution_stdout"]
+    err = capsys.readouterr().err
+    assert ("is missing or was changed" in err) if tamper != "record" else ("not the one the loop wrote" in err)
+
+
+def test_the_models_run_of_the_script_keeps_the_shell_default_timeout(tmp_path):
+    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase" / "step_1.py").write_text("import time\ntime.sleep(3)\nprint('late')\n")
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", shell_timeout=1, shell_timeout_max=30)
+    t0 = time.time()
+    out = b.shell("python codebase/step_1.py")
+    assert "Timed out after 1 s" in out and time.time() - t0 < 2.9
+    st, _, why = b.final_run_state()
+    assert st == "stale" and "before the step's execution timeout" in why
+    out = b.shell("python codebase/step_1.py", timeout_s=10)
+    assert "late" in out and b.final_run_state()[0] == "ok"
+
+
+def test_a_script_with_windows_line_endings_is_reusable(tmp_path, monkeypatch):
+    crlf = GOOD.replace("\n", "\r\n")
+    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase" / "step_1.py").write_bytes(crlf.encode())
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "step_1_loop_outputs" / "attempt_1", "codebase/step_1.py",
+                  shell_timeout=20, shell_timeout_max=30, logs_dir=tmp_path / "logs")
+    (tmp_path / "data").mkdir()
+    b.shell("python codebase/step_1.py")
+    state, rec, _ = b.final_run_state()
+    assert state == "ok" and not rec["script_changed_during_run"]
+    code = (tmp_path / "codebase" / "step_1.py").read_text()
+    out = _execute(_state(tmp_path, code=code, offer=_offer(rec)), ctx(), no_run=True, monkeypatch=monkeypatch)
+    assert out["execution_reused"] is not None
+
+
+def test_a_final_run_that_cannot_finish_in_the_budget_left_is_not_started(tmp_path):
+    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase" / "step_1.py").write_text(GOOD)
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", shell_timeout=20, shell_timeout_max=30)
+    b.final_runs.append({"wall_s": 500.0, "record_sha256": "x"})            # an earlier run of this loop took 500 s
+    (tmp_path / "codebase" / "step_1.py").write_text(GOOD + "\n")          # since changed: stale
+    notes = {k: "{script_path}" for k in ("final_run_failed", "final_run_by_loop", "final_run_ok_next",
+                                          "final_run_fix_next")}
+    stats = {"final_run_turns": 0, "final_run_s": 0.0}
+    tr = L._Transcript(tmp_path / "t.jsonl")
+    assert L._final_run_check(b, tr, notes, {"deadline": time.time() + 120}, stats) is None
+    assert len(b.final_runs) == 1
+    assert "shorter than the script needs" in (tmp_path / "t.jsonl").read_text()

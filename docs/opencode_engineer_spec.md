@@ -82,14 +82,16 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
   loop (`docs/workflow_router.md`, "The final run"). Budgets on tool calls, wall time and tokens end it too.
 - Output limit: a reply cut at the output limit gets opencode's continuation note, at most three times.
 - Compaction: LangChain's `SummarizationMiddleware` with opencode's summary template, and the loop's own rule for
-  when it runs (`_compaction_middleware`, `compaction_sizes`).
-  - It runs when the estimated conversation (system prompt excluded) reaches 85 % of the room the window leaves for
-    it, or `engineer_loop_compact_at_tokens` less the system prompt if lower.
-  - It keeps 30 % of that verbatim and cuts the summary at 15 %, so it ends near half the trigger.
-  - It never runs on two calls in a row, unless the next call would not fit the window.
+  when and how far it compacts (`_compaction_middleware`, `compaction_sizes`; `docs/workflow_router.md`,
+  "Compaction").
+  - It runs when the conversation reaches 85 % of the room the window leaves it, or `engineer_loop_compact_at_tokens`
+    less the system prompt if lower. The size is the estimate, or the provider-reported prompt of the latest call
+    since the last compaction plus what was added, compared like with like.
+  - It ends near half the trigger: 30 % kept, the summary under 15 %, one tool result kept inline up to half of
+    what is kept.
+  - It never runs on two calls in a row unless the next call would not fit. A failed summary drops the oldest turns
+    when the conversation no longer fits.
   - Its time and tokens count in the loop's budgets.
-  - The base middleware's rule on the provider-reported usage of the last call is not used
-    (`docs/workflow_router.md`, "Compaction").
 - A loop that reaches half its wall time, tool calls or tokens without the step's script is told once to write and
   run it now.
 - Repeated identical tool calls (three in a row) return a note instead of running again; four such refusals in a

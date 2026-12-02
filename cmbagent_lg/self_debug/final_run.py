@@ -3,27 +3,39 @@
 A loop step is not done until the step's script has been run as the engine runs it -- `python codebase/step_N.py`
 from the run directory, with no arguments -- to the end with exit code 0. The loop records that run in
 `logs/step_N_final_run.json` (`execute`):
-- the hash of the script, and of every other script at the top level of `codebase/` (cross-step imports);
-- the interpreter, the exit code, whether it timed out, the wall time;
-- stdout and stderr, kept whole in files beside the record;
-- the run directory as the executor's manifest walk sees it, before and after the run, and the files the run wrote
-  with a hash of each (files over `_HASH_MAX_BYTES` by size and time only).
+- the hash of the script, and of every other file under `codebase/` (cross-step imports, subpackages, configuration),
+  scratch directories, bytecode and run logs excepted;
+- the interpreter, a digest of the environment the script ran with, the exit code, whether it timed out, the wall
+  time, the timeout;
+- stdout and stderr, kept whole in files beside the record, with their hashes;
+- the run directory as the executor's manifest walk sees it, before and after the run, the files the run wrote with
+  a hash of each (files over `_HASH_MAX_BYTES` by size and time only), and a digest of every file of the run
+  directory (`tree_signature`), which also covers what the manifest walk skips: hidden files, tracker and cache
+  directories, directories with more entries than the walk lists.
 Files the script reads are not recorded: telling them apart needs an audit hook in the interpreter, which would
 make the recorded run differ from the engine's.
 
-The executor uses the record instead of running the script again (`reusable`) when all of these hold:
+The executor uses the record instead of running the script again (`reusable`) only when all of these hold; when in
+doubt, it runs the script:
 - `PlanContext.loop_trust_final_run` is on (the default);
-- the run exited 0 without a timeout, with the engine's interpreter, and the script did not change while it ran;
-- the script the executor is given has the recorded hash, and no other script at the top level of `codebase/` was
-  added, removed or changed;
-- the run directory, walked as the manifest walks it, is exactly as the run left it (no file added, removed or
-  changed in size, mtime, ctime or inode), and both walks were complete.
+- the record and its stream files are the ones the loop wrote: their digests, carried in graph state by the engine
+  (never read from disk alone), match;
+- the run exited 0 without a timeout, with the engine's interpreter and the environment the executor would give the
+  script (`env_digest`), and the script did not change while it ran;
+- the script the executor is given has the recorded hash, no file under `codebase/` was added, removed or changed,
+  and no file of `codebase/` names the scratch directory;
+- the run directory is exactly as the run left it: the manifest walk sees the same files, every directory was
+  listed whole (no cap hit, no directory over the per-directory limit, no symlinked directory besides a top-level
+  `data`), and the digest of every file is complete and unchanged.
 It then builds the manifest from the two recorded walks (`manifest_walks`), so `output_postcondition`, the
 evaluators, the step history and later steps read what a rerun would give them.
 
-What this does not cover: files outside the run directory the script reads, which could change between the loop's
-end and the executor; and the environment, which for the loop's run is its shell's (no secret variables, a
-scratch HOME) and for the executor's run is the engine's.
+The loop's stop rule (`still_current(..., strict=False)`) asks less: it accepts the loop's own successful run when no
+difference can be shown, even where the run directory is too large to compare whole, so such a step is not re-run
+again and again inside the loop; only the executor's reuse is refused then.
+
+Not covered: files outside the run directory the script reads, which could change between the loop's end and the
+executor.
 """
 
 from __future__ import annotations
@@ -40,11 +52,15 @@ from typing import Callable, Optional
 
 from cmbagent_lg.self_debug import attempt_manifest as _am
 
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 _HASH_MAX_BYTES = 256 * 1024 * 1024        # a written file larger than this is recorded by size and time only
 _HASH_TOTAL_MAX = 2 * 1024 * 1024 * 1024   # bytes hashed per run at most
 STREAM_CAP = 20 * 1024 * 1024              # bytes of stdout or stderr read back (head and tail halves)
+_SIG_MAX_FILES = 50_000                    # entries `tree_signature` reads before it gives up
+_SIG_MAX_S = 30.0
+_CODEBASE_MAX_FILES = 2000
 _PYTHON_NAME = re.compile(r"^python(?:3(?:\.\d+)?)?$")
+_SCRATCH = re.compile(r"^step_\d+_scratch$")
 
 
 def record_path(logs_dir, step_number) -> Path:
@@ -52,7 +68,15 @@ def record_path(logs_dir, step_number) -> Path:
 
 
 def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    """The hash of a script's text as Python reads it (line endings normalised, as `read_text` gives them)."""
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def script_sha256(p) -> Optional[str]:
+    try:
+        return sha256_text(Path(p).read_text(errors="surrogateescape"))
+    except OSError:
+        return None
 
 
 def sha256_file(p, limit: Optional[int] = None) -> Optional[str]:
@@ -70,16 +94,98 @@ def sha256_file(p, limit: Optional[int] = None) -> Optional[str]:
         return None
 
 
+def env_digest(env: dict) -> str:
+    """A digest of an environment (names and values), to tell whether two runs had the same one."""
+    return hashlib.sha256(json.dumps(sorted(env.items())).encode("utf-8", "surrogateescape")).hexdigest()
+
+
 def codebase_hashes(codebase: Path, script: Path) -> dict:
-    """{name: sha256} of the scripts at the top level of `codebase/` other than the step's own."""
-    out = {}
-    try:
-        for p in sorted(Path(codebase).glob("*.py")):
-            if p.resolve() != Path(script).resolve() and p.is_file():
-                out[p.name] = sha256_file(p)
-    except OSError:
-        pass
+    """{relative path: sha256} of every regular file under `codebase/` except the step's own script, the scratch
+    directories (`step_N_scratch/`), bytecode and the run logs (`step_*.log`); {"<incomplete>": why} when there are
+    more than `_CODEBASE_MAX_FILES` of them."""
+    out: dict = {}
+    codebase, script = Path(codebase), Path(script).resolve()
+    if not codebase.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(codebase):
+        rel_dir = Path(dirpath).relative_to(codebase)
+        dirnames[:] = sorted(d for d in dirnames
+                             if d != "__pycache__" and not (not rel_dir.parts and _SCRATCH.match(d)))
+        for f in sorted(filenames):
+            p = Path(dirpath) / f
+            if f.endswith(".pyc") or (not rel_dir.parts and f.startswith("step_") and f.endswith(".log")):
+                continue
+            try:
+                if p.resolve() == script:
+                    continue
+            except OSError:
+                pass
+            out[str(rel_dir / f)] = sha256_file(p) if not p.is_symlink() else "symlink:" + os.readlink(p)
+            if len(out) > _CODEBASE_MAX_FILES:
+                return {"<incomplete>": f"more than {_CODEBASE_MAX_FILES} files under codebase/"}
     return out
+
+
+def names_scratch(codebase: Path, script: Path) -> Optional[str]:
+    """The first file under `codebase/` (the script included, scratch directories excluded) that names a scratch
+    directory, whose files are not compared; None when none does."""
+    files = [Path(script)] + [Path(codebase) / k for k in codebase_hashes(codebase, script) if not k.startswith("<")]
+    for p in files:
+        if p.suffix not in (".py", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".txt"):
+            continue
+        try:
+            if re.search(r"step_\d+_scratch", p.read_text(errors="replace")):
+                return str(p.name)
+        except OSError:
+            continue
+    return None
+
+
+def tree_signature(root) -> dict:
+    """A digest of every file in the run directory, the engine's own top-level directories and bytecode excepted,
+    including what the manifest walk does not list file by file: hidden files and directories, tracker and cache
+    directories, and directories over the walk's per-directory limit. {"digest", "files", "complete", "why"}; not
+    complete when a symlinked directory (other than a top-level `data`) is present, or the walk passed
+    `_SIG_MAX_FILES` entries or `_SIG_MAX_S` seconds."""
+    root = Path(root)
+    h = hashlib.sha256()
+    n, t0, why = 0, time.time(), None
+    stack = [(root, "")]
+    while stack:
+        d, rel_d = stack.pop()
+        try:
+            entries = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            rel = f"{rel_d}/{e.name}" if rel_d else e.name
+            n += 1
+            if n > _SIG_MAX_FILES or time.time() - t0 > _SIG_MAX_S:
+                return {"digest": None, "files": n, "complete": False,
+                        "why": f"more than {_SIG_MAX_FILES} entries or {_SIG_MAX_S:.0f} s"}
+            try:
+                if e.is_symlink():
+                    target = os.readlink(e.path)
+                    if e.is_dir() and not (rel_d == "" and e.name == "data"):
+                        why = why or f"the symlinked directory {rel}"
+                    elif e.is_dir():
+                        stack.append((Path(e.path), rel))
+                        continue
+                    h.update(f"L {rel} {target}\n".encode("utf-8", "surrogateescape"))
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if (rel_d == "" and e.name in _am.ENGINE_DIRS) or e.name == "__pycache__":
+                        continue
+                    stack.append((Path(e.path), rel))
+                    continue
+                if e.name.endswith(".pyc") or (rel_d == "" and e.name in _am.ENGINE_FILES):
+                    continue
+                s = e.stat(follow_symlinks=False)
+                h.update(f"F {rel} {s.st_size} {s.st_mtime_ns} {s.st_ctime_ns} {s.st_ino}\n"
+                         .encode("utf-8", "surrogateescape"))
+            except OSError:
+                continue
+    return {"digest": h.hexdigest(), "files": n, "complete": why is None, "why": why}
 
 
 def is_final_run_command(command: str, root: Path, script: Path, python: str) -> bool:
@@ -124,19 +230,28 @@ def walk_from_json(d: dict) -> "_am.WalkResult":
     return w
 
 
+def _walk_whole(w: dict) -> Optional[str]:
+    """Why a recorded walk did not list the run directory whole; None when it did."""
+    if w.get("truncated"):
+        return str(w["truncated"])
+    if w.get("partial_dirs"):
+        return f"the directory {w['partial_dirs'][0]} has more entries than the walk lists"
+    if w.get("symlinked_dirs"):
+        return f"the symlinked directory {w['symlinked_dirs'][0]} is not walked"
+    return None
+
+
 def read_stream(path, cap: int = STREAM_CAP) -> str:
-    """A stream file's text, or its first and last `cap // 2` bytes with a note between them when it is longer."""
+    """A stream file's text, or its first and last `cap // 2` bytes with a note between them when it is longer.
+    Raises OSError when the file cannot be read."""
     p = Path(path)
-    try:
-        size = p.stat().st_size
-        with open(p, "rb") as fh:
-            if size <= cap:
-                return fh.read().decode("utf-8", "replace")
-            head = fh.read(cap // 2)
-            fh.seek(size - cap // 2)
-            tail = fh.read()
-    except OSError as e:
-        return f"(output not readable: {e})"
+    size = p.stat().st_size
+    with open(p, "rb") as fh:
+        if size <= cap:
+            return fh.read().decode("utf-8", "replace")
+        head = fh.read(cap // 2)
+        fh.seek(size - cap // 2)
+        tail = fh.read()
     return (head.decode("utf-8", "replace") + f"\n[... {size - cap} bytes of output not read ...]\n"
             + tail.decode("utf-8", "replace"))
 
@@ -147,16 +262,19 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
             kill: Optional[Callable[[int], None]] = None) -> dict:
     """Run `argv` (the engine's command for the step's script, possibly inside a sandbox wrapper) in `root` with
     stdout and stderr kept apart, as the executor runs it; record the run in `logs/step_N_final_run.json` and return
-    the record. `by` says who asked for the run ("model" or "loop"). Never raises for a failure of the script."""
+    the record, with `record_sha256`, the digest of the file as written. `by` says who asked for the run ("model"
+    or "loop"). Never raises for a failure of the script."""
     root = Path(root).resolve()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = Path(logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
-    k = len(list(out_dir.glob("final_run_*.stdout"))) + 1
+    k = 1
+    while (out_dir / f"final_run_{k}.stdout").exists():
+        k += 1
     out_path, err_path = out_dir / f"final_run_{k}.stdout", out_dir / f"final_run_{k}.stderr"
-    script_text = Path(script).read_text(errors="surrogateescape") if Path(script).is_file() else ""
-    sha = sha256_text(script_text)
+    out_path.touch()
+    sha = script_sha256(script) or ""
     others = codebase_hashes(Path(script).parent, script)
     started_ns = _am.attempt_start_ns(logs_dir)
     before = _am.snapshot_tree(root)
@@ -185,7 +303,8 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
             rc = 127
     wall = time.time() - t0
     after = _am.snapshot_tree(root)
-    changed_during = sha256_file(script) != sha if Path(script).is_file() else True
+    skipped = tree_signature(root)
+    changed_during = script_sha256(script) != sha
     written, hashed = [], 0
     for f in _am.diff_snapshots(before, after, started_ns):
         entry = {"path": f["path"], "bytes": f["bytes"], "modified": f["modified"], "change": f["change"]}
@@ -195,23 +314,26 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
         written.append(entry)
     rec = {
         "version": RECORD_VERSION, "step_number": step_number, "attempt": attempt, "by": by,
-        "argv_python": python, "script": str(Path(script).relative_to(root)) if Path(script).is_relative_to(root)
-        else str(script), "script_sha256": sha, "codebase_sha256": others, "script_changed_during_run": changed_during,
+        "argv_python": python, "env_digest": env_digest(env or {}),
+        "script": str(Path(script).relative_to(root)) if Path(script).is_relative_to(root) else str(script),
+        "script_sha256": sha, "codebase_sha256": others, "script_changed_during_run": changed_during,
         "returncode": rc, "timed_out": timed_out, "timeout_s": int(timeout), "wall_s": round(wall, 3),
         "started_ns": started_ns, "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "stdout_path": str(out_path), "stderr_path": str(err_path),
-        "stdout_bytes": out_path.stat().st_size if out_path.exists() else 0,
-        "stderr_bytes": err_path.stat().st_size if err_path.exists() else 0,
-        "written": written, "inputs_read": None,
+        "stdout_bytes": out_path.stat().st_size, "stderr_bytes": err_path.stat().st_size,
+        "stdout_sha256": sha256_file(out_path), "stderr_sha256": sha256_file(err_path),
+        "written": written, "inputs_read": None, "skipped_signature": skipped,
         "walk_before": walk_to_json(before), "walk_after": walk_to_json(after),
     }
+    data = json.dumps(rec).encode("utf-8", "surrogateescape")
+    rec["record_sha256"] = hashlib.sha256(data).hexdigest()
     try:
         path = record_path(logs_dir, step_number)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(rec))
+        tmp.write_bytes(data)
         os.replace(tmp, path)
     except OSError:
-        pass
+        rec["record_sha256"] = None
     return rec
 
 
@@ -220,11 +342,12 @@ def succeeded(rec: Optional[dict]) -> bool:
         and not rec.get("script_changed_during_run")
 
 
-def still_current(rec: Optional[dict], root, script_text: Optional[str] = None,
-                  script: Optional[Path] = None) -> tuple:
-    """(True, "") when the script, the other scripts of `codebase/` and the run directory are as the recorded run
-    left them; else (False, the first difference found). `script_text` is the script the caller is about to run
-    (the executor's); without it the file at `script` is read."""
+def still_current(rec: Optional[dict], root, script_text: Optional[str] = None, script: Optional[Path] = None,
+                  strict: bool = True) -> tuple:
+    """(True, "") when nothing the run depends on is shown to have changed since it ended; else (False, the first
+    difference found). `strict` (the executor's reuse) also requires the run directory to be comparable whole;
+    without it (the loop's stop rule), what cannot be compared counts as unchanged. `script_text` is the script the
+    caller is about to run (the executor's); without it the file at `script` is read."""
     if not rec or rec.get("version") != RECORD_VERSION:
         return False, "no final run is recorded"
     root = Path(root).resolve()
@@ -235,40 +358,77 @@ def still_current(rec: Optional[dict], root, script_text: Optional[str] = None,
         script_text = script.read_text(errors="surrogateescape")
     if sha256_text(script_text) != rec.get("script_sha256"):
         return False, "the script changed after the run"
-    if codebase_hashes(script.parent, script) != (rec.get("codebase_sha256") or {}):
-        return False, "another script in codebase/ was added, removed or changed after the run"
+    now_code = codebase_hashes(script.parent, script)
+    then_code = rec.get("codebase_sha256") or {}
+    if "<incomplete>" in now_code or "<incomplete>" in then_code:
+        if strict:
+            return False, "codebase/ holds too many files to compare"
+    elif now_code != then_code:
+        diff = sorted(set(now_code) ^ set(then_code)) or sorted(k for k in now_code if now_code[k] != then_code[k])
+        return False, f"a file under codebase/ was added, removed or changed after the run ({diff[0]})"
     after = rec.get("walk_after") or {}
-    if after.get("truncated") or (rec.get("walk_before") or {}).get("truncated"):
-        return False, "the run directory was too large to compare whole"
     now = _am.snapshot_tree(root)
-    if now.truncated:
-        return False, "the run directory is too large to compare whole"
     then = {k: tuple(v) for k, v in (after.get("files") or {}).items()}
     if now.files != then:
         changed = sorted(set(now.files) ^ set(then)) or sorted(k for k in now.files if now.files[k] != then.get(k))
         return False, f"the run directory changed after the run ({', '.join(changed[:3])}" + \
             (" ..." if len(changed) > 3 else "") + ")"
+    sig_then = rec.get("skipped_signature") or {}
+    sig_now = tree_signature(root)
+    if sig_then.get("digest") and sig_now.get("digest") and sig_then["digest"] != sig_now["digest"] \
+            and sig_then.get("complete") and sig_now.get("complete"):
+        return False, "files the manifest walk does not list (hidden, tracker or cache directories, large " \
+                      "directories) changed after the run"
+    if strict:
+        whole = _walk_whole(rec.get("walk_before") or {}) or _walk_whole(after) or _walk_whole(walk_to_json(now))
+        if whole:
+            return False, f"the run directory cannot be compared whole ({whole})"
+        if not (sig_then.get("complete") and sig_now.get("complete")):
+            return False, "the run directory cannot be compared whole (" + \
+                str(sig_now.get("why") or sig_then.get("why") or "no digest") + ")"
+        if sig_then.get("digest") != sig_now.get("digest"):
+            return False, "files the manifest walk does not list changed after the run"
+        named = names_scratch(script.parent, script)
+        if named:
+            return False, f"{named} names a scratch directory, whose files are not compared"
     return True, ""
 
 
-def load(logs_dir, step_number) -> Optional[dict]:
+def load(logs_dir, step_number) -> tuple:
+    """(record, sha256 of the file's bytes) or (None, None)."""
     try:
-        return json.loads(record_path(logs_dir, step_number).read_text())
+        data = record_path(logs_dir, step_number).read_bytes()
+        return json.loads(data), hashlib.sha256(data).hexdigest()
     except (OSError, ValueError):
-        return None
+        return None, None
 
 
-def reusable(rec: Optional[dict], root, script_text: str, python: str) -> tuple:
-    """(True, "") when the executor may take `rec` as its run of `script_text`; else (False, why not)."""
+def reusable(rec: Optional[dict], root, script_text: str, python: str, offer: Optional[dict] = None,
+             record_digest: Optional[str] = None, env: Optional[str] = None) -> tuple:
+    """(True, "") when the executor may take `rec` as its run of `script_text`; else (False, why not). `offer` is
+    what the engine carried in graph state from the loop (`summary`); `record_digest` the hash of the record file as
+    read; `env` the digest of the environment the executor would give the script."""
     if not rec:
         return False, "no final run is recorded"
+    if offer is not None:
+        if not offer.get("record_sha256") or offer.get("record_sha256") != record_digest:
+            return False, "the record on disk is not the one the loop wrote"
+        for k in ("attempt", "script_sha256", "stdout_sha256", "stderr_sha256"):
+            if offer.get(k) != rec.get(k):
+                return False, f"the record on disk does not match the loop's ({k})"
+    for k in ("stdout", "stderr"):
+        p = rec.get(f"{k}_path")
+        if not p or sha256_file(p) is None or sha256_file(p) != rec.get(f"{k}_sha256"):
+            return False, f"the recorded {k} is missing or was changed"
     if rec.get("returncode") != 0 or rec.get("timed_out"):
         return False, f"the recorded run did not succeed (exit code {rec.get('returncode')})"
     if rec.get("script_changed_during_run"):
         return False, "the script changed while the recorded run was going on"
     if rec.get("argv_python") != python:
         return False, "the recorded run used another interpreter"
-    return still_current(rec, root, script_text=script_text)
+    if env is not None and rec.get("env_digest") != env:
+        return False, "the recorded run had another environment than the executor would give the script"
+    return still_current(rec, root, script_text=script_text, strict=True)
 
 
 def manifest_walks(rec: dict) -> tuple:
@@ -278,8 +438,9 @@ def manifest_walks(rec: dict) -> tuple:
 
 
 def summary(rec: Optional[dict]) -> Optional[dict]:
-    """The small part of a record that rides in graph state and in the loop's result."""
+    """The small part of a record that rides in graph state and in the loop's result, with the digests the
+    executor checks the files on disk against."""
     if not rec:
         return None
     return {k: rec.get(k) for k in ("step_number", "attempt", "by", "returncode", "timed_out", "wall_s",
-                                    "script_sha256", "ended")}
+                                    "script_sha256", "ended", "record_sha256", "stdout_sha256", "stderr_sha256")}

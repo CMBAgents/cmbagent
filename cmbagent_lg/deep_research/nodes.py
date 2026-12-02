@@ -361,8 +361,11 @@ def run_step(
         from cmbagent_lg.workflow import layer_on
 
         if layer_on(runtime.context):
+            from cmbagent_lg.workflow import run_timing
+
             _set_aside_loop_logs(state.get("work_dir"))
             _write_workflow_record(state.get("work_dir"), plan, runtime.context)
+            run_timing.claim(runtime.context, state.get("work_dir"))
 
     # Step banner — the interleaved [time]/[escalation] lines from the nested
     # sub-graph run otherwise blur step boundaries together.

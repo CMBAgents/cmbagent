@@ -72,8 +72,12 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 - **What is not guarded:**
   - On Linux, or inside another sandbox, there is no file-system sandbox: a command that builds an absolute path to
     a key file at run time can read it.
-  - The executor runs the step's script with the engine's full environment. When it takes the loop's final run
-    instead (see below), that run had the loop shell's environment: no secret variables, a scratch `HOME`.
+  - A loop step's script runs under the loop shell's policy in the executor too (`nodes._run_policy`): no secret
+    variables, the step's scratch `HOME`, the interpreter first on `PATH`, the credential sandbox on macOS. The loop
+    checked the script under that policy, so the executor's run is the same run, and the loop's final run can stand
+    for it. A script that needs a secret variable or the user's home fails in the loop, where the model sees it,
+    rather than passing there on a fallback and behaving otherwise in the executor. One-shot steps keep the
+    engine's environment.
   - Network access and process signals are not restricted.
   - For untrusted tasks, run the whole engine under a sandbox (sandbox-exec, bwrap or a container) that has no
     access to credentials.
@@ -99,18 +103,26 @@ where one edit fixes it, and a verified run must not be repeated.
 
 - **Stop rule.** A loop step is done only after its final run: `python codebase/step_N.py` from the run directory,
   with no arguments, to the end with exit code 0, and nothing changed since.
-  - The shell runs exactly that command as the executor does: the engine's interpreter, stdout and stderr apart,
-    the step's execution timeout unless the model asks for less.
+  - The shell runs exactly that command as the executor does: the engine's interpreter, the same environment
+    policy, stdout and stderr apart. It keeps the shell's default timeout unless the model asks for more; a run
+    stopped before the step's execution timeout does not count as the final run.
   - When the model replies without a tool call and that run is missing or out of date, the loop runs the script
-    itself and shows the model the output. The run is bounded by the remaining wall budget and the execution
-    timeout.
-  - After a failed run that is still current, the model is sent back with a note.
+    itself with the execution timeout and shows the model the output. It does not start the run when less wall
+    budget is left than an earlier run of this loop took.
+  - After a failed run that is still current, the model is sent back once with a note. The same reply again ends
+    the loop: it is the model's account of why the step cannot be done.
   - At most three such turns per loop (`_MAX_FINAL_RUN_TURNS`).
+  - The stop rule accepts the loop's own successful run when no change can be shown, even where the run directory
+    is too large to compare whole. Only the executor's reuse is refused then, so such a step is not run again and
+    again inside the loop.
 - **Record.** `logs/step_N_final_run.json` (`self_debug/final_run.py`) holds:
-  - the script's sha256 and those of the other top-level scripts of `codebase/`;
-  - the interpreter, exit code, timeout and wall time;
-  - the paths of stdout and stderr, kept whole beside the loop's shell outputs;
-  - the run directory as the manifest walk sees it before and after the run;
+  - the script's sha256 (line endings normalised) and those of every other file under `codebase/`, scratch
+    directories, bytecode and run logs excepted;
+  - the interpreter, a digest of the environment, exit code, timeout and wall time;
+  - stdout and stderr, kept whole beside the loop's shell outputs, with their sha256;
+  - the run directory as the manifest walk sees it before and after the run, and a digest of every file of the run
+    directory, which also covers what the walk skips (hidden files, tracker and cache directories, directories over
+    its per-directory limit);
   - the files the run wrote, with their sha256 (by size and time above 256 MB).
 
   Files the script reads are not recorded: telling them apart would need an audit hook in the interpreter, and the
@@ -118,10 +130,15 @@ where one edit fixes it, and a verified run must not be repeated.
 - **Reuse.** The executor takes the record as its run, and logs `REUSED the loop's final run`, when all of these
   hold:
   - `loop_trust_final_run` is on (the default);
-  - the run exited 0 without a timeout, with the engine's interpreter;
-  - the script it is given has the recorded hash, and no other top-level script of `codebase/` changed;
-  - the run directory is exactly as the run left it (size, mtime, ctime and inode of every file), and both walks
-    were complete.
+  - the record and its stream files carry the digests the loop returned to the engine in graph state (`logs/` is
+    writable by the model, so the files are never trusted alone);
+  - the run exited 0 without a timeout, with the engine's interpreter and the environment the executor would give
+    the script;
+  - the script it is given has the recorded hash, no file under `codebase/` changed, and no file there names the
+    scratch directory (whose files are not compared);
+  - the run directory is exactly as the run left it (size, mtime, ctime and inode of every file, the files the walk
+    skips included), and it could be compared whole: no walk cap hit, no directory over the per-directory limit, no
+    symlinked directory other than a top-level `data`.
 
   Otherwise it runs the script and logs why it did not reuse the record. `loop_trust_final_run=False` always runs
   it, and the loop's prompt then says so.
@@ -153,13 +170,30 @@ The transcript also recorded each compaction one call late: the record was writt
 which runs before the summarization middleware.
 
 **Fix** (`loop_engineer._compaction_middleware`, `compaction_sizes`):
-- Only the estimated conversation size triggers compaction, at 85 % of the room the window leaves it.
-- It keeps 30 % of the trigger verbatim and cuts the summary at 15 %, so a compaction ends near half the trigger.
-- It never runs on two calls in a row, unless the conversation would not fit the next call.
-- The summary call's tokens count in the token budget, and its time in the loop's model time.
-- Both reach `logs/timing.json` (`compactions`, `compaction_s`, `compaction_tokens` per loop).
-- The transcript records each compaction when it happens, with its size before and after.
-- A failed summary call leaves the conversation as it is, instead of replacing it with the error text.
+- **Size.** The larger of two numbers in the same units:
+  - the estimated conversation (3 characters a token);
+  - the reported prompt of the latest call made since the last compaction (`input_tokens`, without its output),
+    plus the estimate of what was added after it scaled by the ratio that call showed, less the system prompt.
+
+  Printed numbers can tokenize at 1-2 characters a token, and without the reported size such a conversation
+  overflowed the window under the estimated trigger. Usage reported before a compaction is never read again, which
+  is what keeps the re-firing away.
+- **Thresholds.** Compaction triggers at 85 % of the room the window leaves the conversation; the output limit is
+  the loop's setting or, when unset, the model's own.
+- **How far it shrinks.** It keeps 30 % of the trigger verbatim, divided by the observed ratio, and asks the summary
+  to stay under, and cuts it at, 15 %. Tool results in the kept part are cut to their head and tail when the kept
+  part is still over 1.25 times its share. One tool result is kept inline up to half of what compaction keeps, the
+  whole of it in a saved file, so a full-page output cannot fill the kept part. A compaction ends near half the
+  trigger.
+- **Spacing.** It never runs on two calls in a row, unless the conversation would not fit the next call.
+- **Failed summary.** A failed summary call is not retried for four calls. Below the window's limit the
+  conversation is kept as it is. At or above it, the oldest turns are dropped (calls kept with their results) with
+  a note naming the transcript, so the next call fits.
+- **Accounting.** The summary call's tokens count in the token budget, and its time (failed calls included) in the
+  loop's model time.
+  - Both reach `logs/timing.json` (`compactions`, `compactions_failed`, `compaction_s`, `compaction_tokens` per
+    loop).
+  - The transcript records each compaction, failure and drop when it happens, with the size before and after.
 
 **Half-budget reminder.** In three pilot cases the first 90-minute loop ended on its wall budget without any script.
 A loop that reaches half its wall time, tool calls or tokens without the step's script is now told once to write
@@ -179,8 +213,11 @@ over the run:
 - **Review rounds.** One entry per round, with its time.
 
 Model time counts every model call of the loop: compaction and the closing account included. Tool time is summed
-over calls, so parallel calls overlap. The router and the planner run before the run directory is known: their
-time reaches the file only when planning and execution run in one process. A default run writes no such file.
+over calls, so parallel calls overlap.
+
+The router and the planner run before the run directory is known. Their time is held under the run's context and
+written when that run starts executing, so it reaches the file only when planning and execution run in one process,
+and never another run's file. A default run writes no such file.
 
 ## Workflow types
 

@@ -8,8 +8,10 @@ Written only when the workflow layer is on (`workflow.layer_on`); a default run 
   calls' tokens), the time spent in tool calls (summed over calls; parallel calls overlap), and the time of the final
   runs the loop made itself.
 
-The router and the planner run before the run directory is known: their times are held in this process and written
-with the first phase that knows it, so they reach the file only when planning and execution run in one process.
+The router and the planner run before the run directory is known: their times are held in this process under the
+run's context (`PlanContext`, by identity or equality) and written when the deep-research run of that same context
+starts (`claim`), so they reach the file only when planning and execution run in one process, and never another
+run's file. A context that is never executed drops its entry when it is garbage-collected.
 
 Layout:
     {"updated": ..., "total_s": <sum of the phases>,
@@ -29,6 +31,7 @@ import json
 import os
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -47,7 +50,27 @@ NODE_PHASE = {
 _STEP_NODE = "run_step"          # the whole of one step: its wall time, not a phase of its own
 
 _LOCK = threading.Lock()
-_PENDING: list = []              # (phase, seconds) timed before the run directory was known
+_PENDING: list = []              # [weak reference to the run's context, {phase: [seconds, count]}], before the run
+                                 # directory is known
+
+
+def _pending_for(ctx, create: bool) -> Optional[dict]:
+    """The pending phases of `ctx`'s run (same object, else an equal context); dead entries are dropped."""
+    _PENDING[:] = [e for e in _PENDING if e[0]() is not None]
+    for ref, phases in _PENDING:
+        if ref() is ctx:
+            return phases
+    for ref, phases in _PENDING:
+        try:
+            if ref() == ctx:
+                return phases
+        except Exception:  # noqa: BLE001
+            continue
+    if not create:
+        return None
+    phases: dict = {}
+    _PENDING.append([weakref.ref(ctx), phases])
+    return phases
 
 
 def _on(ctx) -> bool:
@@ -93,9 +116,6 @@ def _update(work_dir, fn) -> None:
         rec.setdefault("phases", {})
         rec.setdefault("steps", {})
         rec.setdefault("review_rounds", [])
-        while _PENDING:
-            phase, s = _PENDING.pop(0)
-            _bump(rec["phases"], phase, s)
         fn(rec)
         rec["total_s"] = round(sum(v.get("s", 0.0) for v in rec["phases"].values()), 3)
         rec["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -115,7 +135,9 @@ def add(ctx, work_dir, phase: str, seconds: float, step: Optional[int] = None) -
     try:
         if not work_dir:
             with _LOCK:
-                _PENDING.append((phase, float(seconds)))
+                e = _pending_for(ctx, create=True).setdefault(phase, [0.0, 0])
+                e[0] += float(seconds)
+                e[1] += 1
             return
 
         def fn(rec):
@@ -125,6 +147,29 @@ def add(ctx, work_dir, phase: str, seconds: float, step: Optional[int] = None) -
 
         _update(work_dir, fn)
     except Exception:  # noqa: BLE001 - timing is a record, never a cause of failure
+        pass
+
+
+def claim(ctx, work_dir) -> None:
+    """Write the phases `ctx`'s run timed before its run directory was known (router, planning) into that run's
+    `logs/timing.json`, and forget them. Never raises."""
+    if not _on(ctx) or not work_dir:
+        return
+    try:
+        with _LOCK:
+            phases = _pending_for(ctx, create=False)
+            _PENDING[:] = [e for e in _PENDING if e[1] is not phases]
+        if not phases:
+            return
+
+        def fn(rec):
+            for phase, (sec, n) in phases.items():
+                e = rec["phases"].setdefault(phase, {"s": 0.0, "n": 0})
+                e["s"] = round(e["s"] + sec, 3)
+                e["n"] += n
+
+        _update(work_dir, fn)
+    except Exception:  # noqa: BLE001
         pass
 
 

@@ -7,11 +7,13 @@ is computed for the conversation alone (system prompt subtracted). A conversatio
 still reported more than the trigger on the next call, so compaction ran again on nearly every turn.
 
 Now compaction:
-- runs on the estimated conversation size only;
-- ends at about half the trigger;
+- runs on the estimated conversation size, or on the reported prompt of a call made since the last compaction
+  compared like with like, so an estimate that under-counts cannot overflow the window;
+- ends at about half the trigger, with one tool result kept inline up to half of what compaction keeps;
 - never runs on two calls in a row below the window's hard limit;
 - counts its time and tokens in the budgets, and is recorded when it happens;
-- a failed summary leaves the conversation as it is.
+- after a failed summary keeps the conversation, or, past the window's limit, drops the oldest turns, and does not
+  retry the summary on every call.
 A loop past half its budget without the step's script is reminded once to write and run it. No network.
 
     PYTHONPATH=. python -m pytest tests/test_loop_compaction.py
@@ -20,6 +22,7 @@ A loop past half its budget without the step's script is reminded once to write 
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -41,10 +44,17 @@ def _local_execution(monkeypatch):
 
 
 class Provider(Scripted):
-    """A scripted model that says it is an OpenAI-compatible one, as the loop's real models do, so the base
-    middleware's reported-usage check is live; its summaries report token usage."""
+    """A scripted model that says it is an OpenAI-compatible one, as the loop's real models do (so the base
+    middleware's reported-usage rule would be live), and reports usage as a server would: the system prompt's
+    tokens as the estimate, the conversation's at `factor` times it, plus 6000 output tokens. With `window`, a
+    prompt that does not leave `max_out` tokens free is refused, as a server answers a too-long request. Summaries
+    report `summary_usage` tokens, or fail."""
     summary_usage: int = 0
     fail_summary: bool = False
+    factor: float = 1.0
+    window: int = 0
+    max_out: int = 16000
+    prompts: list = []
 
     def _get_ls_params(self, stop=None, **kw):
         return {"ls_provider": "openai", "ls_model_name": "m", "ls_model_type": "chat"}
@@ -59,109 +69,159 @@ class Provider(Scripted):
             msg.usage_metadata = {"input_tokens": self.summary_usage, "output_tokens": 100,
                                   "total_tokens": self.summary_usage + 100}
             return ChatResult(generations=[ChatGeneration(message=msg)])
-        return super()._generate(messages, stop, run_manager, **kwargs)
+        system = [m for m in messages if m.type == "system"]
+        rest = [m for m in messages if m.type != "system"]
+        real = L.estimate_tokens(system) + int(self.factor * L.estimate_tokens(rest))
+        self.prompts.append(real)
+        if self.window and real + self.max_out > self.window:
+            raise ValueError(f"the prompt ({real} tokens) does not fit the context window ({self.window})")
+        res = super()._generate(messages, stop, run_manager, **kwargs)
+        msg = res.generations[0].message
+        msg.usage_metadata = {"input_tokens": real, "output_tokens": 6000, "total_tokens": real + 6000}
+        msg.response_metadata = {"model_provider": "openai", "finish_reason": "tool_calls" if msg.tool_calls
+                                 else "stop"}
+        return res
 
 
-def turn(i, chars, reported=36000):
-    """A tool call printing `chars` characters, reporting `reported` total tokens like a real call whose prompt
-    holds the system prompt and whose output holds its reasoning."""
-    m = AIMessage("", tool_calls=[{"name": "shell", "args": {"command": f"python -c \"print({i}, 'x' * {chars})\""},
-                                   "id": f"t{i}", "type": "tool_call"}])
-    m.usage_metadata = {"input_tokens": reported - 6000, "output_tokens": 6000, "total_tokens": reported}
-    m.response_metadata = {"model_provider": "openai", "finish_reason": "tool_calls"}
-    return m
+def turn(i, chars, parallel=1):
+    """One reply with `parallel` tool calls, each printing `chars` characters."""
+    calls = [{"name": "shell", "args": {"command": f"python -c \"print({i}{j}, 'x' * {chars})\""},
+              "id": f"t{i}_{j}", "type": "tool_call"} for j in range(parallel)]
+    return AIMessage("", tool_calls=calls)
 
 
-def run(tmp_path, monkeypatch, replies, model_cls=Provider, window=65536, system="SYSTEM " * 6000, **kw):
-    model = model_cls(replies=replies, seen=[])
+def run(tmp_path, monkeypatch, replies, model_cls=Provider, window=65536, system="SYSTEM " * 6000, model_kw=None,
+        **kw):
+    model = model_cls(replies=replies, seen=[], prompts=[], **(model_kw or {}))
     monkeypatch.setattr(L, "loop_model", lambda c, m: model)
     monkeypatch.setattr(L, "context_window", lambda c, model=None: window)
-    base = dict(main_task="t", engineer_mode="loop", engineer_loop_max_tool_calls=60, engineer_loop_max_wall_s=600)
+    base = dict(main_task="t", engineer_mode="loop", engineer_loop_max_tool_calls=200, engineer_loop_max_wall_s=600)
     base.update(kw)
     res = L.run_loop(PlanContext(**base), system, tmp_path, 1, 1)
     events = [json.loads(x) for x in (tmp_path / "logs" / "step_1_loop_attempt_1.jsonl").read_text().splitlines()]
     return res, model, events
 
 
-def test_reported_usage_above_the_trigger_no_longer_refires_compaction(tmp_path, monkeypatch):
-    """20 turns of ~2k tokens each under a ~29k trigger; every call reports 36k (14k system prompt, 6k output).
-    The base middleware's reported-usage rule compacted on 15 of 22 calls; the conversation itself reaches the
-    trigger once."""
-    replies = [turn(i, 6000) for i in range(20)] + [AIMessage("done")] * 2
-    res, model, events = run(tmp_path, monkeypatch, replies)
-    start = events[0]
-    assert start["compaction_trigger"] < 36000
-    assert res["compactions"] <= 1 and model.summaries == res["compactions"]
+def comps(events, action=None):
+    return [e for e in events if e["kind"] == "compaction" and (action is None or e.get("action") == action)]
 
 
-def test_a_compaction_ends_at_about_half_the_trigger_and_is_recorded_when_it_happens(tmp_path, monkeypatch):
-    replies = [turn(i, 12000) for i in range(16)] + [AIMessage("done")] * 2
+def test_reported_usage_no_longer_refires_compaction(tmp_path, monkeypatch):
+    """20 turns of ~2k tokens under a ~29k trigger with a 14k system prompt; every call reports its prompt (system
+    prompt included) and 6000 output tokens. Comparing that total with the conversation-only trigger compacted on 15
+    of 22 calls; the conversation itself reaches the trigger about once."""
+    replies = [turn(i, 6000) for i in range(20)] + [AIMessage("done"), AIMessage("done")]
     res, model, events = run(tmp_path, monkeypatch, replies)
-    comps = [e for e in events if e["kind"] == "compaction"]
-    assert comps and len(comps) == res["compactions"] <= 4
-    for c in comps:
-        assert c["tokens_before"] >= c["trigger"] and c["tokens_after"] <= 0.5 * c["trigger"], c
-    # recorded at the call it precedes, not one call later
-    model_calls = [i for i, e in enumerate(events) if e["kind"] == "model"]
-    first = events.index(comps[0])
-    assert sum(1 for i in model_calls if i < first) == comps[0]["at_model_call"] - 1
+    assert events[0]["compaction_trigger"] < 36000
+    assert res["compactions"] <= 1 and model.summaries == res["compactions"] and res["stop"] == "done"
+
+
+def test_an_estimate_that_undercounts_does_not_overflow_the_window(tmp_path, monkeypatch):
+    """Printed numbers: the server counts 2.5 times the estimate. Under the estimate alone the conversation stays
+    below the trigger while the prompt overflows the window and the call is refused; the reported prompt size
+    (like with like: input tokens against the window less the output limit) compacts in time, without re-firing."""
+    replies = [turn(i, 6000) for i in range(24)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies, model_kw={"factor": 2.5, "window": 65536})
+    assert res["stop"] == "done" and res["error"] is None
+    assert max(model.prompts) + 16000 <= 65536
+    at = [e["at_model_call"] for e in comps(events, "summarised")]
+    assert 1 <= len(at) <= 8 and all(b - a >= 2 for a, b in zip(at, at[1:])), at
+    assert res["token_ratio"] >= 2.0
+
+
+def test_full_page_outputs_do_not_compact_every_call(tmp_path, monkeypatch):
+    """Every turn returns a full 60 KB output: one tool result is cut inline to half of what compaction keeps (the
+    whole of it in a saved file), so a compaction ends near half the trigger and they stay spaced."""
+    replies = [turn(i, 60000) for i in range(20)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies)
+    c = comps(events, "summarised")
+    calls = res["model_calls"]
+    assert c and len(c) <= calls // 3, (len(c), calls)
+    for e in c:
+        assert e["tokens_after"] <= 0.6 * e["trigger"], e
+    tool_texts = [str(m.content) for m in model.seen[-1] if m.type == "tool"]
+    keep = events[0]["keep"]
+    assert all(L.estimate_tokens([t]) <= keep // 2 + 200 for t in tool_texts)
+    assert any("full output saved to" in t for t in tool_texts)
 
 
 def test_compaction_never_runs_on_consecutive_calls(tmp_path, monkeypatch):
-    """Every turn adds more than the trigger: compaction would be due on every call, and runs on every other."""
-    replies = [turn(i, 30000, reported=20000) for i in range(10)] + [AIMessage("done")] * 2
+    """Six parallel results a turn add more than the trigger leaves after a compaction: compaction would be due on
+    every call and runs on every other."""
+    replies = [turn(i, 4000, parallel=6) for i in range(12)] + [AIMessage("done"), AIMessage("done")]
     res, model, events = run(tmp_path, monkeypatch, replies, system="S", engineer_loop_compact_at_tokens=8000)
-    at = [e["at_model_call"] for e in events if e["kind"] == "compaction"]
+    at = [e["at_model_call"] for e in comps(events, "summarised")]
     assert len(at) >= 3 and res["compactions_deferred"] >= 2
     assert all(b - a >= 2 for a, b in zip(at, at[1:])), at
 
 
-def test_past_the_hard_limit_a_second_compaction_is_allowed(tmp_path, monkeypatch):
-    """The window rule wins over the spacing rule: a conversation that would not fit the next call is compacted."""
-    sizes = L.compaction_sizes(16000, 4000, 1, 90000)
-    assert sizes["trigger"] < sizes["hard"]
-    replies = [turn(i, 40000, reported=1000) for i in range(6)] + [AIMessage("done")] * 2
-    res, _, events = run(tmp_path, monkeypatch, replies, window=16000, system="S",
-                         engineer_loop_max_output_tokens=4000)
-    at = [e["at_model_call"] for e in events if e["kind"] == "compaction"]
-    assert any(b - a == 1 for a, b in zip(at, at[1:])) and \
-        all(e["tokens_before"] >= sizes["hard"] for e in events if e["kind"] == "compaction" and
-            e["at_model_call"] - 1 in at)
+def test_a_failed_summary_past_the_hard_limit_drops_the_oldest_turns(tmp_path, monkeypatch):
+    """The summary call fails every time while the prompt grows past what the window takes: the loop drops the
+    oldest turns (calls kept with their results) so the next call fits, retries the summary only every few calls,
+    and accounts for the failures."""
+    class Broken(Provider):
+        fail_summary: bool = True
+
+    replies = [turn(i, 12000, parallel=2) for i in range(16)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies, model_cls=Broken, window=40000, system="S",
+                             model_kw={"window": 40000})
+    assert res["stop"] == "done" and res["error"] is None
+    assert res["history_dropped"] >= 1 and comps(events, "oldest turns dropped")
+    assert model.summaries == res["compactions_failed"] <= res["model_calls"] // 2
+    assert res["compaction_s"] >= 0 and res["compactions"] == 0
+    last = model.seen[-1]
+    assert any("could not be summarised" in " ".join(str(m.content).split()) for m in last)
+    ids = {c["id"] for m in last if m.type == "ai" for c in m.tool_calls}
+    assert all(m.tool_call_id in ids for m in last if m.type == "tool")
+
+
+def test_a_failed_summary_below_the_hard_limit_keeps_the_conversation(tmp_path, monkeypatch):
+    class Broken(Provider):
+        fail_summary: bool = True
+
+    replies = [turn(i, 12000) for i in range(8)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies, model_cls=Broken)
+    errs = comps(events)
+    assert errs and all(e["action"] == "conversation kept" for e in errs) and res["compactions"] == 0
+    assert not any("summary of the conversation" in str(m.content) for m in model.seen[-1])
 
 
 def test_compaction_time_and_tokens_count_in_the_budget_and_the_record(tmp_path, monkeypatch):
     class Costly(Provider):
         summary_usage: int = 5000
 
-    replies = [turn(i, 12000, reported=1000) for i in range(8)] + [AIMessage("done")] * 2
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if "will be replaced by your summary" in " ".join(" ".join(str(m.content) for m in messages).split()):
+                time.sleep(0.2)
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    replies = [turn(i, 12000) for i in range(10)] + [AIMessage("done"), AIMessage("done")]
     res, model, events = run(tmp_path, monkeypatch, replies, model_cls=Costly)
     assert res["compactions"] >= 1 and res["compaction_tokens"] == 5100 * res["compactions"]
-    assert res["tokens"] >= res["compaction_tokens"] and res["compaction_s"] >= 0
+    assert res["compaction_s"] >= 0.2 * res["compactions"] and res["model_s"] >= res["compaction_s"]
+    assert len(model.prompts) == res["model_calls"]
+    assert res["tokens"] == res["compaction_tokens"] + sum(p + 6000 for p in model.prompts)
     from cmbagent_lg.workflow import run_timing as T
 
     T.loop_done(PlanContext(main_task="t", engineer_mode="loop"), str(tmp_path), 1, 1, res)
     loop = json.loads((tmp_path / "logs" / "timing.json").read_text())["steps"]["1"]["loops"][0]
     assert loop["compactions"] == res["compactions"] and loop["compaction_tokens"] == res["compaction_tokens"]
+    assert loop["compaction_s"] == res["compaction_s"] > 0
 
 
 def test_the_summary_tokens_can_end_the_loop_on_its_token_budget(tmp_path, monkeypatch):
     class Costly(Provider):
-        summary_usage: int = 50000
+        summary_usage: int = 500000
 
-    replies = [turn(i, 12000, reported=1000) for i in range(12)] + [AIMessage("account")] * 3
-    res, _, _ = run(tmp_path, monkeypatch, replies, model_cls=Costly, engineer_loop_max_tokens=60000)
+    replies = [turn(i, 12000) for i in range(12)] + [AIMessage("account"), AIMessage("account"), AIMessage("account")]
+    res, _, _ = run(tmp_path, monkeypatch, replies, model_cls=Costly, engineer_loop_max_tokens=600000)
     assert res["stop"] == "token budget" and res["compactions"] >= 1
 
 
-def test_a_failed_summary_leaves_the_conversation(tmp_path, monkeypatch):
-    class Broken(Provider):
-        fail_summary: bool = True
+def test_the_summary_is_told_its_size_limit():
+    from cmbagent_lg.self_debug.prompts import LOOP_ENGINEER_YAML as Y
 
-    replies = [turn(i, 12000, reported=1000) for i in range(8)] + [AIMessage("done")] * 2
-    res, model, events = run(tmp_path, monkeypatch, replies, model_cls=Broken)
-    errs = [e for e in events if e["kind"] == "compaction"]
-    assert errs and all("summary server down" in e["error"] for e in errs) and res["compactions"] == 0
-    assert not any("summary of the conversation" in str(m.content) for m in model.seen[-1])
+    assert "{max_words}" in Y["summary_prompt"] and "{messages}" in Y["summary_prompt"]
 
 
 def test_compaction_sizes():
@@ -172,11 +232,20 @@ def test_compaction_sizes():
     assert big["trigger"] == 80000 and big["keep"] == 12000
 
 
+def test_the_hard_limit_uses_the_models_own_output_limit(tmp_path, monkeypatch):
+    class WithLimit(Provider):
+        max_tokens: int = 30000
+
+    _, _, events = run(tmp_path, monkeypatch, [AIMessage("done"), AIMessage("done")], model_cls=WithLimit,
+                       system="S", engineer_loop_max_output_tokens=None)
+    assert events[0]["compaction_hard"] == L.compaction_sizes(65536, 30000, events[0]["system_tokens"], 90000)["hard"]
+
+
 # ── half-budget reminder ─────────────────────────────────────────────────
 
 
 def test_a_loop_without_a_script_at_half_its_budget_is_reminded_once(tmp_path, monkeypatch):
-    replies = [turn(i, 10, reported=100) for i in range(8)] + [AIMessage("done")] * 3
+    replies = [turn(i, 10) for i in range(8)] + [AIMessage("done"), AIMessage("done"), AIMessage("done")]
     res, model, events = run(tmp_path, monkeypatch, replies, engineer_loop_max_tool_calls=10, system="S")
     reminders = [e for e in events if e["kind"] == "reminder"]
     assert len(reminders) == 1
@@ -188,7 +257,7 @@ def test_no_reminder_when_the_script_exists(tmp_path, monkeypatch):
     from test_loop_engineer import call
 
     replies = [call("write", path="codebase/step_1.py", content="print('r')\n")] + \
-        [turn(i, 10, reported=100) for i in range(7)] + [call("shell", command="python codebase/step_1.py"),
+        [turn(i, 10) for i in range(7)] + [call("shell", command="python codebase/step_1.py"),
                                                           AIMessage("done")]
     res, _, events = run(tmp_path, monkeypatch, replies, engineer_loop_max_tool_calls=10, system="S")
     assert not [e for e in events if e["kind"] == "reminder"] and res["final_run_ok"]

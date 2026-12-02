@@ -161,6 +161,11 @@ half_budget_no_script: |
     what you have established, run it with `python {script_path}`, and refine it afterwards: a step whose budget
     ends without the script delivers nothing.
 
+dropped_history: |
+    The {n} oldest messages of this session were dropped to fit the context window (they could not be summarised).
+    Every tool call and its output is in {transcript}; the files on disk are as you left them. Read what you need
+    again rather than relying on memory.
+
 repeated_call: |
     This is the third identical `{tool}` call in a row; it was not run, and its result would not change. Do
     something different: use the result you already have, or write the step's script if it is not written yet.
@@ -211,6 +216,8 @@ summary_prompt: |
     ## Important context
     - [facts the next agent cannot continue without and cannot easily find again: signatures, conventions and
       units established, values read from installed sources, numbers printed by checks, error messages still open]
+
+    Keep the whole summary under {max_words} words.
 
     Rules: terse single-line bullets; preserve exact file paths, names, commands, error strings and numbers; do not
     mention the summary or that the conversation was shortened; do not continue the task or call tools; return only
