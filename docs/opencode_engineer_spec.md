@@ -2,8 +2,9 @@
 
 Source: opencode (MIT licence, Copyright (c) 2025 opencode), github.com/sst/opencode at commit 5bd404bb, the build the
 data benchmark ran (`opencode run --standalone --auto`, Code Mode on, no project instructions, no MCP, no plugins).
-Paths below are relative to `packages/core/src/` of that tree. The traces cited are the eight laptop runs of the b_y
-sub-task (`~/oc-runs/b12-3/t1_by__*`, six DeepSeek v4.1 flash, two Kimi K3.1 Pro).
+Paths below are relative to `packages/core/src/` of that tree. The traces cited are eight laptop runs of one
+benchmark sub-task (a numerical computation of four values from a library's output and two published fits; six
+DeepSeek v4.1 flash, two Kimi K3.1 Pro).
 
 ## Ingredients
 
@@ -38,7 +39,7 @@ sub-task (`~/oc-runs/b12-3/t1_by__*`, six DeepSeek v4.1 flash, two Kimi K3.1 Pro
 The pattern of a passing DeepSeek run (r4): read the task; check versions; list the installed package, read the part
 of its source holding the published table (`grep -n ... -A 120`); probe the parameter object's attributes; call the
 library, read the `TypeError`, print `inspect.signature` and `inspect.getsource` of the function, call again (five such
-round trips, each a few seconds); write `compute_by.py` once (8 KB) and run it in the same `execute`; compare against
+round trips, each a few seconds); write the script once (8 KB) and run it in the same `execute`; compare against
 the installed package's own implementation; fix the integrand with one `edit`; rerun. Each error costs one model call
 of a few hundred tokens and seconds of compute. In cmbagent's one-shot engineer the same errors each cost a whole
 script (600-1500 lines, some cut at the output limit), an evaluator call and one of six attempts.
@@ -48,7 +49,7 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
 | Ingredient | Verdict | Why |
 |---|---|---|
 | Tool loop with immediate feedback | mattered | Every passing run made 25-60 calls, most of them short probes; API errors were fixed in one call each. |
-| Shell with library-source reading | mattered | Every run that answered read the published coefficients from the installed source (RESULTS.md); 12-24 introspection calls per DeepSeek run. The one-shot engineer recalled them (wrong) or left them at zero. |
+| Shell with library-source reading | mattered | Every run that answered read the published coefficients from the installed source; 12-24 introspection calls per DeepSeek run. The one-shot engineer recalled them (wrong) or left them at zero. |
 | Edit instead of rewrite | minor | DeepSeek used `edit` 0-3 times; it rewrote whole probe scripts through the shell. The gain is the size of each iteration, not the edit tool. |
 | System prompt | small | The baseline prompt says nothing about verification or sources; the behaviour came from the model and the loop. Kimi's wrong answers were confident and unverified, which a stronger prompt and an independent review address (`bench/review_phase.py`). |
 | Code Mode (`execute`) | not needed | 0-9 of 19-60 calls combined two inner tools (write then run); plain parallel tool calls give the same. |

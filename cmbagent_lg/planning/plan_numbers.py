@@ -53,7 +53,12 @@ def unsourced_numbers(step, source_text: str) -> list:
 
 def annotate_plan(plan, ctx):
     """`plan` with the unverified-numbers bullet added to each step that has `MIN_UNSOURCED` or more numbers the task
-    does not state (unchanged steps otherwise; a step that already carries the bullet is left alone)."""
+    does not state (unchanged steps otherwise; a step that already carries the bullet is left alone). `plan` itself
+    when the workflow layer is off."""
+    from cmbagent_lg.workflow import layer_on
+
+    if not layer_on(ctx):
+        return plan
     source = (getattr(ctx, "main_task", "") or "") + "\n" + (getattr(ctx, "planner_append_instructions", "") or "")
     steps, changed = [], False
     for s in plan.sub_tasks:

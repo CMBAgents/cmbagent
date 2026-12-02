@@ -9,6 +9,7 @@ engineer node handing the loop's script to `format_engineer` unchanged. No netwo
 """
 
 import json
+from types import SimpleNamespace
 import os
 import sys
 import time
@@ -30,6 +31,12 @@ def box(tmp_path, **kw):
     args = dict(shell_timeout=20, shell_timeout_max=30)
     args.update(kw)
     return L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", **args)
+
+
+@pytest.fixture(autouse=True)
+def _local_execution(monkeypatch):
+    """Another test module sets the remote-executor variable at import; these tests run the loop locally."""
+    monkeypatch.delenv("CMBAGENT_LG_REMOTE_EXECUTOR", raising=False)
 
 
 # ── truncation ───────────────────────────────────────────────────────────
@@ -500,3 +507,124 @@ def test_a_model_stuck_on_one_call_is_stopped(tmp_path, monkeypatch):
     res, _ = run(tmp_path, monkeypatch, replies)
     assert res["stop"] == "repeated-call budget"
     assert res["tool_calls"] == 2 + L._MAX_REPEAT_REFUSALS
+
+
+# ── review fixes: remote executor, secrets, results, budgets, bounds ─────
+
+
+def test_loop_mode_is_refused_under_the_remote_executor(tmp_path, monkeypatch):
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import nodes
+    monkeypatch.setenv("CMBAGENT_LG_REMOTE_EXECUTOR", "10.0.0.5:8790")
+    monkeypatch.setattr(L, "run_loop", lambda *a, **k: (_ for _ in ()).throw(AssertionError("loop ran")))
+    monkeypatch.setattr(nodes, "_proposer", lambda c: SimpleNamespace(
+        invoke=lambda *a, **k: AIMessage("**Python Code:**\n```python\nprint(1)\n```")))
+    step = Step(sub_task="Compute", sub_task_agent="engineer", bullet_points=["b"])
+    eng = nodes.engineer.__wrapped__ if hasattr(nodes.engineer, "__wrapped__") else nodes.engineer
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}, SimpleNamespace(context=ctx()))
+    assert "loop_engineer_code" not in out and "print(1)" in out["raw_engineer"]
+
+
+@pytest.fixture
+def secrets_home(tmp_path, monkeypatch):
+    """A home with key material and a registry naming a key file; the secrets are read afresh."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_test").write_text("PRIVATE KEY MATERIAL")
+    keyf = home / "keys" / "server.key"
+    keyf.parent.mkdir()
+    keyf.write_text("sk-TESTSECRET-123456789")
+    reg = home / "reg.json"
+    reg.write_text(json.dumps({"m": {"base_url": "http://127.0.0.1:1/v1", "key_file": str(keyf)}}))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LLM_ENDPOINTS", str(reg))
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    monkeypatch.setenv("SOME_API_TOKEN", "tok-ABCDEFGH12345")
+    monkeypatch.setattr(L._Secrets, "_inst", None)
+    yield home, keyf
+    L._Secrets._inst = None
+
+
+def test_key_material_is_neither_readable_nor_named_nor_leaked(tmp_path, secrets_home):
+    home, keyf = secrets_home
+    b = box(tmp_path / "run")
+    (tmp_path / "run").mkdir()
+    assert "credentials" in b.read(str(home / ".ssh" / "id_test"))
+    assert "credentials" in b.read(str(keyf)) and "sk-TESTSECRET" not in b.grep("sk-", str(home / "keys"))
+    assert "credentials" in b.grep("sk-", str(keyf))
+    assert "credentials" in b.shell(f"cat {keyf}") and "credentials" in b.shell("cat ~/.ssh/id_test")
+    assert "credentials" in b.shell("cat $HOME/reg.json") and "credentials" in b.shell("cat ./.env")
+    env = b.shell("env")
+    assert "LLM_ENDPOINTS" not in env and "SSH_AUTH_SOCK" not in env and "tok-ABCDEFGH12345" not in env
+    tools = {t.name: t for t in L.make_tools(b, L._Transcript(tmp_path / "t.jsonl"), _notes())}
+    out = tools["shell"].invoke({"command": "echo sk-TESTSECRET-123456789"})
+    assert "sk-TESTSECRET" not in out and "[redacted]" in out
+    assert "sk-TESTSECRET" not in (tmp_path / "t.jsonl").read_text()
+
+
+def test_a_code_block_in_the_final_reply_never_becomes_the_script():
+    explanation, code = L.engineer_result({"final_text": "The core is:\n```python\nimport x\n```", "stop": "done",
+                                           "script_path": "codebase/step_1.py"}, None)
+    assert code.startswith('if __name__ == "__main__":') and "import x" not in code
+    compile(code, "stub", "exec")
+    assert "import x" in explanation
+
+
+def test_the_step_budget_across_attempts_ends_the_step(tmp_path, monkeypatch):
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import nodes
+    monkeypatch.setattr(L, "run_loop", lambda *a, **k: (_ for _ in ()).throw(AssertionError("loop ran")))
+    step = Step(sub_task="Compute", sub_task_agent="engineer", bullet_points=["b"])
+    eng = nodes.engineer.__wrapped__ if hasattr(nodes.engineer, "__wrapped__") else nodes.engineer
+    c = ctx(engineer_loop_max_wall_s=100)
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 2, "loop_wall_used": 290.0},
+              SimpleNamespace(context=c))
+    assert out["engineer_model_failed"] and not out["current_step_verdict"].fulfilled
+    assert nodes.route_after_engineer(out, None) == "__end__"
+
+
+def test_the_loop_records_what_each_attempt_used(tmp_path, monkeypatch):
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import nodes
+    monkeypatch.setattr(L, "run_loop", lambda *a, **k: {"final_text": "x", "stop": "done", "wall_s": 12.5,
+                                                        "tokens": 1000, "script_path": "codebase/step_1.py"})
+    step = Step(sub_task="Compute", sub_task_agent="engineer", bullet_points=["b"])
+    eng = nodes.engineer.__wrapped__ if hasattr(nodes.engineer, "__wrapped__") else nodes.engineer
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0, "loop_wall_used": 10.0},
+              SimpleNamespace(context=ctx()))
+    assert out["loop_wall_used"] == 22.5 and out["loop_tokens_used"] == 1000
+
+
+def test_a_poll_whose_output_changes_is_not_a_repeat(tmp_path):
+    b = box(tmp_path)
+    tools = {t.name: t for t in L.make_tools(b, L._Transcript(None), _notes())}
+    (tmp_path / "n").write_text("0")
+    for i in range(4):
+        out = tools["shell"].invoke({"command": "cat n; echo $(( $(cat n) + 1 )) > n"})
+        assert "identical" not in out
+    assert b.refusals == 0
+
+
+def test_special_and_huge_files_are_bounded(tmp_path, monkeypatch):
+    b = box(tmp_path)
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    assert "not a regular file" in b.read("pipe")
+    monkeypatch.setattr(L, "_MAX_READ_FILE", 1000)
+    (tmp_path / "big.txt").write_text("".join(f"{i}\n" for i in range(5000)))
+    out = b.read("big.txt", limit=2000)
+    assert "only its first 1000 were read" in b.read("big.txt", offset=1, limit=2000) or "1000" in out
+
+
+def test_an_output_limit_stop_of_any_provider_is_continued(tmp_path, monkeypatch):
+    cut = AIMessage("half", response_metadata={"stop_reason": "max_tokens"})
+    res, model = run(tmp_path, monkeypatch, [cut, AIMessage("ok"), AIMessage("ok")])
+    assert any("output token limit" in str(m.content) for m in model.seen[-1])
+
+
+def test_a_new_loop_starts_its_transcript_afresh(tmp_path):
+    p = tmp_path / "t.jsonl"
+    p.write_text('{"kind": "old"}\n')
+    t = L._Transcript(p)
+    t.add(kind="start")
+    assert '"old"' not in p.read_text()

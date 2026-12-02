@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -103,7 +104,9 @@ def collect(work_dir, ctx) -> dict:
     extra = (getattr(ctx, "planner_append_instructions", "") or "").strip()
     if extra:
         task += "\n\n----- INSTRUCTIONS GIVEN WITH THE TASK -----\n" + extra
-    b = {"task": task, "code": [], "outputs": [], "reports": [], "delivered": [], "other": [], "work_dir": wd}
+    delivered = delivered_files(wd)
+    b = {"task": task, "code": [], "outputs": [], "reports": [], "other": [], "work_dir": wd,
+         "delivered": [{"path": k, "text": v} for k, v in delivered.items()]}
     seen = set()
     for root, dirs, files in os.walk(wd):
         rel_root = Path(root).relative_to(wd)
@@ -127,10 +130,8 @@ def collect(work_dir, ctx) -> dict:
                 b["code"].append({"path": rel, "text": text, "mtime": p.stat().st_mtime})
             elif top == "reports" or (top == "logs" and f.endswith("_report.md")):
                 b["reports"].append({"path": rel, "text": _read(p, 60_000), "mtime": p.stat().st_mtime})
-            elif top in _ENGINE_DIRS:
+            elif top in _ENGINE_DIRS or rel in delivered:
                 continue
-            elif not rel_root.parts and f.endswith((".json", ".md", ".txt", ".csv")) and size <= 60_000:
-                b["delivered"].append({"path": rel, "text": _read(p, 60_000)})
             elif f.endswith(_TEXT_OUT) and size <= 20_000:
                 b["outputs"].append({"path": rel, "text": _read(p, 20_000), "mtime": p.stat().st_mtime})
             else:
@@ -151,17 +152,26 @@ def render_followup(previous: Optional[dict]) -> str:
                                                    before=before or "(no delivered file was recorded)")
 
 
+_DELIVERED_EXT = (".json", ".md", ".txt", ".csv")
+_DELIVERED_MAX_FILES = 40
+
+
 def delivered_files(work_dir) -> dict:
-    """{path: text} of the delivered files a review reads (the small top-level files of the run directory)."""
-    return {d["path"]: d["text"] for d in collect_delivered(Path(work_dir))}
-
-
-def collect_delivered(wd: Path) -> list:
-    out = []
-    for p in sorted(wd.iterdir()) if wd.is_dir() else []:
-        if p.is_file() and not p.is_symlink() and p.suffix in (".json", ".md", ".txt", ".csv") \
-                and p.stat().st_size <= 60_000:
-            out.append({"path": p.name, "text": _read(p, 60_000)})
+    """{relative path: text} of the delivered files a review reads: the small text files at the top of the run
+    directory and in `data/` (where callers such as a paper pipeline put every output), at most
+    `_DELIVERED_MAX_FILES`, newest first within `data/`."""
+    wd = Path(work_dir)
+    out: dict = {}
+    for base, limit in ((wd, 60_000), (wd / "data", 20_000)):
+        if not base.is_dir():
+            continue
+        files = [p for p in base.iterdir() if p.is_file() and not p.is_symlink() and p.suffix in _DELIVERED_EXT
+                 and p.stat().st_size <= limit]
+        files.sort(key=lambda p: (base != wd, -p.stat().st_mtime))
+        for p in files:
+            if len(out) >= _DELIVERED_MAX_FILES:
+                break
+            out[str(p.relative_to(wd))] = _read(p, limit)
     return out
 
 
@@ -242,22 +252,27 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
     call (one more call when the reply has no JSON), parse."""
     from langchain_core.messages import HumanMessage
 
-    from cmbagent_lg.llms import chat_model, invoke_with_transient_retry, model_failure_types
-    from cmbagent_lg.self_debug.loop_engineer import context_window
+    from cmbagent_lg.llms import chat_model, invoke_with_transient_retry
+    from cmbagent_lg.self_debug.loop_engineer import context_window, redact
 
     model_name = model_name or getattr(ctx, "review_model", None) or ctx.engineer_model
-    budget = BUDGET["large"] if context_window(ctx, model_name) >= 150_000 else BUDGET["small"]
-    prompt = render(collect(work_dir, ctx), budget, previous=previous)
-    rec = {"model": model_name, "prompt_chars": len(prompt)}
+    rec = {"model": model_name}
     t0 = time.time()
     parsed, text = None, ""
+    try:
+        budget = BUDGET["large"] if context_window(ctx, model_name) >= 150_000 else BUDGET["small"]
+        prompt = redact(render(collect(work_dir, ctx), budget, previous=previous))
+        rec["prompt_chars"] = len(prompt)
+    except Exception as e:  # noqa: BLE001 - a review that cannot be prepared is skipped, never fatal
+        rec.update(error=f"{type(e).__name__}: {str(e)[:300]}", findings=[], verdict=None)
+        return rec
     for attempt in (1, 2):
         try:
             msg = invoke_with_transient_retry(
                 lambda: chat_model(model_name, "critic").invoke([HumanMessage(prompt)],
                                                                 config={"tags": ["independent_review"]}),
                 label=f"independent review attempt {attempt}")
-        except model_failure_types() as e:
+        except Exception as e:  # noqa: BLE001 - any model error (context too long, rate limit, ...): no review
             rec.update(error=f"{type(e).__name__}: {str(e)[:300]}", findings=[], verdict=None)
             return rec
         text = msg.text or ""
@@ -278,7 +293,9 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
 def _due(state, ctx) -> Optional[int]:
     """The 1-based index of the step to review now, or None: the step just run was fulfilled, is an engineer step,
     no engineer step follows it, and reviews remain."""
-    if not getattr(ctx, "final_review", True) or not state.get("work_dir"):
+    from cmbagent_lg.workflow import review_on
+
+    if not review_on(ctx) or not state.get("work_dir"):
         return None
     outcomes = state.get("step_outcomes") or []
     if not outcomes or not outcomes[-1].get("fulfilled"):
@@ -289,20 +306,101 @@ def _due(state, ctx) -> Optional[int]:
         return None
     if any(s.sub_task_agent == "engineer" for s in plan.sub_tasks[n:]):
         return None
-    if state.get("review_rounds_done", 0) >= int(getattr(ctx, "review_rounds", 2)):
+    if rounds_done(state) >= int(getattr(ctx, "review_rounds", 2)):
         return None
     return n
 
 
+def rounds_done(state) -> int:
+    """Reviews done: the state's count, or, after a resume that lost it, the review steps the plan holds."""
+    in_plan = sum(1 for s in state["plan"].sub_tasks if getattr(s, "kind", None) == "review")
+    return max(int(state.get("review_rounds_done", 0) or 0), in_plan)
+
+
+_BACKUP_MAX_BYTES = 200 * 1024 * 1024
+
+
+def _backup_outputs(work_dir, k: int) -> dict:
+    """Copy the outputs a review step may change (top-level files, `data/`, the step scripts) to
+    `logs/pre_review_K/`, so they can be put back if the step fails. {"files": n} or {"skipped": why}."""
+    wd = Path(work_dir)
+    files = [p for p in wd.iterdir() if p.is_file() and not p.is_symlink()] if wd.is_dir() else []
+    files += [p for p in (wd / "data").rglob("*") if p.is_file() and not p.is_symlink()] if (wd / "data").is_dir() else []
+    files += [p for p in (wd / "codebase").glob("step_*.py") if not _SKIP_CODE.search(p.name)] \
+        if (wd / "codebase").is_dir() else []
+    total = sum(p.stat().st_size for p in files)
+    if total > _BACKUP_MAX_BYTES:
+        return {"skipped": f"{total} bytes, more than {_BACKUP_MAX_BYTES}"}
+    dest = wd / "logs" / f"pre_review_{k}"
+    for p in files:
+        target = dest / p.relative_to(wd)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, target)
+    return {"files": len(files)}
+
+
+def _restore_outputs(work_dir, k: int) -> int:
+    """Put back the files `_backup_outputs` copied before review step K; the number restored."""
+    wd = Path(work_dir)
+    src = wd / "logs" / f"pre_review_{k}"
+    n = 0
+    for p in src.rglob("*") if src.is_dir() else []:
+        if p.is_file():
+            target = wd / p.relative_to(src)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, target)
+            n += 1
+    return n
+
+
+def _after_failed_review_step(state, ctx):
+    """The step that checked a review's findings failed: put back the outputs from before it, record the failure on
+    its outcome, count it as done (the run's own plan had completed), and stop reviewing."""
+    from cmbagent_lg.deep_research.nodes import _checkpoint
+
+    k = rounds_done(state)
+    restored = _restore_outputs(state["work_dir"], k)
+    outcomes = list(state.get("step_outcomes") or [])
+    last = dict(outcomes[-1])
+    last.update(fulfilled=True, review_step_failed=True, review_reason=last.get("reason"),
+                reason=f"the check of review {k}'s findings failed ({last.get('reason')}); the outputs from before "
+                       f"it were restored ({restored} files) and the run continues")
+    outcomes[-1] = last
+    print(f"[independent_review] the review step failed; {restored} file(s) restored, the run continues",
+          file=sys.stderr, flush=True)
+    try:
+        _checkpoint(state.get("work_dir"), state["plan"], outcomes, state.get("step_summaries", []))
+    except Exception:  # noqa: BLE001
+        pass
+    return {"step_outcomes": outcomes, "review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
+
+
 def independent_review(state, runtime):
-    """Review the work after the last engineer step; with findings, insert the step that checks them."""
+    """Review the work after the last engineer step; with findings, insert the step that checks them. After that
+    step fails, restore the outputs from before it and let the run go on (`_after_failed_review_step`). Never
+    raises."""
+    ctx = runtime.context
+    plan = state.get("plan")
+    outcomes = state.get("step_outcomes") or []
+    n_last = state.get("step_index", 1) - 1
+    if (plan is not None and outcomes and not outcomes[-1].get("fulfilled") and state.get("work_dir")
+            and 1 <= n_last <= len(plan.sub_tasks) and getattr(plan.sub_tasks[n_last - 1], "kind", None) == "review"):
+        return _after_failed_review_step(state, ctx)
+    try:
+        return _review_round(state, ctx)
+    except Exception as e:  # noqa: BLE001 - a review that fails is skipped; the run's own outcome stands
+        print(f"[independent_review] skipped after an error: {type(e).__name__}: {str(e)[:300]}",
+              file=sys.stderr, flush=True)
+        return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
+
+
+def _review_round(state, ctx):
     from cmbagent_lg.planning.schemas import Step
 
-    ctx = runtime.context
     n = _due(state, ctx)
     if n is None:
         return {}
-    k = state.get("review_rounds_done", 0) + 1
+    k = rounds_done(state) + 1
     samples = max(1, int(getattr(ctx, "review_samples", 1)))
     logs = Path(state["work_dir"]) / "logs"
     previous = None
@@ -335,6 +433,8 @@ def independent_review(state, runtime):
     if not findings:
         # Nothing to check: no further review either (the work has not changed since).
         return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
+    backup = _backup_outputs(state["work_dir"], k)
+    print(f"[independent_review] outputs before the review step: {backup}", file=sys.stderr, flush=True)
     plan = state["plan"]
     step = Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer", kind="review",
                 bullet_points=list(WORKFLOW_YAML["review_bullets"]) + format_findings(findings))

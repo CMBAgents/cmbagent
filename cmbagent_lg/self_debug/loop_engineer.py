@@ -28,6 +28,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -43,7 +44,17 @@ _GREP_MAX_MATCHES = 200
 _GREP_MAX_FILE_BYTES = 4 * 1024 * 1024
 _GLOB_MAX = 300
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache"}
-_SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.I)
+_SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH", re.I)
+# Variables the shell never gets, whatever their name says: the endpoint registry names the key files, the agent
+# socket lets `ssh` and `git push` act as the user.
+_DROP_ENV = {"LLM_ENDPOINTS", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GOOGLE_APPLICATION_CREDENTIALS"}
+# Paths no tool reads or writes and no shell command may name (besides the registry and its key files).
+_DENIED_DIRS = ("~/.ssh", "~/.config/llm", "~/.aws", "~/.gnupg", "~/.config/gcloud", "~/.docker")
+_DENIED_NAMES = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|[\w.-]*\.env|env\.sh|\.netrc|[\w.-]*\.(key|pem|p12))$")
+_MAX_READ_FILE = 20 * 1024 * 1024          # bytes `read` loads from one file
+_MAX_SHELL_CAPTURE = 2 * 1024 * 1024       # bytes of a command's output read back (head and tail halves)
+_WALK_MAX_FILES = 20_000
+_WALK_MAX_S = 30.0
 _REPEAT_LIMIT = 3
 _MAX_REPEAT_REFUSALS = 4         # refusals in a row that end the loop (a model stuck on one call)
 _MAX_LENGTH_CONTINUATIONS = 3
@@ -92,6 +103,100 @@ def truncate(text: str, full_path: Optional[Path] = None, max_lines: int = MAX_L
     return head_text + ("" if head_text.endswith("\n") or not head_text else "\n") + note + "".join(tail), True
 
 
+# ── secrets ──────────────────────────────────────────────────────────────
+
+
+class _Secrets:
+    """What the loop must not see: the values of secret-looking environment variables and the endpoint registry's
+    keys (for redaction), and the paths of key material (refused by every tool). Built once per process."""
+
+    _inst = None
+
+    def __init__(self):
+        self.values: set = set()
+        self.paths: list = [Path(os.path.expanduser(d)).resolve() for d in _DENIED_DIRS]
+        for k, v in os.environ.items():
+            if (_SECRET_ENV.search(k) or k in _DROP_ENV) and v and len(v) >= 8:
+                self.values.add(v)
+        reg = os.environ.get("LLM_ENDPOINTS")
+        if reg:
+            self.paths.append(Path(os.path.expanduser(reg)).resolve())
+            try:
+                from cmbagent_lg.llms import endpoint_api_key, endpoints
+
+                for e in endpoints().values():
+                    if e.get("key_file"):
+                        self.paths.append(Path(os.path.expanduser(e["key_file"])).resolve())
+                    try:
+                        key = endpoint_api_key(e)
+                    except Exception:  # noqa: BLE001
+                        key = None
+                    if key and key != "EMPTY" and len(key) >= 8:
+                        self.values.add(key)
+            except Exception:  # noqa: BLE001 - a broken registry fails at the model call, not here
+                pass
+
+    @classmethod
+    def get(cls) -> "_Secrets":
+        if cls._inst is None:
+            cls._inst = cls()
+        return cls._inst
+
+    def denied(self, p: Path) -> bool:
+        try:
+            p = p.resolve()
+        except OSError:
+            return True
+        if _DENIED_NAMES.search(str(p)):
+            return True
+        return any(p == d or d in p.parents for d in self.paths)
+
+    def named_in(self, command: str) -> Optional[str]:
+        """A denied path the command names, if any (its text, `~` and `$HOME` forms)."""
+        home = os.path.expanduser("~")
+        text = command.replace("$HOME", home).replace("${HOME}", home).replace("~", home)
+        for d in self.paths:
+            if str(d) in text or (str(d).startswith(home) and str(d)[len(home):] in command):
+                return str(d)
+        for tok in re.split(r"[\s;|&<>()'\"`=]+", text):
+            if tok and _DENIED_NAMES.search(tok):
+                return tok
+        return None
+
+
+def redact(text: str) -> str:
+    """`text` with every known secret value replaced by [redacted]."""
+    if not text:
+        return text
+    for v in _Secrets.get().values:
+        if v in text:
+            text = text.replace(v, "[redacted]")
+    return text
+
+
+def _read_capped(p: Path, cap: int) -> str:
+    """A file's text, or its first and last `cap // 2` bytes with a note between them when it is longer."""
+    try:
+        size = p.stat().st_size
+        with open(p, "rb") as fh:
+            if size <= cap:
+                return fh.read().decode("utf-8", "replace")
+            head = fh.read(cap // 2)
+            fh.seek(size - cap // 2)
+            tail = fh.read()
+    except OSError as e:
+        return f"(output not readable: {e})"
+    return (head.decode("utf-8", "replace") + f"\n[... {size - cap} bytes of output not read ...]\n"
+            + tail.decode("utf-8", "replace"))
+
+
+def _is_regular(p: Path) -> bool:
+    try:
+        return stat.S_ISREG(p.stat().st_mode)
+    except OSError:
+        return False
+
+
 # ── tools ────────────────────────────────────────────────────────────────
 
 
@@ -134,7 +239,10 @@ class Toolbox:
         return str(p.relative_to(self.root)) if self._inside(p) else str(p)
 
     def _env(self) -> dict:
-        env = {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+        sec = _Secrets.get()
+        env = {k: v for k, v in os.environ.items()
+               if not _SECRET_ENV.search(k) and k not in _DROP_ENV and v not in sec.values
+               and not (v.startswith("/") and sec.denied(Path(v)))}
         bindir = str(Path(self.python).parent)
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
         env.setdefault("PYTHONUNBUFFERED", "1")
@@ -145,6 +253,9 @@ class Toolbox:
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
         if not command or not command.strip():
             return "Error: empty command."
+        bad = _Secrets.get().named_in(command)
+        if bad:
+            return f"Error: the command names {bad}, which holds credentials; it was not run."
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
@@ -171,7 +282,7 @@ class Toolbox:
                 kill_group(proc.pid)
                 rc = proc.wait()
         elapsed = time.time() - t0
-        text = out_path.read_bytes().decode("utf-8", "replace")
+        text = redact(_read_capped(out_path, _MAX_SHELL_CAPTURE))
         shown, cut = truncate(text, None)
         if cut:
             shown, _ = truncate(text, out_path)
@@ -198,6 +309,8 @@ class Toolbox:
     # files
     def read(self, path: str, offset: int = 1, limit: int = MAX_LINES) -> str:
         p = self._path(path)
+        if _Secrets.get().denied(p):
+            return f"Error: {path} holds credentials; it is not readable."
         if not p.exists():
             return f"Error: no such file or directory: {path}"
         offset = max(1, int(offset or 1))
@@ -209,13 +322,19 @@ class Toolbox:
             if offset - 1 + limit < len(entries):
                 out.append(f"[more entries: continue with offset {offset + limit}]")
             return "\n".join(out)
+        if not _is_regular(p):
+            return f"Error: {path} is not a regular file (a device, a pipe or a socket); it is not read."
         try:
-            raw = p.read_bytes()
+            size = p.stat().st_size
+            with open(p, "rb") as fh:
+                raw = fh.read(_MAX_READ_FILE)
         except OSError as e:
             return f"Error: cannot read {path}: {e}"
         if b"\x00" in raw[:8192]:
-            return f"{self._show(p)} is a binary file ({len(raw)} bytes); inspect it with code instead."
+            return f"{self._show(p)} is a binary file ({size} bytes); inspect it with code instead."
         lines = raw.decode("utf-8", "replace").splitlines()
+        if size > _MAX_READ_FILE:
+            lines.append(f"[the file has {size} bytes; only its first {_MAX_READ_FILE} were read: use grep or code]")
         if offset > len(lines) and lines:
             return f"Error: offset {offset} is past the end; {self._show(p)} has {len(lines)} lines."
         out, size, last = [], 0, offset - 1
@@ -231,8 +350,12 @@ class Toolbox:
         return "\n".join([head] + out + tail)
 
     def write(self, path: str, content: str) -> str:
+        with self._lock:
+            return self._write(path, content)
+
+    def _write(self, path: str, content: str) -> str:
         p = self._path(path)
-        if not self._inside(p):
+        if not self._inside(p) or _Secrets.get().denied(p):
             return f"Error: {path} is outside the run directory; write only inside it."
         if p.is_dir():
             return f"Error: {path} is a directory."
@@ -242,8 +365,12 @@ class Toolbox:
                f"({len(content.encode())} bytes) to {self._show(p)}"
 
     def edit(self, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+        with self._lock:          # parallel edits of one file must not lose one another
+            return self._edit(path, old_string, new_string, replace_all)
+
+    def _edit(self, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
         p = self._path(path)
-        if not self._inside(p):
+        if not self._inside(p) or _Secrets.get().denied(p):
             return f"Error: {path} is outside the run directory; edit only inside it."
         if not p.is_file():
             return f"Error: no such file: {path}"
@@ -271,12 +398,21 @@ class Toolbox:
         except re.error as e:
             return f"Error: invalid regular expression: {e}"
         base = self._path(path)
+        sec = _Secrets.get()
+        if sec.denied(base):
+            return f"Error: {path} holds credentials; it is not searched."
         if not base.exists():
             return f"Error: no such file or directory: {path}"
         files = [base] if base.is_file() else _walk(base)
-        hits, n_files = [], 0
+        hits, n_files, n_seen, t0 = [], 0, 0, time.time()
         for f in files:
+            n_seen += 1
+            if n_seen > _WALK_MAX_FILES or time.time() - t0 > _WALK_MAX_S:
+                hits.append(f"[stopped after {n_seen - 1} files or {_WALK_MAX_S:.0f} s; narrow the path]")
+                break
             if include and not fnmatch.fnmatch(f.name, include):
+                continue
+            if not _is_regular(f) or sec.denied(f):
                 continue
             try:
                 if f.stat().st_size > _GREP_MAX_FILE_BYTES:
@@ -297,10 +433,17 @@ class Toolbox:
 
     def glob(self, pattern: str, path: str = ".") -> str:
         base = self._path(path)
+        if _Secrets.get().denied(base):
+            return f"Error: {path} holds credentials; it is not listed."
         if not base.is_dir():
             return f"Error: not a directory: {path}"
+        found, t0 = [], time.time()
         try:
-            found = [p for p in base.glob(pattern) if not (set(p.parts) & _SKIP_DIRS)]
+            for p in base.glob(pattern):
+                if not (set(p.parts) & _SKIP_DIRS):
+                    found.append(p)
+                if len(found) > _WALK_MAX_FILES or time.time() - t0 > _WALK_MAX_S:
+                    break
         except (ValueError, OSError) as e:
             return f"Error: {e}"
         found.sort(key=lambda p: str(p))
@@ -361,8 +504,16 @@ def kill_group(pgid: int, grace: float = 2.0) -> None:
 
 
 class _Transcript:
+    """The loop's record, one JSON line per event, secrets redacted. A new loop starts its file afresh."""
+
     def __init__(self, path: Optional[Path]):
         self.path = path
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+            except OSError:
+                pass
 
     def add(self, **rec) -> None:
         if self.path is None:
@@ -370,7 +521,7 @@ class _Transcript:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.path, "a") as fh:
-                fh.write(json.dumps({"t": round(time.time(), 2), **rec}, default=str) + "\n")
+                fh.write(redact(json.dumps({"t": round(time.time(), 2), **rec}, default=str)) + "\n")
         except OSError:
             pass
 
@@ -384,9 +535,11 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
         def run(**kwargs) -> str:
             key = name + json.dumps(kwargs, sort_keys=True, default=str)
             with box._lock:
-                box.recent = (box.recent + [key])[-_REPEAT_LIMIT:]
                 over = box.max_calls is not None and box.calls >= box.max_calls
-                repeat = len(box.recent) == _REPEAT_LIMIT and len(set(box.recent)) == 1
+                # Refused: the same call whose last two runs printed the same thing (a poll whose output
+                # changes is not a repeat).
+                last = box.recent[-(_REPEAT_LIMIT - 1):]
+                repeat = len(last) == _REPEAT_LIMIT - 1 and all(k == key for k, _ in last) and len({h for _, h in last}) == 1
                 if not over:
                     box.calls += 1
             if over:
@@ -397,10 +550,13 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
             else:
                 box.refusals = 0
                 try:
-                    out = fn(**kwargs)
+                    out = redact(fn(**kwargs))
                 except Exception as e:  # noqa: BLE001 - a tool never ends the loop
-                    out = f"Error: {type(e).__name__}: {e}"
-            transcript.add(kind="tool", tool=name, args=kwargs, output=out[:4000])
+                    out = redact(f"Error: {type(e).__name__}: {e}")
+                with box._lock:
+                    box.recent = (box.recent + [(key, hash(out))])[-_REPEAT_LIMIT:]
+            transcript.add(kind="tool", tool=name, args=json.loads(redact(json.dumps(kwargs, default=str))),
+                           output=out[:4000])
             return out
         return run
 
@@ -530,7 +686,10 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
             usage = msg.usage_metadata or {}
             stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             stats["output_tokens"] += int(usage.get("output_tokens") or 0)
-            finish = (msg.response_metadata or {}).get("finish_reason")
+            meta = msg.response_metadata or {}
+            finish = meta.get("finish_reason") or meta.get("stop_reason")
+            if str(finish).lower() in ("length", "max_tokens"):
+                finish = "length"         # the output limit, as OpenAI-compatible, Anthropic and Gemini name it
             transcript.add(kind="model", text=msg.text[:8000], tool_calls=[
                 {"name": c["name"], "args": c["args"]} for c in msg.tool_calls], finish=finish, usage=usage,
                 invalid=[str(c.get("error"))[:300] for c in (msg.invalid_tool_calls or [])])
@@ -579,6 +738,8 @@ def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, 
         transcript.add(kind="wrap_up", error=f"{type(e).__name__}: {str(e)[:300]}")
         return ""
     stats["model_calls"] += 1
+    usage = getattr(reply, "usage_metadata", None) or {}
+    stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
     text = (reply.text or "").strip()
     transcript.add(kind="wrap_up", text=text[:8000])
     return text
@@ -617,8 +778,9 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     model = loop_model(ctx, max_out)
     window = context_window(ctx)
     system_tokens = estimate_tokens([HumanMessage(system_prompt)])
-    trigger = max(8000, min(window - int(max_out or 16000) - system_tokens - 3000,
-                            int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)) - system_tokens))
+    room = window - int(max_out or 16000) - system_tokens - 3000
+    # Never above the room the window leaves (a small window with a long prompt compacts early rather than overflow).
+    trigger = max(min(4000, room), min(room, int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)) - system_tokens))
     keep = max(3000, min(12000, trigger // 3))
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
@@ -649,7 +811,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     finally:
         killed = box.kill_background()
     stats["stop"] = stats["stop"] or ("error" if error else "done")
-    res = {"final_text": final_text.strip(), "stop": stats["stop"], "script_exists": box.script.exists(),
+    res = {"final_text": redact(final_text.strip()), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
            "wall_s": round(time.time() - t0, 1), "background_killed": killed, "compactions": len(stats["summaries"]),
@@ -664,10 +826,10 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     return res
 
 
-def as_engineer_answer(res: dict, script_text: Optional[str]) -> str:
-    """The loop's outcome in the one-shot engineer's answer format, for `format_engineer`: the final reply as the
-    explanation and the script on disk as the code block, or a script that fails with the reason when there is
-    none."""
+def engineer_result(res: dict, script_text: Optional[str]) -> tuple:
+    """(explanation, script) of a loop for `format_engineer`: the final reply and the script on disk, or a script
+    that fails with the reason when there is none. No markdown round trip, so a code block in the final reply cannot
+    end up in the script."""
     explanation = res.get("final_text") or "(the loop ended without a final message)"
     explanation += (f"\n\n[loop: stopped by {res.get('stop')}; {res.get('tool_calls')} tool calls, "
                     f"{res.get('model_calls')} model calls, {res.get('wall_s')} s]")
@@ -675,4 +837,4 @@ def as_engineer_answer(res: dict, script_text: Optional[str]) -> str:
         reason = (f"the loop engineer ended ({res.get('stop')}) without writing {res.get('script_path')}, so this "
                   "attempt has no script")
         script_text = 'if __name__ == "__main__":\n    print(%r)\n    raise SystemExit(%r)\n' % (reason, reason)
-    return f"**Code Explanation:**\n{explanation}\n\n**Python Code:**\n```python\n{script_text}\n```\n"
+    return explanation, script_text

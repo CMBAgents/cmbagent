@@ -17,6 +17,7 @@ third-party names exist) — see the graph module for the wiring.
 from __future__ import annotations
 
 import ast
+import dataclasses
 from datetime import datetime, timezone
 from pathlib import Path
 import json
@@ -182,6 +183,14 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
 
     # The loop engineer finds the previous script on disk (`_loop_engineer_attempt`), so it is not pasted again.
     loop_mode = getattr(ctx, "engineer_mode", "one_shot") == "loop"
+    if loop_mode:
+        from cmbagent_lg.workflow import remote_execution
+
+        if remote_execution():
+            # The loop's shell would run model-written commands on the engine host while the executor runs the
+            # script on the guest: refused, the one-shot engineer writes this step.
+            _warn_remote_loop_once()
+            loop_mode = False
     retry_block = render_retry_context(
         attempts=attempts,
         max_attempts=cap,
@@ -271,6 +280,16 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     }
 
 
+_REMOTE_LOOP_WARNED = []
+
+
+def _warn_remote_loop_once() -> None:
+    if not _REMOTE_LOOP_WARNED:
+        _REMOTE_LOOP_WARNED.append(1)
+        print("[engineer] engineer_mode='loop' is refused under CMBAGENT_LG_REMOTE_EXECUTOR: the loop's shell would "
+              "run on the engine host, not on the executor; the one-shot engineer is used", file=sys.stderr, flush=True)
+
+
 _ACCOUNT_CHARS = 6000          # per previous step
 _ACCOUNTS_CHARS = 18000        # all previous steps together (the most recent kept whole first)
 
@@ -347,20 +366,28 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         input_dir_empty=state.get("input_dir_empty"),
         api_digest=_first_attempt_api_facts(ctx, step, state.get("work_dir"), attempts),
     )
+    # The step's loops share `engineer_loop_step_factor` times one attempt's wall time and tokens.
+    factor = float(getattr(ctx, "engineer_loop_step_factor", 3.0) or 3.0)
+    wall_left = factor * float(ctx.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
+    tokens_left = int(factor * int(ctx.engineer_loop_max_tokens)) - int(state.get("loop_tokens_used") or 0)
+    if wall_left < 60 or tokens_left < 1000:
+        return _loop_step_budget_spent(state, n, attempts, factor)
+    loop_ctx = dataclasses.replace(ctx, engineer_loop_max_wall_s=min(float(ctx.engineer_loop_max_wall_s), wall_left),
+                                   engineer_loop_max_tokens=min(int(ctx.engineer_loop_max_tokens), tokens_left))
     try:
-        res = _loop.run_loop(ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
-    except transient_model_errors() as err:
+        res = _loop.run_loop(loop_ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
+    except Exception as err:  # noqa: BLE001 - any loop error fails the attempt (two in a row end the step)
         return _engineer_model_failure(state, n, attempts, err)
     logs = _logs_dir(state)
     if logs is not None and res.get("final_text"):
         (logs / f"step_{n}_loop_attempt_{attempts}_report.md").write_text(res["final_text"])
     code = script.read_text() if script.exists() else None
-    raw = _loop.as_engineer_answer(res, code)
-    explanation = raw.split("**Python Code:**", 1)[0].replace("**Code Explanation:**", "", 1).strip()
-    body = code if code and code.strip() else raw.split("```python\n", 1)[1].rsplit("\n```", 1)[0]
+    explanation, body = _loop.engineer_result(res, code)
     return {
-        "raw_engineer": raw,
+        "raw_engineer": explanation,
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
+        "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
+        "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("tokens") or 0),
         "attempts": attempts,
         "api_preflight_report": None,
         "bypass_after_fault_report": None,
@@ -368,6 +395,16 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         "engineer_model_failures": 0,
         **_checks.extend(state, check_entries),
     }
+
+
+def _loop_step_budget_spent(state: DebugState, n: int, attempts: int, factor: float) -> DebugState:
+    """The step's loops have used their share (`engineer_loop_step_factor`): the step ends not fulfilled."""
+    why = (f"the step's loop-engineer attempts used up their budget ({factor:g} times one attempt's wall time and "
+           f"tokens: {float(state.get('loop_wall_used') or 0):.0f} s, {int(state.get('loop_tokens_used') or 0)} "
+           f"tokens) before attempt {attempts}")
+    print(f"[engineer] step {n}: {why}; the step ends", file=sys.stderr, flush=True)
+    return {"raw_engineer": "", "attempts": attempts, "engineer_model_failed": why,
+            "current_step_verdict": StepVerdict(fulfilled=False, unmet_requirements=[why], feedback=why)}
 
 
 # Consecutive engineer model failures (a timeout or a 5xx, after the call's one retry) that end the step. Each one

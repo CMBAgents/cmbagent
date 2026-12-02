@@ -541,13 +541,18 @@ class PlanContext:
     # False drops the working-habits section of the loop's system prompt (an ablation); the tools, the deliverable and
     # the step context stay.
     engineer_loop_habits: bool = True
+    # The step's loops together get at most this many times one attempt's wall time and tokens; a step whose loops
+    # have used that up ends not fulfilled instead of starting another attempt.
+    engineer_loop_step_factor: float = 3.0
 
     # ── workflow (`workflow/`) ───────────────────────────────────────────────
-    # "auto": a router reads the task before the planner and chooses "single" (the whole task as ONE loop-engineer
-    # session), "staged" (planner + steps, state carried between steps) or "open" (staged, with longer loop budgets,
-    # for open-ended analyses written up by a final report step). A caller may fix one, or give a hint the router
-    # reads (`workflow_hint`). The choice and its reasons go to `logs/workflow.json`.
-    workflow: str = "auto"
+    # "off" (the default): the run is exactly the planner + steps of before; no router call, no review, no change to
+    # the planner's prompts. Opting in, by naming a workflow or by `engineer_mode="loop"`, turns on the workflow
+    # layer (`workflow.layer_on`): "auto" asks a router before the planner to choose "single" (the whole task as ONE
+    # loop-engineer session), "staged" (planner + steps, each step's loop starting from the previous steps'
+    # accounts) or "open" (staged, with longer loop budgets); a caller may fix one, or give a hint the router reads
+    # (`workflow_hint`). The choice and its reasons go to `logs/workflow.json`.
+    workflow: str = "off"
     workflow_hint: str = ""
     # Model of the router's one call (None: `planner_model`).
     workflow_model: str | None = None
@@ -557,15 +562,17 @@ class PlanContext:
     # The independent review after the last engineer step of every workflow (`workflow/review.py`): a reviewer reads
     # the task, the code, what was run and printed and the outputs, and its findings become one more engineer step;
     # at most `review_rounds` reviews, each of `review_samples` independent calls.
-    final_review: bool = True
+    # None: on exactly when the workflow layer is on (`workflow.layer_on`).
+    final_review: bool | None = None
     review_rounds: int = 2
-    review_samples: int = 2
+    # One call per review: in the replays of 1 December a second sample found nothing the first did not.
+    review_samples: int = 1
     # Model of the review (None: `engineer_model`).
     review_model: str | None = None
 
     def __post_init__(self):
-        if self.workflow not in ("auto", "single", "staged", "open"):
-            raise ValueError("PlanContext.workflow must be 'auto', 'single', 'staged' or 'open', got %r"
+        if self.workflow not in ("off", "auto", "single", "staged", "open"):
+            raise ValueError("PlanContext.workflow must be 'off', 'auto', 'single', 'staged' or 'open', got %r"
                              % (self.workflow,))
         if self.engineer_mode not in ("one_shot", "loop"):
             raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))

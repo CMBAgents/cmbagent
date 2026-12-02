@@ -22,9 +22,16 @@ from cmbagent_lg.workflow import budgets, review, router
 
 
 def ctx(**kw):
-    base = dict(main_task="Compute the quantity Q defined below at x = 0.5 and write q.json.")
+    """A context that opted in to the workflow layer (staged unless a test names another workflow)."""
+    base = dict(main_task="Compute the quantity Q defined below at x = 0.5 and write q.json.", workflow="staged")
     base.update(kw)
     return PlanContext(**base)
+
+
+@pytest.fixture(autouse=True)
+def _local_execution(monkeypatch):
+    """Another test module sets the remote-executor variable at import; these tests run the loop locally."""
+    monkeypatch.delenv("CMBAGENT_LG_REMOTE_EXECUTOR", raising=False)
 
 
 # ── router ───────────────────────────────────────────────────────────────
@@ -57,7 +64,8 @@ def test_auto_asks_the_router_model_with_task_hint_and_inputs(monkeypatch, tmp_p
     (tmp_path / "table.csv").write_text("a,b\n")
     m = _Structured(router.WorkflowChoice(workflow="single", reasons=["one computation", "named deliverable"]))
     monkeypatch.setattr(llms, "chat_model", lambda *a, **k: m)
-    c = router.choose_workflow(ctx(workflow_hint="the benchmark: one answer file", input_roots=[str(tmp_path)]))
+    c = router.choose_workflow(ctx(workflow="auto", workflow_hint="the benchmark: one answer file",
+                                   input_roots=[str(tmp_path)]))
     assert c.workflow == "single"
     prompt = m.seen[0][0].content
     assert "Compute the quantity Q" in prompt and "the benchmark: one answer file" in prompt and "table.csv" in prompt
@@ -65,8 +73,8 @@ def test_auto_asks_the_router_model_with_task_hint_and_inputs(monkeypatch, tmp_p
 
 def test_a_failed_router_call_falls_back_to_staged(monkeypatch):
     import cmbagent_lg.llms as llms
-    monkeypatch.setattr(llms, "chat_model", lambda *a, **k: _Structured(ValueError("no parse")))
-    c = router.choose_workflow(ctx())
+    monkeypatch.setattr(llms, "chat_model", lambda *a, **k: _Structured(ConnectionError("refused")))
+    c = router.choose_workflow(ctx(workflow="auto"))
     assert c.workflow == "staged" and "fallback" in c.reasons[0]
 
 
@@ -127,10 +135,10 @@ def test_a_step_with_recalled_table_values_gets_the_note():
         "Use the overdensities (200, 300, 400, 800, 1600, 2500, 3200, 5000) of Table 2 with p = 1.7867",
         "write data/step_2_out.npz and codebase/step_3.py"])
     assert unsourced_numbers(s, TASK) == ["200", "300", "400", "800", "1600", "2500", "3200", "5000"]
-    plan = annotate_plan(Plan(sub_tasks=[s]), SimpleNamespace(main_task=TASK, planner_append_instructions=""))
+    plan = annotate_plan(Plan(sub_tasks=[s]), SimpleNamespace(main_task=TASK, planner_append_instructions="", workflow="staged"))
     note = plan.sub_tasks[0].bullet_points[-1]
     assert "200, 300, 400" in note and "not stated in the task" in note and "installed source" in note
-    again = annotate_plan(plan, SimpleNamespace(main_task=TASK, planner_append_instructions=""))
+    again = annotate_plan(plan, SimpleNamespace(main_task=TASK, planner_append_instructions="", workflow="staged"))
     assert again.sub_tasks[0].bullet_points == plan.sub_tasks[0].bullet_points
 
 
@@ -140,7 +148,7 @@ def test_numbers_from_the_task_small_integers_and_names_are_not_flagged():
              bullet_points=["save data/x2_grid.npz, run step_2.py, use 4 cores and 8 workers", "tolerance 1e-6"])
     assert unsourced_numbers(s, TASK) == ["1e-6"]
     plan = Plan(sub_tasks=[s])
-    assert annotate_plan(plan, SimpleNamespace(main_task=TASK, planner_append_instructions="")) is plan
+    assert annotate_plan(plan, SimpleNamespace(main_task=TASK, planner_append_instructions="", workflow="staged")) is plan
 
 
 def test_planner_and_replanner_are_told_not_to_write_numbers_from_memory():
@@ -206,6 +214,7 @@ def test_review_runs_after_the_last_engineer_step_only(tmp_path):
     assert review._due(_state(tmp_path, [ENG], fulfilled=False), c) is None
     assert review._due(_state(tmp_path, [ENG], done=2), c) is None
     assert review._due(_state(tmp_path, [ENG]), ctx(final_review=False)) is None
+    assert review._due(_state(tmp_path, [ENG]), PlanContext(main_task="t")) is None      # the default context
 
 
 def test_findings_become_the_next_step(tmp_path, monkeypatch):
@@ -217,13 +226,14 @@ def test_findings_become_the_next_step(tmp_path, monkeypatch):
 
     monkeypatch.setattr(review, "review_once", fake)
     out = review.independent_review(_state(_run_dir(tmp_path), [ENG, RES]), SimpleNamespace(context=ctx()))
-    assert calls == [None, None]                                            # review_samples, a first review
+    assert (tmp_path / "logs" / "pre_review_1" / "q.json").exists()
+    assert calls == [None]                                                  # one sample by default, a first review
     steps = out["plan"].sub_tasks
     assert [s.sub_task_agent for s in steps] == ["engineer", "engineer", "researcher"]
     assert any("exponent sign" in b for b in steps[1].bullet_points) and steps[1].kind == "review"
     assert out["plan"].workflow == "single" and out["review_rounds_done"] == 1 and out["review_inserted"]
     rec = json.loads((tmp_path / "logs" / "review_round_1.json").read_text())
-    assert rec["findings_sent"][0]["title"] == "exponent sign" and rec["delivered"] == {"q.json": '{"q": 4}'}
+    assert rec["findings_sent"][0]["title"] == "exponent sign" and rec["delivered"] == {"q.json": '{"q": 4}', "data/metrics.json": '{"q": 4}'}
 
 
 def test_the_round_after_a_fix_sees_the_findings_and_the_values_before_the_fix(tmp_path, monkeypatch):
@@ -297,3 +307,149 @@ def test_a_review_step_runs_with_capped_budgets():
     step = Step(sub_task="check", sub_task_agent="engineer", bullet_points=[], kind="review")
     c = budgets.step_context(ctx(), plan, step)
     assert c.engineer_mode == "loop" and c.engineer_loop_max_tool_calls == 60 and c.engineer_loop_max_wall_s == 1800
+
+
+# ── the default path is the one of before (review H1, H3, M6) ────────────
+
+
+def _rusty_fleet(path):
+    """A file as it is on the rusty-fleet branch, or None outside a clone that has it."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run(["git", "-C", str(root), "show", f"rusty-fleet:{path}"], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def test_default_context_is_off():
+    from cmbagent_lg.workflow import layer_on, review_on
+    c = PlanContext(main_task="t")
+    assert c.workflow == "off" and c.final_review is None and c.review_samples == 1
+    assert not layer_on(c) and not review_on(c)
+    assert layer_on(PlanContext(main_task="t", engineer_mode="loop"))
+    assert review_on(PlanContext(main_task="t", workflow="auto"))
+
+
+def test_default_context_makes_no_router_call_and_no_review(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise AssertionError("no model call on the default path")
+    monkeypatch.setattr(router, "choose_workflow", boom)
+    monkeypatch.setattr(review, "review_once", boom)
+    c = PlanContext(main_task="t")
+    assert router.route_workflow({}, SimpleNamespace(context=c)) == {}
+    assert router.route_after_workflow({}, None) == "planner"
+    assert review.independent_review(_state(_run_dir(tmp_path), [ENG]), SimpleNamespace(context=c)) == {}
+    plan = Plan(sub_tasks=[ENG])
+    assert budgets.step_context(c, plan, ENG) is c
+
+
+def test_default_planner_and_replanner_prompts_are_those_of_rusty_fleet():
+    import yaml
+    from cmbagent_lg.deep_research.prompts import adaptive_replanner_instructions
+    from cmbagent_lg.planning.prompts import planner_instructions
+    from cmbagent_lg.prompt_utils import SafeDict
+    old_yaml = _rusty_fleet("cmbagent_lg/planning/templates/planner.yaml")
+    old_prompts = _rusty_fleet("cmbagent_lg/deep_research/prompts.py")
+    if old_yaml is None or old_prompts is None:
+        pytest.skip("rusty-fleet is not available in this clone")
+    c = PlanContext(main_task="Do X.", planner_append_instructions="Write a report.")
+    old = yaml.safe_load(old_yaml)["instructions"].format_map(SafeDict(
+        main_task=c.main_task, planner_append_instructions=c.planner_append_instructions,
+        hardware_constraints=c.hardware_constraints, code_execution_timeout=c.code_execution_timeout,
+        maximum_number_of_steps_in_plan=c.maximum_number_of_steps_in_plan,
+        recommendations="(none yet — this is the first plan)"))
+    assert planner_instructions(c, "") == old
+    ns = {}
+    exec(compile(old_prompts, "rusty_fleet_prompts", "exec"), ns)
+    assert adaptive_replanner_instructions(c) == ns["adaptive_replanner_instructions"](c)
+    assert "numbers from memory" in " ".join(planner_instructions(ctx(), "").split())
+
+
+def test_the_plan_number_note_is_off_by_default():
+    from cmbagent_lg.planning.plan_numbers import annotate_plan
+    s = Step(sub_task="Fit", sub_task_agent="engineer", bullet_points=["seed 42, 1000 resamples, hold out 20%, 0.05"])
+    plan = Plan(sub_tasks=[s])
+    assert annotate_plan(plan, PlanContext(main_task="t")) is plan
+
+
+# ── single keeps the caller's report step (review H2) ────────────────────
+
+
+DENARIO_LIKE = ("Research idea: ...\n\nThe final step of the plan, carried out by the researcher agent, must be "
+                "entirely dedicated to writting the full Results section of the paper or report.")
+AGENTS = [("engineer", "Writes code."), ("researcher", "Writes prose.")]
+
+
+def test_single_keeps_a_final_report_step_when_the_caller_asks_for_one():
+    c = ctx(workflow="single", planner_append_instructions=DENARIO_LIKE, available_agents=AGENTS)
+    plan = router.single_plan(router.choose_workflow(c), c)
+    assert [s.sub_task_agent for s in plan.sub_tasks] == ["engineer", "researcher"]
+    assert router.caller_wants_report(c)
+    bench = ctx(workflow="single", available_agents=AGENTS)            # a task with its own note, no caller report
+    assert [s.sub_task_agent for s in router.single_plan(router.choose_workflow(bench), bench).sub_tasks] == ["engineer"]
+    no_writer = ctx(workflow="single", planner_append_instructions=DENARIO_LIKE, available_agents=AGENTS[:1])
+    assert len(router.single_plan(router.choose_workflow(no_writer), no_writer).sub_tasks) == 1
+
+
+def test_the_planning_graph_gives_a_denario_like_caller_a_report_step(monkeypatch):
+    from cmbagent_lg import graph as planning_graph
+    out = planning_graph.invoke({}, context=ctx(workflow="single", planner_append_instructions=DENARIO_LIKE,
+                                                available_agents=AGENTS))
+    assert out["current_plan"].sub_tasks[-1].sub_task_agent == "researcher"
+
+
+# ── a failed review step does not halt the run; the review never raises (review H3, H4) ──
+
+
+def test_a_failed_review_step_restores_the_outputs_and_lets_the_run_go_on(tmp_path, monkeypatch):
+    from cmbagent_lg.deep_research.nodes import route_after_review
+    wd = _run_dir(tmp_path)
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: {"findings": [{"title": "t", "action": "a"}]})
+    out = review.independent_review(_state(wd, [ENG, RES]), SimpleNamespace(context=ctx()))
+    plan = out["plan"]
+    (wd / "q.json").write_text('{"q": "broken"}')                        # the review step changed the answer
+    state = {"plan": plan, "work_dir": str(wd), "step_index": 3, "review_rounds_done": 1,
+             "step_outcomes": [{"step_number": 1, "fulfilled": True},
+                               {"step_number": 2, "fulfilled": False, "reason": "attempts used up"}]}
+    after = review.independent_review(state, SimpleNamespace(context=ctx()))
+    assert (wd / "q.json").read_text() == '{"q": 4}'
+    last = after["step_outcomes"][-1]
+    assert last["fulfilled"] and last["review_step_failed"] and "restored" in last["reason"]
+    assert after["review_rounds_done"] == 2
+    assert route_after_review({**state, **after}, SimpleNamespace(context=ctx())) == "run_step"   # the report step
+
+
+def test_a_review_error_never_ends_the_run(tmp_path, monkeypatch):
+    import cmbagent_lg.llms as llms
+
+    class BadRequest(Exception):
+        pass
+
+    def bad(*a, **k):
+        raise BadRequest("context length exceeded")
+    monkeypatch.setattr(llms, "chat_model", lambda *a, **k: SimpleNamespace(invoke=bad))
+    rec = review.review_once(_run_dir(tmp_path), ctx())
+    assert rec["findings"] == [] and "BadRequest" in rec["error"]
+    monkeypatch.setattr(review, "review_once", bad)
+    out = review.independent_review(_state(tmp_path, [ENG]), SimpleNamespace(context=ctx()))
+    assert out == {"review_rounds_done": 2}
+
+
+def test_review_rounds_survive_a_resume():
+    s = _state(Path("/tmp"), [ENG, ENG.model_copy(update={"kind": "review"}), RES], done=0)
+    assert review.rounds_done(s) == 1
+
+
+# ── loop logs of an earlier run are set aside (review M2) ────────────────
+
+
+def test_an_earlier_runs_loop_logs_are_set_aside(tmp_path):
+    from cmbagent_lg.deep_research.nodes import _set_aside_loop_logs
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "step_2_loop_attempt_3_report.md").write_text("old plan's step 2")
+    (logs / "review_round_1.json").write_text("{}")
+    (logs / "deep_research_run.json").write_text("{}")
+    _set_aside_loop_logs(str(tmp_path))
+    assert not (logs / "step_2_loop_attempt_3_report.md").exists() and (logs / "deep_research_run.json").exists()
+    moved = list(logs.glob("earlier_run_*/step_2_loop_attempt_3_report.md"))
+    assert len(moved) == 1

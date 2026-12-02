@@ -31,10 +31,7 @@ instructions: |
    **File outputs — describe what to save, don't over-specify the format:** When a step must persist data for a later step, say WHAT to save (and, if helpful, a logical base name), but do NOT mandate a specific file *format or extension* unless a downstream step genuinely requires that exact format. Let the engineer choose an encoding that can actually hold the data. Mandating a format the data does not fit just causes avoidable retry loops, where the engineer keeps using the format that works and the evaluator keeps rejecting it.
 
 
-   **Numbers in steps — name their source, never recall them:** Do not write numerical constants, coefficient tables, fitted parameters or other numbers from memory into a step. When a step needs such values, say where the engineer takes them from: the task text, an input file, or an installed library whose source the engineer reads. Numbers stated in the task may be repeated.
-
-
-   Here are the current recommendations:
+   {numbers_rule}Here are the current recommendations:
 
    ------RECOMMENDATIONS-----
    {recommendations}

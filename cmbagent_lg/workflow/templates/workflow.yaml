@@ -60,6 +60,15 @@ single_bullets:
     - "Write the deliverables with the code that computes them, in the locations and formats the task names."
     - "Before finishing, rerun the final script and check each delivered value against the task's definitions and against a second way of computing it where one is cheap."
 
+single_report_step: "Write the report the caller's instructions ask for, from the work of the previous step."
+
+single_report_bullets:
+    - "Read the previous step's outputs, its printed results and its engineer's account; report the values they contain, never values recalled or estimated."
+    - "Cover what the caller's instructions ask the report to cover, in their order, and refer to the figures and files by their paths."
+
+# Added to the planner's and the replanner's instructions when the workflow layer is on.
+planner_numbers_rule: "Numbers in steps — name their source, never recall them: do not write numerical constants, coefficient tables, fitted parameters or other numbers from memory into a step. When a step needs such values, say where the engineer takes them from: the task text, an input file, or an installed library whose source the engineer reads. Numbers stated in the task may be repeated."
+
 plan_numbers_note: |
     The numbers {numbers} in this step are not stated in the task: they were written by the planner and are
     unverified. Take such values from the task text, the input files or the installed source that implements them,

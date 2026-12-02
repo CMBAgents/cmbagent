@@ -20,8 +20,22 @@ def planner_instructions(ctx: PlanContext, recommendations: str) -> str:
             code_execution_timeout=ctx.code_execution_timeout,
             maximum_number_of_steps_in_plan=ctx.maximum_number_of_steps_in_plan,
             recommendations=recommendations or "(none yet — this is the first plan)",
+            numbers_rule=numbers_rule(ctx, "**{}**\n\n\n   "),
         )
     )
+
+
+def numbers_rule(ctx: PlanContext, wrap: str = "{}") -> str:
+    """The rule against numbers recalled into steps, formatted with `wrap`, when the workflow layer is on; ""
+    otherwise, so the default prompts are those of before."""
+    from cmbagent_lg.workflow import layer_on
+
+    if not layer_on(ctx):
+        return ""
+    from cmbagent_lg.prompt_utils import load_yaml
+
+    rule = load_yaml("cmbagent_lg.workflow.templates", "workflow.yaml")["planner_numbers_rule"].strip()
+    return wrap.format(rule)
 
 
 def plan_reviewer_instructions(ctx: PlanContext, proposed_plan: str) -> str:

@@ -204,6 +204,9 @@ class DebugState(TypedDict, total=False):
     # The loop engineer's script for this attempt (`engineer_mode = "loop"`), taken by `format_engineer` as it is,
     # with no extraction from prose; None on every other path.
     loop_engineer_code: Optional[EngineerResponse]
+    # Wall seconds and tokens the step's loops have used so far (`engineer_loop_step_factor`).
+    loop_wall_used: float
+    loop_tokens_used: int
     current_code: EngineerResponse
 
     # Executor

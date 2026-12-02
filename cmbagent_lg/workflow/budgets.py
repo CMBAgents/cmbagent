@@ -1,6 +1,6 @@
 """Loop budgets per workflow, and the run context a step of that workflow runs with.
 
-The defaults come from the laptop runs of 1 December 2026 (docs/workflow_router.md): opencode solved the b_y task in
+The defaults come from the laptop runs of 1 December 2026 (docs/workflow_router.md): opencode solved one benchmark task in
 one session of 23-60 tool calls and 12-58 minutes; in the staged runs, 45-minute loops ended by their wall budget
 while the servers were shared (35-170 s per call) and were enough at 15-20 s per call. A single-session step does
 the whole task, so it gets about twice opencode's longest session; an open-ended analysis step gets more than a

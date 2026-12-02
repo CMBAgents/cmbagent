@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import List
 
 from cmbagent_lg.context import PlanContext
+from cmbagent_lg.planning.prompts import numbers_rule
 
 
 def adaptive_reviewer_instructions(ctx: PlanContext) -> str:
@@ -86,10 +87,7 @@ def adaptive_replanner_instructions(ctx: PlanContext) -> str:
         "and never merge a heavy computation and its presentation into one step. If "
         "you add or rewrite a presentation/post-processing step, have it load the "
         "existing outputs rather than recompute them.\n\n"
-        "Numbers in steps: do not write numerical constants, coefficient tables, fitted parameters or other "
-        "numbers from memory into a step. When a step needs such values, say where the engineer takes them "
-        "from: the task text, an input file, or an installed library whose source the engineer reads. Numbers "
-        "stated in the task may be repeated.\n\n"
+        + numbers_rule(ctx, "{}\n\n") +
         "Write the replacement tail in natural prose — a downstream specialist "
         "will extract the structured steps. For each step describe the sub-task, "
         "which agent runs it, and the bullet-point instructions."

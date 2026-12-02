@@ -358,7 +358,11 @@ def run_step(
     # crashes or is killed inside step 1 must not look like "no run" or "complete".
     if not state.get("step_outcomes"):
         _checkpoint(state.get("work_dir"), plan, [], [])
-        _write_workflow_record(state.get("work_dir"), plan, runtime.context)
+        from cmbagent_lg.workflow import layer_on
+
+        if layer_on(runtime.context):
+            _set_aside_loop_logs(state.get("work_dir"))
+            _write_workflow_record(state.get("work_dir"), plan, runtime.context)
 
     # Step banner — the interleaved [time]/[escalation] lines from the nested
     # sub-graph run otherwise blur step boundaries together.
@@ -445,14 +449,29 @@ def _write_workflow_record(work_dir, plan, ctx) -> None:
         print(f"[deep_research] workflow record not written: {e}", file=sys.stderr, flush=True)
 
 
-class _StepRuntime:
-    """A runtime whose context is the step's (`workflow.budgets.step_context`)."""
+def _set_aside_loop_logs(work_dir) -> None:
+    """At the start of a fresh run (no step done yet), move the loop and review logs an earlier run left in this
+    directory to `logs/earlier_run_<time>/`, so no account, transcript or review of another plan is read as this
+    run's (a caller that re-plans in the same directory after a halt)."""
+    if not work_dir:
+        return
+    import shutil
+    import time as _time
 
-    def __init__(self, runtime, ctx):
-        self._runtime, self.context = runtime, ctx
-
-    def __getattr__(self, name):
-        return getattr(self._runtime, name)
+    logs = Path(work_dir) / "logs"
+    old = [p for pat in ("step_*_loop_attempt_*", "step_*_loop_outputs", "review_round_*.json", "pre_review_*")
+           for p in logs.glob(pat)] if logs.is_dir() else []
+    if not old:
+        return
+    dest = logs / f"earlier_run_{_time.strftime('%Y%m%d-%H%M%S')}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for p in old:
+        try:
+            shutil.move(str(p), str(dest / p.name))
+        except OSError as e:
+            print(f"[deep_research] could not set aside {p.name}: {e}", file=sys.stderr, flush=True)
+    print(f"[deep_research] {len(old)} loop/review log(s) of an earlier run moved to {dest.name}/",
+          file=sys.stderr, flush=True)
 
 
 def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
@@ -461,10 +480,10 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
     with the context of its plan's workflow (`workflow.budgets.step_context`)."""
     from cmbagent_lg.workflow.budgets import step_context
 
-    runtime = _StepRuntime(runtime, step_context(runtime.context, plan, step))
+    ctx = step_context(runtime.context, plan, step)
     reassigned = None
     if step.sub_task_agent == "engineer":
-        sub_state = self_debug_graph.invoke(invoke_input, context=runtime.context)
+        sub_state = self_debug_graph.invoke(invoke_input, context=ctx)
     elif step.sub_task_agent == "researcher":
         from cmbagent_lg.planning.agent_check import reassignment_enabled
 
@@ -472,9 +491,9 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
         # engineer cannot write it. A single-step plan (one researcher step asked to compute) can
         # still move.
         final_report = n == len(plan.sub_tasks) and len(plan.sub_tasks) > 1
-        allowed = reassignment_enabled(runtime.context) and not final_report
+        allowed = reassignment_enabled(ctx) and not final_report
         sub_state = researcher_graph.invoke(
-            {**invoke_input, "engineer_reassignment_allowed": allowed}, context=runtime.context)
+            {**invoke_input, "engineer_reassignment_allowed": allowed}, context=ctx)
         need = sub_state.get("needs_engineer") if allowed else None
         if need and not getattr(sub_state.get("current_step_verdict"), "fulfilled", False):
             # The researcher cannot execute code: run the step ONCE with the engineer instead
@@ -489,7 +508,7 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
             tasks = list(plan.sub_tasks)
             tasks[n - 1] = step
             plan = plan.model_copy(update={"sub_tasks": tasks})
-            sub_state = self_debug_graph.invoke({**invoke_input, "step": step}, context=runtime.context)
+            sub_state = self_debug_graph.invoke({**invoke_input, "step": step}, context=ctx)
     else:
         sub_state = None
     return sub_state, step, plan, reassigned
