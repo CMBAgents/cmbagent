@@ -320,59 +320,115 @@ def rounds_done(state) -> int:
 _BACKUP_MAX_BYTES = 200 * 1024 * 1024
 
 
-def _backup_outputs(work_dir, k: int) -> dict:
-    """Copy the outputs a review step may change (top-level files, `data/`, the step scripts) to
-    `logs/pre_review_K/`, so they can be put back if the step fails. {"files": n} or {"skipped": why}."""
-    wd = Path(work_dir)
+def _covered_files(wd: Path) -> list:
+    """The outputs a review step may change: the top-level files, everything under `data/`, the step scripts."""
     files = [p for p in wd.iterdir() if p.is_file() and not p.is_symlink()] if wd.is_dir() else []
-    files += [p for p in (wd / "data").rglob("*") if p.is_file() and not p.is_symlink()] if (wd / "data").is_dir() else []
-    files += [p for p in (wd / "codebase").glob("step_*.py") if not _SKIP_CODE.search(p.name)] \
-        if (wd / "codebase").is_dir() else []
+    if (wd / "data").is_dir():
+        files += [p for p in (wd / "data").rglob("*") if p.is_file() and not p.is_symlink()]
+    if (wd / "codebase").is_dir():
+        files += [p for p in (wd / "codebase").glob("step_*.py") if not _SKIP_CODE.search(p.name)]
+    return files
+
+
+def _backup_outputs(work_dir, k: int) -> dict:
+    """Copy the outputs a review step may change (`_covered_files`) to `logs/pre_review_K/` with the list of them,
+    so the run directory can be made equal to them again if the step fails. {"files": n} or {"skipped": why}
+    (more than `_BACKUP_MAX_BYTES`, or a copy that failed): the step is then not inserted."""
+    wd = Path(work_dir)
+    files = _covered_files(wd)
     total = sum(p.stat().st_size for p in files)
     if total > _BACKUP_MAX_BYTES:
-        return {"skipped": f"{total} bytes, more than {_BACKUP_MAX_BYTES}"}
+        return {"skipped": f"the outputs hold {total} bytes, more than the {_BACKUP_MAX_BYTES} a backup may take"}
     dest = wd / "logs" / f"pre_review_{k}"
-    for p in files:
-        target = dest / p.relative_to(wd)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, target)
+    try:
+        for p in files:
+            target = dest / "files" / p.relative_to(wd)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, target)
+        (dest / "list.json").write_text(json.dumps(sorted(str(p.relative_to(wd)) for p in files)))
+    except OSError as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        return {"skipped": f"the backup failed: {e}"}
     return {"files": len(files)}
 
 
-def _restore_outputs(work_dir, k: int) -> int:
-    """Put back the files `_backup_outputs` copied before review step K; the number restored."""
+def _restore_outputs(work_dir, k: int) -> dict:
+    """Make the outputs equal to the backup taken before review step K: put back every backed-up file and remove
+    every covered file that was not there then. {"restored": n, "removed": [paths]}, or {"error": why}."""
     wd = Path(work_dir)
     src = wd / "logs" / f"pre_review_{k}"
+    try:
+        listed = set(json.loads((src / "list.json").read_text()))
+    except (OSError, ValueError) as e:
+        return {"error": f"no usable backup ({e})"}
+    removed = []
+    for p in _covered_files(wd):
+        rel = str(p.relative_to(wd))
+        if rel not in listed:
+            p.unlink(missing_ok=True)
+            removed.append(rel)
     n = 0
-    for p in src.rglob("*") if src.is_dir() else []:
-        if p.is_file():
-            target = wd / p.relative_to(src)
+    for rel in sorted(listed):
+        b = src / "files" / rel
+        if b.is_file():
+            target = wd / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, target)
+            shutil.copy2(b, target)
             n += 1
-    return n
+    return {"restored": n, "removed": removed}
+
+
+def _note_round(logs: Path, k: int, extra: dict) -> None:
+    try:
+        p = logs / f"review_round_{k}.json"
+        rec = json.loads(p.read_text())
+        rec.update(extra)
+        p.write_text(json.dumps(rec, indent=1, default=str))
+    except (OSError, ValueError):
+        pass
 
 
 def _after_failed_review_step(state, ctx):
-    """The step that checked a review's findings failed: put back the outputs from before it, record the failure on
-    its outcome, count it as done (the run's own plan had completed), and stop reviewing."""
+    """The step that checked a review's findings failed: make the outputs equal to the backup from before it, empty
+    its manifest and replace its summary (so nothing of the failed attempt is harvested or read as a result), record
+    the failure on its outcome, count it as done (the run's own plan had completed), and stop reviewing. A step whose
+    outputs could not be restored keeps its failed outcome."""
     from cmbagent_lg.deep_research.nodes import _checkpoint
 
     k = rounds_done(state)
-    restored = _restore_outputs(state["work_dir"], k)
+    n = state.get("step_index", 1) - 1
+    wd = Path(state["work_dir"])
+    res = _restore_outputs(wd, k)
     outcomes = list(state.get("step_outcomes") or [])
     last = dict(outcomes[-1])
-    last.update(fulfilled=True, review_step_failed=True, review_reason=last.get("reason"),
-                reason=f"the check of review {k}'s findings failed ({last.get('reason')}); the outputs from before "
-                       f"it were restored ({restored} files) and the run continues")
+    rounds = int(getattr(ctx, "review_rounds", 2))
+    if "error" in res:
+        last.update(review_step_failed=True, review_restore_error=res["error"])
+        outcomes[-1] = last
+        print(f"[independent_review] the review step failed and its outputs could not be restored ({res['error']});"
+              " the step stays failed", file=sys.stderr, flush=True)
+        return {"step_outcomes": outcomes, "review_rounds_done": rounds}
+    note = (f"the check of review {k}'s findings failed ({last.get('reason')}); the outputs were made equal to those "
+            f"from before it ({res['restored']} file(s) put back, {len(res['removed'])} created by it removed)")
+    last.update(fulfilled=True, review_step_failed=True, review_reason=last.get("reason"), reason=note,
+                review_restore=res)
     outcomes[-1] = last
-    print(f"[independent_review] the review step failed; {restored} file(s) restored, the run continues",
-          file=sys.stderr, flush=True)
+    manifest = wd / "logs" / f"step_{n}_data_manifest.json"
     try:
-        _checkpoint(state.get("work_dir"), state["plan"], outcomes, state.get("step_summaries", []))
+        rec = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        rec.update(files=[], review_step_failed=True, note=note)
+        manifest.write_text(json.dumps(rec, indent=2))
+    except (OSError, ValueError):
+        pass
+    summaries = list(state.get("step_summaries") or [])
+    if summaries:
+        summaries[-1] = f"### Step {n} (engineer): review check\n\n({note}; nothing of it is a result)"
+    print(f"[independent_review] {note}; the run continues", file=sys.stderr, flush=True)
+    try:
+        _checkpoint(state.get("work_dir"), state["plan"], outcomes, summaries)
     except Exception:  # noqa: BLE001
         pass
-    return {"step_outcomes": outcomes, "review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
+    return {"step_outcomes": outcomes, "step_summaries": summaries, "review_rounds_done": rounds}
 
 
 def independent_review(state, runtime):
@@ -434,7 +490,12 @@ def _review_round(state, ctx):
         # Nothing to check: no further review either (the work has not changed since).
         return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
     backup = _backup_outputs(state["work_dir"], k)
-    print(f"[independent_review] outputs before the review step: {backup}", file=sys.stderr, flush=True)
+    if "skipped" in backup:
+        # Without a backup a failed fix could not be undone: the findings are recorded, not applied.
+        print(f"[independent_review] findings recorded but not applied: {backup['skipped']}", file=sys.stderr,
+              flush=True)
+        _note_round(logs, k, {"not_applied": backup["skipped"]})
+        return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
     plan = state["plan"]
     step = Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer", kind="review",
                 bullet_points=list(WORKFLOW_YAML["review_bullets"]) + format_findings(findings))

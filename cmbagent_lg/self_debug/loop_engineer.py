@@ -44,13 +44,16 @@ _GREP_MAX_MATCHES = 200
 _GREP_MAX_FILE_BYTES = 4 * 1024 * 1024
 _GLOB_MAX = 300
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache"}
-_SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH", re.I)
+# Names of variables that hold a secret value (not a name, a directory or a file path that merely mentions one).
+_SECRET_ENV = re.compile(r"(^|_)(API_?KEY|[A-Z]*_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_KEY)$", re.I)
 # Variables the shell never gets, whatever their name says: the endpoint registry names the key files, the agent
 # socket lets `ssh` and `git push` act as the user.
 _DROP_ENV = {"LLM_ENDPOINTS", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GOOGLE_APPLICATION_CREDENTIALS"}
 # Paths no tool reads or writes and no shell command may name (besides the registry and its key files).
 _DENIED_DIRS = ("~/.ssh", "~/.config/llm", "~/.aws", "~/.gnupg", "~/.config/gcloud", "~/.docker")
-_DENIED_NAMES = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|[\w.-]*\.env|env\.sh|\.netrc|[\w.-]*\.(key|pem|p12))$")
+# File names of credentials, refused outside the run directory only (a run may write its own `run.env`; a CA bundle
+# such as `cacert.pem` is not a credential, and private keys live under the denied directories).
+_DENIED_NAMES = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|[\w.-]*\.env|env\.sh|\.netrc|[\w.-]*\.key|id_(rsa|ed25519|ecdsa|dsa))$")
 _MAX_READ_FILE = 20 * 1024 * 1024          # bytes `read` loads from one file
 _MAX_SHELL_CAPTURE = 2 * 1024 * 1024       # bytes of a command's output read back (head and tail halves)
 _WALK_MAX_FILES = 20_000
@@ -116,7 +119,7 @@ class _Secrets:
         self.values: set = set()
         self.paths: list = [Path(os.path.expanduser(d)).resolve() for d in _DENIED_DIRS]
         for k, v in os.environ.items():
-            if (_SECRET_ENV.search(k) or k in _DROP_ENV) and v and len(v) >= 8:
+            if _SECRET_ENV.search(k) and v and len(v) >= 8:
                 self.values.add(v)
         reg = os.environ.get("LLM_ENDPOINTS")
         if reg:
@@ -142,17 +145,21 @@ class _Secrets:
             cls._inst = cls()
         return cls._inst
 
-    def denied(self, p: Path) -> bool:
+    def denied(self, p: Path, root: Optional[Path] = None) -> bool:
+        """`p` is credential material: under a denied directory, the registry or one of its key files, or, outside
+        the run directory `root`, a file named like a credential."""
         try:
             p = p.resolve()
         except OSError:
             return True
-        if _DENIED_NAMES.search(str(p)):
+        if any(p == d or d in p.parents for d in self.paths):
             return True
-        return any(p == d or d in p.parents for d in self.paths)
+        inside = root is not None and (p == root or root in p.parents)
+        return not inside and bool(_DENIED_NAMES.search(str(p)))
 
-    def named_in(self, command: str) -> Optional[str]:
-        """A denied path the command names, if any (its text, `~` and `$HOME` forms)."""
+    def named_in(self, command: str, root: Optional[Path] = None) -> Optional[str]:
+        """A denied path the command names in its text (plain, `~` and `$HOME` forms). Text only: see `Toolbox.shell`
+        for the layers that do not depend on how a path is spelled."""
         home = os.path.expanduser("~")
         text = command.replace("$HOME", home).replace("${HOME}", home).replace("~", home)
         for d in self.paths:
@@ -160,8 +167,31 @@ class _Secrets:
                 return str(d)
         for tok in re.split(r"[\s;|&<>()'\"`=]+", text):
             if tok and _DENIED_NAMES.search(tok):
-                return tok
+                p = Path(tok) if tok.startswith("/") else (root or Path.cwd()) / tok
+                if self.denied(p, root):
+                    return tok
         return None
+
+
+_SANDBOX: list = []
+
+
+def _sandbox_profile(paths) -> Optional[str]:
+    """A macOS sandbox profile that denies reading and writing `paths`, when `sandbox-exec` works here (it does
+    not inside another sandbox); None elsewhere."""
+    if not _SANDBOX:
+        ok = False
+        if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+            try:
+                ok = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                                    capture_output=True, timeout=10).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+        _SANDBOX.append(ok)
+    if not _SANDBOX[0]:
+        return None
+    rules = " ".join(f'(subpath "{p}")' if Path(p).is_dir() else f'(literal "{p}")' for p in paths)
+    return f"(version 1)(allow default)(deny file-read* file-write* {rules})"
 
 
 def redact(text: str) -> str:
@@ -242,9 +272,17 @@ class Toolbox:
         sec = _Secrets.get()
         env = {k: v for k, v in os.environ.items()
                if not _SECRET_ENV.search(k) and k not in _DROP_ENV and v not in sec.values
-               and not (v.startswith("/") and sec.denied(Path(v)))}
+               and not (v.startswith("/") and sec.denied(Path(v), self.root))}
         bindir = str(Path(self.python).parent)
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        # A scratch home: `~`, however it is spelled in a command, reaches no credential; the user's own
+        # site-packages stay importable.
+        import site
+
+        env.setdefault("PYTHONUSERBASE", site.getuserbase())
+        home = self.outputs_dir.parent / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(home)
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("MPLBACKEND", "Agg")
         return env
@@ -253,7 +291,7 @@ class Toolbox:
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
         if not command or not command.strip():
             return "Error: empty command."
-        bad = _Secrets.get().named_in(command)
+        bad = _Secrets.get().named_in(command, self.root)
         if bad:
             return f"Error: the command names {bad}, which holds credentials; it was not run."
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
@@ -268,8 +306,12 @@ class Toolbox:
         t0 = time.time()
         timed_out = False
         with open(out_path, "wb") as fh:
+            argv = ["/bin/bash", "-c", command]
+            profile = _sandbox_profile([str(x) for x in _Secrets.get().paths])
+            if profile:
+                argv = ["/usr/bin/sandbox-exec", "-p", profile] + argv
             try:
-                proc = subprocess.Popen(["/bin/bash", "-c", command], cwd=str(self.root), stdout=fh,
+                proc = subprocess.Popen(argv, cwd=str(self.root), stdout=fh,
                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                         start_new_session=True, env=self._env())
             except OSError as e:
@@ -309,7 +351,7 @@ class Toolbox:
     # files
     def read(self, path: str, offset: int = 1, limit: int = MAX_LINES) -> str:
         p = self._path(path)
-        if _Secrets.get().denied(p):
+        if _Secrets.get().denied(p, self.root):
             return f"Error: {path} holds credentials; it is not readable."
         if not p.exists():
             return f"Error: no such file or directory: {path}"
@@ -355,7 +397,7 @@ class Toolbox:
 
     def _write(self, path: str, content: str) -> str:
         p = self._path(path)
-        if not self._inside(p) or _Secrets.get().denied(p):
+        if not self._inside(p) or _Secrets.get().denied(p, self.root):
             return f"Error: {path} is outside the run directory; write only inside it."
         if p.is_dir():
             return f"Error: {path} is a directory."
@@ -370,7 +412,7 @@ class Toolbox:
 
     def _edit(self, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
         p = self._path(path)
-        if not self._inside(p) or _Secrets.get().denied(p):
+        if not self._inside(p) or _Secrets.get().denied(p, self.root):
             return f"Error: {path} is outside the run directory; edit only inside it."
         if not p.is_file():
             return f"Error: no such file: {path}"
@@ -399,7 +441,7 @@ class Toolbox:
             return f"Error: invalid regular expression: {e}"
         base = self._path(path)
         sec = _Secrets.get()
-        if sec.denied(base):
+        if sec.denied(base, self.root):
             return f"Error: {path} holds credentials; it is not searched."
         if not base.exists():
             return f"Error: no such file or directory: {path}"
@@ -412,7 +454,7 @@ class Toolbox:
                 break
             if include and not fnmatch.fnmatch(f.name, include):
                 continue
-            if not _is_regular(f) or sec.denied(f):
+            if not _is_regular(f) or sec.denied(f, self.root):
                 continue
             try:
                 if f.stat().st_size > _GREP_MAX_FILE_BYTES:
@@ -433,7 +475,7 @@ class Toolbox:
 
     def glob(self, pattern: str, path: str = ".") -> str:
         base = self._path(path)
-        if _Secrets.get().denied(base):
+        if _Secrets.get().denied(base, self.root):
             return f"Error: {path} holds credentials; it is not listed."
         if not base.is_dir():
             return f"Error: not a directory: {path}"
@@ -725,6 +767,32 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
     return LoopControl()
 
 
+_ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__"}
+_TREE_MAX_FILES = 50_000
+
+
+def file_states(root) -> dict:
+    """{relative path: (mtime_ns, size)} of the run directory's files outside the engine's own directories."""
+    root = Path(root)
+    out: dict = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = Path(dirpath).relative_to(root)
+        if rel.parts and rel.parts[0] in _ENGINE_DIRS:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if not (not rel.parts and d in _ENGINE_DIRS)]
+        for f in filenames:
+            p = Path(dirpath) / f
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            out[str(p.relative_to(root))] = (st.st_mtime_ns, st.st_size)
+            if len(out) >= _TREE_MAX_FILES:
+                return out
+    return out
+
+
 def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, transcript: _Transcript) -> str:
     """The model's account of a loop a budget ended: one call with no tools. "" when it fails."""
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -759,6 +827,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     from cmbagent_lg.self_debug.prompts import LOOP_ENGINEER_YAML as Y
 
     t0 = time.time()
+    before = file_states(work_dir)
     deadline = t0 + float(ctx.engineer_loop_max_wall_s)
     script_rel = f"codebase/step_{step_number}.py"
     logs = Path(logs_dir) if logs_dir else Path(work_dir) / "logs"
@@ -811,10 +880,12 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     finally:
         killed = box.kill_background()
     stats["stop"] = stats["stop"] or ("error" if error else "done")
+    after = file_states(work_dir)
+    written = sorted(k for k, v in after.items() if before.get(k) != v)
     res = {"final_text": redact(final_text.strip()), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
-           "wall_s": round(time.time() - t0, 1), "background_killed": killed, "compactions": len(stats["summaries"]),
+           "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written, "compactions": len(stats["summaries"]),
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "

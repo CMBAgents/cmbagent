@@ -226,7 +226,7 @@ def test_findings_become_the_next_step(tmp_path, monkeypatch):
 
     monkeypatch.setattr(review, "review_once", fake)
     out = review.independent_review(_state(_run_dir(tmp_path), [ENG, RES]), SimpleNamespace(context=ctx()))
-    assert (tmp_path / "logs" / "pre_review_1" / "q.json").exists()
+    assert (tmp_path / "logs" / "pre_review_1" / "files" / "q.json").exists()
     assert calls == [None]                                                  # one sample by default, a first review
     steps = out["plan"].sub_tasks
     assert [s.sub_task_agent for s in steps] == ["engineer", "engineer", "researcher"]
@@ -413,7 +413,7 @@ def test_a_failed_review_step_restores_the_outputs_and_lets_the_run_go_on(tmp_pa
     after = review.independent_review(state, SimpleNamespace(context=ctx()))
     assert (wd / "q.json").read_text() == '{"q": 4}'
     last = after["step_outcomes"][-1]
-    assert last["fulfilled"] and last["review_step_failed"] and "restored" in last["reason"]
+    assert last["fulfilled"] and last["review_step_failed"] and "made equal" in last["reason"]
     assert after["review_rounds_done"] == 2
     assert route_after_review({**state, **after}, SimpleNamespace(context=ctx())) == "run_step"   # the report step
 
@@ -453,3 +453,54 @@ def test_an_earlier_runs_loop_logs_are_set_aside(tmp_path):
     assert not (logs / "step_2_loop_attempt_3_report.md").exists() and (logs / "deep_research_run.json").exists()
     moved = list(logs.glob("earlier_run_*/step_2_loop_attempt_3_report.md"))
     assert len(moved) == 1
+
+
+# ── opt-in path fixes (re-check R1, R2, R3) ──────────────────────────────
+
+
+def _failed_review_state(wd, plan):
+    return {"plan": plan, "work_dir": str(wd), "step_index": 3, "review_rounds_done": 1,
+            "step_summaries": ["### Step 1 (engineer): compute", "### Step 2 (engineer): code of the failed check"],
+            "step_outcomes": [{"step_number": 1, "fulfilled": True},
+                              {"step_number": 2, "fulfilled": False, "reason": "attempts used up"}]}
+
+
+def test_a_failed_review_step_leaves_nothing_of_its_own(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: {"findings": [{"title": "t", "action": "a"}]})
+    plan = review.independent_review(_state(wd, [ENG, RES]), SimpleNamespace(context=ctx()))["plan"]
+    (wd / "data" / "new_from_failed_step.png").write_bytes(b"png")       # created by the failing check
+    (wd / "extra.json").write_text("{}")
+    (wd / "q.json").write_text('{"q": "broken"}')
+    (wd / "logs" / "step_2_data_manifest.json").write_text(json.dumps(
+        {"files": [{"path": "data/new_from_failed_step.png"}]}))
+    after = review.independent_review(_failed_review_state(wd, plan), SimpleNamespace(context=ctx()))
+    assert not (wd / "data" / "new_from_failed_step.png").exists() and not (wd / "extra.json").exists()
+    assert (wd / "q.json").read_text() == '{"q": 4}' and (wd / "data" / "metrics.json").exists()
+    assert json.loads((wd / "logs" / "step_2_data_manifest.json").read_text())["files"] == []
+    assert "nothing of it is a result" in after["step_summaries"][-1]
+    assert sorted(after["step_outcomes"][-1]["review_restore"]["removed"]) == ["data/new_from_failed_step.png", "extra.json"]
+
+
+def test_without_a_backup_the_findings_are_recorded_not_applied(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    monkeypatch.setattr(review, "_BACKUP_MAX_BYTES", 10)
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: {"findings": [{"title": "t", "action": "a"}]})
+    out = review.independent_review(_state(wd, [ENG, RES]), SimpleNamespace(context=ctx()))
+    assert "plan" not in out and out["review_rounds_done"] == 2
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert "more than the 10" in rec["not_applied"] and rec["findings_sent"]
+
+
+def test_a_failed_review_step_without_a_usable_backup_stays_failed(tmp_path):
+    wd = _run_dir(tmp_path)
+    plan = Plan(sub_tasks=[ENG, ENG.model_copy(update={"kind": "review"}), RES])
+    after = review.independent_review(_failed_review_state(wd, plan), SimpleNamespace(context=ctx()))
+    last = after["step_outcomes"][-1]
+    assert not last["fulfilled"] and "no usable backup" in last["review_restore_error"]
+
+
+def test_a_spent_loop_budget_is_an_exhausted_step_not_a_model_failure():
+    from cmbagent_lg.deep_research.nodes import _engineer_model_reason, _step_exhausted
+    sub = {"loop_step_budget_spent": "used up", "attempts": 2}
+    assert _step_exhausted(sub, ENG, ctx(max_n_attempts=6)) and _engineer_model_reason(sub) is None

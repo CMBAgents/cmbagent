@@ -553,7 +553,8 @@ def test_key_material_is_neither_readable_nor_named_nor_leaked(tmp_path, secrets
     assert "credentials" in b.read(str(keyf)) and "sk-TESTSECRET" not in b.grep("sk-", str(home / "keys"))
     assert "credentials" in b.grep("sk-", str(keyf))
     assert "credentials" in b.shell(f"cat {keyf}") and "credentials" in b.shell("cat ~/.ssh/id_test")
-    assert "credentials" in b.shell("cat $HOME/reg.json") and "credentials" in b.shell("cat ./.env")
+    (home / "app.env").write_text("X=1")
+    assert "credentials" in b.shell("cat $HOME/reg.json") and "credentials" in b.shell(f"cat {home / 'app.env'}")
     env = b.shell("env")
     assert "LLM_ENDPOINTS" not in env and "SSH_AUTH_SOCK" not in env and "tok-ABCDEFGH12345" not in env
     tools = {t.name: t for t in L.make_tools(b, L._Transcript(tmp_path / "t.jsonl"), _notes())}
@@ -579,7 +580,8 @@ def test_the_step_budget_across_attempts_ends_the_step(tmp_path, monkeypatch):
     c = ctx(engineer_loop_max_wall_s=100)
     out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 2, "loop_wall_used": 290.0},
               SimpleNamespace(context=c))
-    assert out["engineer_model_failed"] and not out["current_step_verdict"].fulfilled
+    assert out["loop_step_budget_spent"] and not out.get("engineer_model_failed")
+    assert not out["current_step_verdict"].fulfilled
     assert nodes.route_after_engineer(out, None) == "__end__"
 
 
@@ -628,3 +630,70 @@ def test_a_new_loop_starts_its_transcript_afresh(tmp_path):
     t = L._Transcript(p)
     t.add(kind="start")
     assert '"old"' not in p.read_text()
+
+
+# ── opt-in path fixes (re-check R4, R5, M1, M3) ──────────────────────────
+
+
+def test_only_real_secrets_are_redacted_and_only_real_credentials_refused(tmp_path, secrets_home, monkeypatch):
+    home, keyf = secrets_home
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Example Person")
+    monkeypatch.setenv("PASSWORD_STORE_DIR", str(tmp_path / "store"))
+    L._Secrets._inst = None
+    run = tmp_path / "run"
+    run.mkdir()
+    b = box(run)
+    tools = {t.name: t for t in L.make_tools(b, L._Transcript(None), _notes())}
+    assert "Example Person" in tools["shell"].invoke({"command": "echo author,Example Person"})
+    assert "Wrote" in b.write("data/run.env", "A=1") and "A=1" in b.read("data/run.env")
+    assert "Error" not in b.shell("echo hi > data/other.env && cat data/other.env")
+    bundle = tmp_path / "lib" / "cacert.pem"
+    bundle.parent.mkdir()
+    bundle.write_text("-----BEGIN CERTIFICATE-----")
+    assert "BEGIN CERTIFICATE" in b.read(str(bundle))
+    assert "sk-TESTSECRET" not in tools["shell"].invoke({"command": "echo sk-TESTSECRET-123456789"})
+
+
+def test_the_shell_home_is_a_scratch_home(tmp_path, secrets_home):
+    home, _ = secrets_home
+    (home / ".ssh" / "config").write_text("Host secret-host")
+    run = tmp_path / "run"
+    run.mkdir()
+    out = box(run).shell("cat ~/.s''sh/config; echo HOME=$HOME")
+    assert "secret-host" not in out and str(run) in out
+
+
+def test_a_spelled_out_credential_path_is_blocked_by_the_sandbox(tmp_path, secrets_home):
+    home, _ = secrets_home
+    if L._sandbox_profile([]) is None:
+        pytest.skip("no working sandbox-exec here")
+    (home / ".ssh" / "config").write_text("Host secret-host")
+    run = tmp_path / "run"
+    run.mkdir()
+    cmd = f"python -c \"print(open('{home}' + '/.s' + 'sh/config').read())\""
+    assert "secret-host" not in box(run).shell(cmd)
+
+
+def test_an_internal_loop_error_is_not_a_model_failure(tmp_path, monkeypatch):
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import nodes
+    monkeypatch.setattr(L, "run_loop", lambda *a, **k: (_ for _ in ()).throw(TypeError("bad argument")))
+    step = Step(sub_task="Compute", sub_task_agent="engineer", bullet_points=["b"])
+    eng = nodes.engineer.__wrapped__ if hasattr(nodes.engineer, "__wrapped__") else nodes.engineer
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}, SimpleNamespace(context=ctx()))
+    assert "internal error" in out["loop_engineer_code"].python_code and not out.get("engineer_model_failures")
+    monkeypatch.setattr(L, "run_loop", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("refused")))
+    out = eng({"step": step, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}, SimpleNamespace(context=ctx()))
+    assert out["engineer_model_failures"] == 1 and out["engineer_model_error"]
+
+
+def test_files_the_loop_wrote_reach_the_manifest(tmp_path, monkeypatch):
+    from cmbagent_lg.self_debug import nodes
+    res, _ = run(tmp_path, monkeypatch, [
+        call("write", path="data/fig.png", content="png"),
+        call("write", path="codebase/step_1.py", content=SCRIPT),
+        call("shell", command="python codebase/step_1.py"), AIMessage("done")])
+    assert res["written"] == ["data/fig.png"]                            # engine directories are not listed
+    manifest = nodes._add_loop_written({"loop_written": res["written"]}, [{"path": "data/out.json"}], tmp_path)
+    assert manifest[-1]["path"] == "data/fig.png" and manifest[-1]["change"] == "written_by_loop"
+    assert nodes._add_loop_written({}, [], tmp_path) == []

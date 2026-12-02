@@ -23,7 +23,7 @@ DeepSeek v4.1 flash, two Kimi K3.1 Pro).
 | Retry | Model calls: exponential backoff from 2 s capped at 10 s per gap, 10 retries, retry-after honoured up to 15 min, at most 3 retries of timed-out attempts. The benchmark set the request timeout to 30 min. | `model-retry.ts:11-90`, `session/runner/retry.ts` |
 | Doom loop | Not implemented in 5bd404bb: `doom_loop` survives only as a legacy permission key (the benchmark set it to allow). | `v1/config/permission.ts:27` |
 | Background processes | Background shells are session jobs; `opencode run` does not exit while one runs (`background_wait`). In the dry run d1 it waited 34 min for a convergence check the model had backgrounded. | `session/background.ts`, `packages/cli/src/run/noninteractive.ts:475` |
-| Limits from the harness | DeepSeek: context 65536, output 16000, no reasoning budget in the request (thinking counts against the 16000); Kimi: context 200000, output 32000, reasoning effort high. | `bench/harness_opencode.py` (flamingo-autoresearch) |
+| Limits from the harness | DeepSeek: context 65536, output 16000, no reasoning budget in the request (thinking counts against the 16000); Kimi: context 200000, output 32000, reasoning effort high. | the benchmark's opencode harness |
 
 ## What the traces show
 

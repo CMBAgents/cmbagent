@@ -376,8 +376,10 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
                                    engineer_loop_max_tokens=min(int(ctx.engineer_loop_max_tokens), tokens_left))
     try:
         res = _loop.run_loop(loop_ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
-    except Exception as err:  # noqa: BLE001 - any loop error fails the attempt (two in a row end the step)
-        return _engineer_model_failure(state, n, attempts, err)
+    except Exception as err:  # noqa: BLE001 - classified below; never ends the run
+        if _is_model_error(err):
+            return _engineer_model_failure(state, n, attempts, err)
+        return _loop_internal_error(state, n, attempts, err, check_entries)
     logs = _logs_dir(state)
     if logs is not None and res.get("final_text"):
         (logs / f"step_{n}_loop_attempt_{attempts}_report.md").write_text(res["final_text"])
@@ -386,6 +388,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
     return {
         "raw_engineer": explanation,
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
+        "loop_written": list(res.get("written") or []),
         "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
         "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("tokens") or 0),
         "attempts": attempts,
@@ -397,13 +400,38 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
     }
 
 
+def _is_model_error(err: BaseException) -> bool:
+    """A failure of the model call or its transport (timeout, 5xx, rate limit, connection, a refused request),
+    as opposed to an error in the engine's own code."""
+    # `model_failure_types` includes ValueError (an unusable structured answer), too broad for loop code.
+    if isinstance(err, transient_model_errors() + (ConnectionError, TimeoutError)):
+        return True
+    root = type(err).__module__.split(".")[0]
+    return root in ("openai", "anthropic", "httpx", "httpcore", "google", "langchain_openai", "requests", "urllib3")
+
+
+def _loop_internal_error(state: DebugState, n: int, attempts: int, err: BaseException, check_entries: list) -> DebugState:
+    """An error in the loop's own code (not the model's): logged with its traceback as such, and this attempt fails
+    with a script that states it; the next attempt may run."""
+    import traceback
+
+    detail = f"{type(err).__name__}: {' '.join(str(err).split())[:300]}"
+    print(f"[engineer] step {n} attempt {attempts}: INTERNAL ERROR in the loop engineer ({detail}); this attempt "
+          f"fails\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+    reason = f"the loop engineer stopped on an internal error ({detail}), so this attempt has no script"
+    return {"raw_engineer": reason, "attempts": attempts,
+            "loop_engineer_code": _failing_script(reason, "The loop engineer failed on an internal error."),
+            "api_preflight_report": None, "bypass_after_fault_report": None, "engineer_model_error": None,
+            **_checks.extend(state, check_entries)}
+
+
 def _loop_step_budget_spent(state: DebugState, n: int, attempts: int, factor: float) -> DebugState:
     """The step's loops have used their share (`engineer_loop_step_factor`): the step ends not fulfilled."""
     why = (f"the step's loop-engineer attempts used up their budget ({factor:g} times one attempt's wall time and "
            f"tokens: {float(state.get('loop_wall_used') or 0):.0f} s, {int(state.get('loop_tokens_used') or 0)} "
            f"tokens) before attempt {attempts}")
     print(f"[engineer] step {n}: {why}; the step ends", file=sys.stderr, flush=True)
-    return {"raw_engineer": "", "attempts": attempts, "engineer_model_failed": why,
+    return {"raw_engineer": "", "attempts": attempts, "loop_step_budget_spent": why,
             "current_step_verdict": StepVerdict(fulfilled=False, unmet_requirements=[why], feedback=why)}
 
 
@@ -458,7 +486,7 @@ def _engineer_model_failure(state: DebugState, n: int, attempts: int, err: BaseE
 def route_after_engineer(state: DebugState, runtime: Runtime[PlanContext]) -> str:
     """END when consecutive engineer model failures ended the step (`_engineer_model_failure`), else
     format_engineer."""
-    return END if state.get("engineer_model_failed") else "format_engineer"
+    return END if state.get("engineer_model_failed") or state.get("loop_step_budget_spent") else "format_engineer"
 
 
 def _input_search_note(state: DebugState, attempts: int) -> str:
@@ -961,6 +989,7 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     if returncode != 0 and not timed_out:
         _record_api_fact(ctx, code, stderr, stdout, state.get("work_dir"))
 
+    manifest = _add_loop_written(state, manifest, run_cwd)
     if codebase is not None:
         (codebase / f"step_{n}.log").write_text(
             _run_log(returncode, timed_out, execution_elapsed_s, stdout, stderr)
@@ -994,6 +1023,31 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         fact = _initial_input_dir_empty(state, ctx, data_dir, data_baseline)
         if fact is not None:
             out["input_dir_empty"] = fact
+    return out
+
+
+def _add_loop_written(state: DebugState, manifest: list, run_cwd) -> list:
+    """The manifest with the files the attempt's loop engineer wrote that the rerun did not rewrite
+    (`change: "written_by_loop"`), so they reach the evaluator, later steps and a caller's harvest of the step's
+    outputs. Unchanged for the one-shot engineer."""
+    written = state.get("loop_written") or []
+    if not written or run_cwd is None:
+        return manifest
+    have = {m.get("path") for m in manifest}
+    out = list(manifest)
+    added = []
+    for rel in written:
+        p = Path(run_cwd) / rel
+        if rel in have or not p.is_file():
+            continue
+        st = p.stat()
+        out.append({"path": rel, "bytes": st.st_size, "change": "written_by_loop",
+                    "modified": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")})
+        added.append(rel)
+    if added:
+        print(f"[executor] {len(added)} file(s) the loop engineer wrote and the rerun did not rewrite are listed in the "
+              f"manifest as written_by_loop: {', '.join(added[:8])}{' ...' if len(added) > 8 else ''}",
+              file=sys.stderr, flush=True)
     return out
 
 

@@ -52,20 +52,41 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 
 ### Safety of the loop engineer
 
-- The loop is refused under `CMBAGENT_LG_REMOTE_EXECUTOR`, and the one-shot engineer writes that step instead:
-  otherwise its shell would run model-written commands on the engine host while the executor uses the guest.
-- What the shell never gets:
-  - secret-looking variables;
-  - the endpoint registry variable;
-  - the SSH agent socket.
-- No tool reads, writes, searches or names in a command any of these:
-  - `~/.ssh`, `~/.config/llm` and the other credential directories;
-  - the registry and its key files;
-  - `.env` and `env.sh` files;
-  - key files.
-- Known secret values (environment and registry keys) are redacted from tool results, transcripts and review prompts.
-- This is a guard, not a sandbox: for untrusted tasks, run the engine itself under a sandbox (sandbox-exec, bwrap or
-  a container).
+- **Remote execution.** The loop is refused under `CMBAGENT_LG_REMOTE_EXECUTOR`, and the one-shot engineer writes
+  that step instead: its shell would otherwise run on the engine host while the executor uses the guest.
+- **What is guarded:**
+  - **Environment.** The shell does not get variables named like secrets (`*_API_KEY`, `*_KEY`, `*_TOKEN`,
+    `*_SECRET`, `*PASSWORD`, `*CREDENTIALS`), the endpoint registry variable, or the SSH agent socket.
+  - **Home.** Its `HOME` is a scratch directory under the step's loop logs. `~`, however a command spells it, reaches
+    no credential, and the user's own site-packages stay importable.
+  - **Files.** `read`, `write`, `edit`, `grep` and `glob` refuse the credential directories (`~/.ssh`,
+    `~/.config/llm`, `~/.aws`, `~/.gnupg`, gcloud and docker configuration) and the registry with its key files.
+    Outside the run directory they also refuse files named like credentials (`.env`, `*.env`, `env.sh`, `.netrc`,
+    `*.key`, `id_*` keys).
+  - **Commands.** A command that names one of these paths in its text is refused.
+  - **macOS sandbox.** On macOS, when `sandbox-exec` works (not inside another sandbox), every shell command runs
+    under a profile that denies reading and writing the credential directories and key files, however the path is
+    built (for instance from strings joined inside a script).
+  - **Redaction.** The values of secret variables and of the registry's keys are redacted from tool results,
+    transcripts, accounts and review prompts.
+- **What is not guarded:**
+  - On Linux, or inside another sandbox, there is no file-system sandbox: a command that builds an absolute path to
+    a key file at run time can read it.
+  - The executor reruns the step's script with the engine's full environment, so the two environment policies stay
+    separate.
+  - Network access and process signals are not restricted.
+  - For untrusted tasks, run the whole engine under a sandbox (sandbox-exec, bwrap or a container) that has no
+    access to credentials.
+- **Outputs.** Files the loop wrote that the final rerun did not rewrite are listed in the step's manifest as
+  `written_by_loop`, so the evaluator, later steps and a caller's harvest see them.
+- **Budgets.** A step whose loops used up `engineer_loop_step_factor` times one attempt's budget ends as exhausted
+  (the adaptive replanner may rewrite it), not as a model failure. An error in the loop's own code fails the
+  attempt as an internal error, with its traceback logged. Only model and transport errors count as model
+  failures.
+- **Review.**
+  - A failed review-check step leaves nothing of its own: the covered outputs (top-level files, `data/`, the step
+    scripts) are made equal to the backup, files it created are removed, and its manifest and summary are emptied.
+  - When the outputs are too large to back up (over 200 MB), the findings are recorded and not applied.
 
 ## Workflow types
 

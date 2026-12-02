@@ -842,6 +842,8 @@ def _step_exhausted(sub_state: dict, step: Step, ctx) -> bool:
     """
     if sub_state.get("unfulfillable"):
         return False
+    if sub_state.get("loop_step_budget_spent") and getattr(step, "sub_task_agent", None) == "engineer":
+        return True                           # the loops spent the step's budget: the step, not the server
     if _engineer_model_reason(sub_state):     # the model server failed, not the plan
         return False
     if sub_state.get("data_fixer_format") == "missing":
