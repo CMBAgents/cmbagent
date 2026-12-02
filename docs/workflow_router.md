@@ -72,13 +72,14 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 - **What is not guarded:**
   - On Linux, or inside another sandbox, there is no file-system sandbox: a command that builds an absolute path to
     a key file at run time can read it.
-  - The executor reruns the step's script with the engine's full environment, so the two environment policies stay
-    separate.
+  - The executor runs the step's script with the engine's full environment. When it takes the loop's final run
+    instead (see below), that run had the loop shell's environment: no secret variables, a scratch `HOME`.
   - Network access and process signals are not restricted.
   - For untrusted tasks, run the whole engine under a sandbox (sandbox-exec, bwrap or a container) that has no
     access to credentials.
-- **Outputs.** Files the loop wrote that the final rerun did not rewrite are listed in the step's manifest as
-  `written_by_loop`, so the evaluator, later steps and a caller's harvest see them.
+- **Outputs.** Files the loop wrote that the step's run (the executor's, or the loop's final run it took) did not
+  write are listed in the step's manifest as `written_by_loop`, so the evaluator, later steps and a caller's harvest
+  see them.
 - **Budgets.** A step whose loops used up `engineer_loop_step_factor` times one attempt's budget ends as exhausted
   (the adaptive replanner may rewrite it), not as a model failure. An error in the loop's own code fails the
   attempt as an internal error, with its traceback logged. Only model and transport errors count as model
@@ -87,6 +88,99 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
   - A failed review-check step leaves nothing of its own: the covered outputs (top-level files, `data/`, the step
     scripts) are made equal to the backup, files it created are removed, and its manifest and summary are emptied.
   - When the outputs are too large to back up (over 200 MB), the findings are recorded and not applied.
+
+### The final run
+
+A benchmark pilot of 12 cases showed the loop close to opencode in accuracy but 3-10 times slower. In one case the
+loop finished, the executor ran the whole script again (1,404 s) and it crashed at its last line while writing the
+answer (a `%` in a notes string read as a format specifier). The step failed, a new 77-minute loop delivered the same
+fault, and the executor ran 1,234 s again to the same crash. An error in the script must surface inside the loop,
+where one edit fixes it, and a verified run must not be repeated.
+
+- **Stop rule.** A loop step is done only after its final run: `python codebase/step_N.py` from the run directory,
+  with no arguments, to the end with exit code 0, and nothing changed since.
+  - The shell runs exactly that command as the executor does: the engine's interpreter, stdout and stderr apart,
+    the step's execution timeout unless the model asks for less.
+  - When the model replies without a tool call and that run is missing or out of date, the loop runs the script
+    itself and shows the model the output. The run is bounded by the remaining wall budget and the execution
+    timeout.
+  - After a failed run that is still current, the model is sent back with a note.
+  - At most three such turns per loop (`_MAX_FINAL_RUN_TURNS`).
+- **Record.** `logs/step_N_final_run.json` (`self_debug/final_run.py`) holds:
+  - the script's sha256 and those of the other top-level scripts of `codebase/`;
+  - the interpreter, exit code, timeout and wall time;
+  - the paths of stdout and stderr, kept whole beside the loop's shell outputs;
+  - the run directory as the manifest walk sees it before and after the run;
+  - the files the run wrote, with their sha256 (by size and time above 256 MB).
+
+  Files the script reads are not recorded: telling them apart would need an audit hook in the interpreter, and the
+  run would no longer be the engine's.
+- **Reuse.** The executor takes the record as its run, and logs `REUSED the loop's final run`, when all of these
+  hold:
+  - `loop_trust_final_run` is on (the default);
+  - the run exited 0 without a timeout, with the engine's interpreter;
+  - the script it is given has the recorded hash, and no other top-level script of `codebase/` changed;
+  - the run directory is exactly as the run left it (size, mtime, ctime and inode of every file), and both walks
+    were complete.
+
+  Otherwise it runs the script and logs why it did not reuse the record. `loop_trust_final_run=False` always runs
+  it, and the loop's prompt then says so.
+- **What downstream reads.** The manifest is built from the recorded walks by the same `attempt_manifest.build`.
+  `step_N.log`, `logs/step_N_data_manifest.json` and the step history (a clean write) are written as after a run.
+  So `output_postcondition`, both evaluators, later steps and the review read what a rerun would give them.
+  - The one difference: a file the final run created is listed as `new` rather than `modified`, which is what it
+    is.
+- **Not covered.** A file outside the run directory that changes between the loop's end and the executor.
+
+### Compaction
+
+The same pilot's time breakdown showed compaction on 1,134 of the 1,335 loop calls. Each compaction added 33-88 s
+against about 4 s for a turn without one, an estimated 55 % of all wall time, while the prompts averaged only
+33-36k tokens.
+
+**Cause.** LangChain's `SummarizationMiddleware` compacts when either of two sizes reaches the trigger:
+- the estimated conversation;
+- the `total_tokens` the provider reported for the last call.
+
+The trigger was computed for the conversation alone, with the system prompt subtracted. The reported number also
+counts the system prompt and the call's own output, thinking included. So after one compaction, the next call
+still reported more than the trigger (system prompt + summary + kept third + output) and compaction ran again,
+turn after turn. `tests/test_loop_compaction.py` reproduces it: 20 turns of 2k tokens under a 29k trigger, each
+call reporting 36k (14k system prompt, 6k output). The base middleware compacted on 15 of the 22 calls; the loop
+now compacts once.
+
+The transcript also recorded each compaction one call late: the record was written by the budget middleware,
+which runs before the summarization middleware.
+
+**Fix** (`loop_engineer._compaction_middleware`, `compaction_sizes`):
+- Only the estimated conversation size triggers compaction, at 85 % of the room the window leaves it.
+- It keeps 30 % of the trigger verbatim and cuts the summary at 15 %, so a compaction ends near half the trigger.
+- It never runs on two calls in a row, unless the conversation would not fit the next call.
+- The summary call's tokens count in the token budget, and its time in the loop's model time.
+- Both reach `logs/timing.json` (`compactions`, `compaction_s`, `compaction_tokens` per loop).
+- The transcript records each compaction when it happens, with its size before and after.
+- A failed summary call leaves the conversation as it is, instead of replacing it with the error text.
+
+**Half-budget reminder.** In three pilot cases the first 90-minute loop ended on its wall budget without any script.
+A loop that reaches half its wall time, tool calls or tokens without the step's script is now told once to write
+and run it, and to refine it afterwards.
+
+### Timing record
+
+With the layer on, `logs/timing.json` (`workflow/run_timing.py`) is rewritten after every timed phase, cumulative
+over the run:
+- **Phases.** Router, planning, engineer (the loop), checks (pre-flights and `output_postcondition`), executor
+  (with how many runs were reused and their script time), evaluators, replanning and review. The total is their sum.
+- **Per step.**
+  - The step's wall time and its own phases.
+  - Each loop: wall, model and tool time, the time of the final runs the loop made itself, calls, stop reason and
+    final-run state.
+  - Each executor pass: total and script time, reused or not.
+- **Review rounds.** One entry per round, with its time.
+
+Model time counts every model call of the loop: compaction and the closing account included. Tool time is summed
+over calls, so parallel calls overlap. The router and the planner run before the run directory is known: their
+time reaches the file only when planning and execution run in one process. A default run writes no such file.
 
 ## Workflow types
 

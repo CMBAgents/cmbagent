@@ -434,7 +434,19 @@ def _after_failed_review_step(state, ctx):
 def independent_review(state, runtime):
     """Review the work after the last engineer step; with findings, insert the step that checks them. After that
     step fails, restore the outputs from before it and let the run go on (`_after_failed_review_step`). Never
-    raises."""
+    raises. A pass that did something is timed in `logs/timing.json` (`run_timing.review_done`)."""
+    t0 = time.perf_counter()
+    out = _independent_review(state, runtime)
+    try:
+        from cmbagent_lg.workflow import run_timing
+
+        run_timing.review_done(runtime.context, state.get("work_dir"), time.perf_counter() - t0, out)
+    except Exception:  # noqa: BLE001 - timing is a record, never a cause of failure
+        pass
+    return out
+
+
+def _independent_review(state, runtime):
     ctx = runtime.context
     plan = state.get("plan")
     outcomes = state.get("step_outcomes") or []

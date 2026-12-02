@@ -212,6 +212,13 @@ class DebugState(TypedDict, total=False):
     # Run-directory files the last loop wrote (`loop_engineer.run_loop`); the executor lists those its rerun did
     # not rewrite in the step's manifest.
     loop_written: List[str]
+    # The loop's successful final run of the attempt's script (`final_run.summary`: attempt, script hash, exit code,
+    # wall time), offered to the executor, which takes it as its run when nothing changed since
+    # (`nodes._reuse_loop_final_run`); None once the executor has run, and on every one-shot attempt.
+    loop_final_run: Optional[dict]
+    # Set by the executor when it took the loop's final run instead of running the script: the record's path, who
+    # ran it, its wall time and the script's hash. None after a real run that followed an offer.
+    execution_reused: Optional[dict]
     current_code: EngineerResponse
 
     # Executor

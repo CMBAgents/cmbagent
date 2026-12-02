@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from typing import List, Literal, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -125,7 +126,11 @@ def route_workflow(state, runtime):
     ctx = runtime.context
     if not layer_on(ctx):
         return {}
+    t0 = time.perf_counter()
     choice = choose_workflow(ctx)
+    from cmbagent_lg.workflow import run_timing
+
+    run_timing.add(ctx, None, "router", time.perf_counter() - t0)
     print(f"[workflow] {choice.workflow}: " + " | ".join(choice.reasons), file=sys.stderr, flush=True)
     out = {"workflow": choice.workflow, "workflow_reasons": list(choice.reasons)}
     if choice.workflow == "single":

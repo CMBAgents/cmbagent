@@ -412,9 +412,13 @@ def loop_engineer_instructions(
     if api_digest:
         preflight_block = preflight_block + api_digest + "\n"
     habits = LOOP_ENGINEER_YAML["habits"] if getattr(ctx, "engineer_loop_habits", True) else ""
+    # Whether the engine takes the loop's final run as the step's run (`final_run.py`), or runs the script again.
+    use = "final_run_use_reused" if getattr(ctx, "loop_trust_final_run", True) else "final_run_use_rerun"
+    final_run_use = " ".join(LOOP_ENGINEER_YAML[use].format_map(SafeDict(**tool_facts)).split())
     return LOOP_ENGINEER_YAML["instructions"].format_map(
         SafeDict(
             habits=habits,
+            final_run_use=final_run_use,
             main_task=ctx.main_task,
             engineer_append_instructions=engineer_append_block(ctx),
             hardware_constraints=ctx.hardware_constraints,

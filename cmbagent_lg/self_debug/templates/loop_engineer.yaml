@@ -16,14 +16,19 @@ instructions: |
       directory). When you finish, it must be a complete Python script that, run as `python {script_path}` from the
       run directory with no arguments, computes every output of the step from its inputs, writes the step's files
       (a text deliverable such as a note included: a file you write with a tool and the script does not write
-      counts as not delivered) and prints the step's results. Only what that rerun writes counts: the script must
+      counts as not delivered) and prints the step's results. Only what that run writes counts: the script must
       regenerate every output on each run, never skip one because the file exists or load a result you computed
-      in a probe. The engine runs it again after you finish, and that run (the script, what it
-      prints and the files it writes) is what is judged.
+      in a probe.
+    - The step is done only after its final run: run `python {script_path}` (exactly that command, no arguments,
+      nothing before or after it) to the end with exit code 0, then check what it printed and the files it wrote.
+      That command runs the script as the engine does, with the step's execution timeout ({shell_timeout_max} s)
+      unless you give a shorter `timeout_s`, and is recorded. When it fails, even at its last line, read the error,
+      fix the lines at fault and run it again. {final_run_use}
     - Put probes and throwaway scripts in `{scratch_dir}/`.
     - When the step is done, reply without a tool call: what the script computes, the values it printed, the checks
       you ran and their outcome, and any choice you had to make. A reply without a tool call ends your work on this
-      step.
+      step. If you reply so without a successful final run of the script as it now stands, the script is run for
+      you and you are shown the result.
     {habits}
     # Tools and limits
 
@@ -122,9 +127,39 @@ missing_script: |
     `{script_path}` does not exist. The step is done only when that script exists and computes, writes and prints
     the step's outputs. Write it and run it, or say in a reply without a tool call why the step cannot be done.
 
-not_run_since_change: |
-    `{script_path}` changed after its last run (or has not been run without an error). Run it, read what it prints,
-    and check the results before you finish.
+final_run_use_reused: |
+    After that run, change nothing in the run directory outside `{scratch_dir}/`: the engine then takes that run
+    (what it printed and the files it wrote) as the step's result without running the script again. If anything changed, the engine runs the script again, and that run is what is judged.
+
+final_run_use_rerun: |
+    The engine runs the script again after you finish, and that run (the script, what it prints and the files it
+    writes) is what is judged.
+
+final_run_failed: |
+    The last run of `{script_path}` exited with code {returncode}{timed_out}, and nothing has changed since. The step
+    is not done until that run exits 0: fix the lines at fault and run `python {script_path}` again, or say in a
+    reply without a tool call why the step cannot be done.
+
+final_run_by_loop: |
+    You ended without a successful run of `{script_path}` as it now stands ({why}), so it was run for you as the
+    engine runs it (`python {script_path}` from the run directory). Its output:
+
+    {output}
+
+    {next}
+
+final_run_ok_next: |
+    Check what it printed and the files it wrote against the step. If they are what the step asks for, reply
+    without a tool call. If not, fix the script and run `python {script_path}` again.
+
+final_run_fix_next: |
+    The step is not done: read the error, fix the lines at fault (often a one-line edit) and run
+    `python {script_path}` again until it exits 0.
+
+half_budget_no_script: |
+    Half of this step's budget is used and `{script_path}` does not exist yet. Write the step's script now from
+    what you have established, run it with `python {script_path}`, and refine it afterwards: a step whose budget
+    ends without the script delivers nothing.
 
 repeated_call: |
     This is the third identical `{tool}` call in a row; it was not run, and its result would not change. Do

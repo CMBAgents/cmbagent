@@ -76,11 +76,22 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
   coefficients from an installed implementation, run small probes first, repair by editing, run and check before
   declaring done, every delivered number written by the code that computed it), domain-neutral, plus the step
   context the one-shot engineer gets.
-- Stop: a reply with no tool call ends the loop, with at most one reminder each if the step's script does not exist
-  or was changed after its last run; budgets on tool calls, wall time and tokens end it too.
+- Stop: a reply with no tool call ends the loop, with one reminder if the step's script does not exist. It ends
+  only once the script has had a final run, the engine's own command, to exit code 0 with nothing changed since.
+  Without one, the loop runs the script itself and shows the model the result, so a failure is fixed inside the
+  loop (`docs/workflow_router.md`, "The final run"). Budgets on tool calls, wall time and tokens end it too.
 - Output limit: a reply cut at the output limit gets opencode's continuation note, at most three times.
-- Compaction: LangChain's `SummarizationMiddleware` with opencode's summary template, triggered when the estimated
-  prompt nears the context minus the output limit (DeepSeek: 65536 and 16000).
+- Compaction: LangChain's `SummarizationMiddleware` with opencode's summary template, and the loop's own rule for
+  when it runs (`_compaction_middleware`, `compaction_sizes`).
+  - It runs when the estimated conversation (system prompt excluded) reaches 85 % of the room the window leaves for
+    it, or `engineer_loop_compact_at_tokens` less the system prompt if lower.
+  - It keeps 30 % of that verbatim and cuts the summary at 15 %, so it ends near half the trigger.
+  - It never runs on two calls in a row, unless the next call would not fit the window.
+  - Its time and tokens count in the loop's budgets.
+  - The base middleware's rule on the provider-reported usage of the last call is not used
+    (`docs/workflow_router.md`, "Compaction").
+- A loop that reaches half its wall time, tool calls or tokens without the step's script is told once to write and
+  run it now.
 - Repeated identical tool calls (three in a row) return a note instead of running again; four such refusals in a
   row end the loop (laptop runs: Kimi K3.1 Pro repeated one call 35 times in a row, never reading the note).
 - A loop ended by a budget gets one more call without tools for an account of what was established and what
@@ -88,7 +99,9 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
   attempt with the path of its probe scripts; without it a 45-minute loop that wrote no script left nothing to the
   next.
 - Reasoning budget: `engineer_loop_reasoning_budget` (None: the registry's coder setting; 0: no budget; N: N tokens).
-- The loop leaves `codebase/step_N.py`; the executor runs it again and everything after (static and API pre-flights,
-  `output_postcondition`, the two evaluators, the replanner) is unchanged and reads what it reads now: the script,
-  its printed output and the files it wrote. The transcript is kept in `logs/step_N_loop_attempt_K.jsonl`
-  (model replies, tool calls and outputs, compactions, the stop reason).
+- The loop leaves `codebase/step_N.py`. The executor takes the loop's recorded final run when the script and the
+  run directory are as that run left them (`loop_trust_final_run`), and runs the script otherwise. Everything after
+  (static and API pre-flights, `output_postcondition`, the two evaluators, the replanner) is unchanged and reads what
+  it reads now: the script, its printed output and the files it wrote. The transcript is kept in
+  `logs/step_N_loop_attempt_K.jsonl` (model replies, tool calls and outputs, compactions, final runs, the stop
+  reason).

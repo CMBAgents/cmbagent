@@ -4,8 +4,14 @@ The one-shot engineer writes a whole script per attempt, and every error costs a
 one of the step's attempts. Here the model works in the run directory with six tools (`shell`, `read`, `write`,
 `edit`, `grep`, `glob`): it probes the installed packages, runs code, sees the error at once, edits the line at
 fault and runs again, and leaves the step's script at `codebase/step_N.py`. The engineer node then hands that script
-to `format_engineer` as if the one-shot engineer had written it, so the executor runs it again and everything after
-(static and API pre-flights, `output_postcondition`, both evaluators, the replanner) is unchanged.
+to `format_engineer` as if the one-shot engineer had written it, and everything after (static and API pre-flights,
+the executor, `output_postcondition`, both evaluators, the replanner) is unchanged.
+
+The step is done only after a final run: the script run as the engine runs it (`python codebase/step_N.py` from the
+run directory, no arguments) to the end with exit code 0, recorded by `final_run.py`. When the model stops without
+one that is still current, the loop runs the script itself and shows the model the result, so an error in the
+script's last lines is fixed here with one edit rather than found by the executor after a full run. The executor
+takes a recorded successful run as its own when nothing it depends on changed since (`final_run.reusable`).
 
 Adapted from opencode (MIT License, Copyright (c) 2025 opencode; github.com/sst/opencode at 5bd404bb; see NOTICE
 and docs/opencode_engineer_spec.md): the session loop (a reply without a tool call ends it), the semantics of the
@@ -14,10 +20,12 @@ text kept in a file, the continuation note after a reply cut at the output limit
 template. Differences, each for a reason found in the benchmark traces: a command still running at its timeout is
 killed rather than moved to the background, and processes left in the background are killed when the loop ends (an
 opencode run waited 34 minutes for one); three identical tool calls in a row are refused; the loop reminds the model
-once when it stops without the step's script, or without having run it since its last change.
+once when it stops without the step's script, and runs the script itself when it stops without a current successful
+final run.
 
-Built on LangChain's `create_agent` with its `SummarizationMiddleware` (compaction) and `ModelRetryMiddleware`; the
-budgets (tool calls, wall time, tokens), the output-limit continuation and the stop checks are one middleware here.
+Built on LangChain's `create_agent` with its `SummarizationMiddleware` (compaction, with the loop's own rule for when
+it runs: `_compaction_middleware`) and `ModelRetryMiddleware`; the budgets (tool calls, wall time, tokens), the
+output-limit continuation and the stop checks are one middleware here.
 Every model reply and tool result is appended to `logs/step_N_loop_attempt_K.jsonl`.
 """
 
@@ -62,6 +70,8 @@ _REPEAT_LIMIT = 3
 _MAX_REPEAT_REFUSALS = 4         # refusals in a row that end the loop (a model stuck on one call)
 _MAX_LENGTH_CONTINUATIONS = 3
 _MAX_BAD_CALL_NOTES = 5
+_MAX_FINAL_RUN_TURNS = 3         # times a reply without a tool call is sent back for want of a successful final run
+_MIN_FINAL_RUN_S = 30            # budget seconds the loop needs left to run the final script itself
 
 
 # ── output truncation ────────────────────────────────────────────────────
@@ -235,7 +245,8 @@ class Toolbox:
     edits only inside the run directory. No tool raises: a failure is returned as text the model reads."""
 
     def __init__(self, root, outputs_dir, script_path: str, shell_timeout: int, shell_timeout_max: int,
-                 deadline: Optional[float] = None, python: Optional[str] = None):
+                 deadline: Optional[float] = None, python: Optional[str] = None, logs_dir=None,
+                 step_number: int = 1, attempt: int = 1):
         self.root = Path(root).resolve()
         self.outputs_dir = Path(outputs_dir)
         self.script_rel = script_path
@@ -252,6 +263,11 @@ class Toolbox:
         self.script_runs: list[dict] = []   # runs of the step's script: mtime at start, exit code
         self.max_calls: Optional[int] = None
         self.refusals = 0                   # identical-call refusals in a row
+        self.logs_dir = Path(logs_dir) if logs_dir is not None else self.root / "logs"
+        self.step_number = int(step_number)
+        self.attempt = int(attempt)
+        self.final_runs: list[dict] = []    # records of the final runs (`final_run.execute`), oldest first
+        self.tool_s = 0.0                   # seconds spent in tool calls (summed; parallel calls overlap)
 
     # paths
     def _path(self, path: str) -> Path:
@@ -294,6 +310,15 @@ class Toolbox:
         bad = _Secrets.get().named_in(command, self.root)
         if bad:
             return f"Error: the command names {bad}, which holds credentials; it was not run."
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        if _fr.is_final_run_command(command, self.root, self.script, self.python):
+            # The engine's own command: run as the executor runs it, with the step's execution timeout unless a
+            # shorter one is asked for, and recorded.
+            t = self.shell_timeout_max if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
+            if self.deadline is not None:
+                t = max(1, min(t, int(self.deadline - time.time()) + 1))
+            return self.final_run_text(self.final_run(t, by="model"))
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
@@ -347,6 +372,72 @@ class Toolbox:
             notes.append(f"Wall time: {elapsed:.0f} s")
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + ("\n\n" + "\n".join(notes) if notes else "")
+
+    # the final run
+    def final_run(self, timeout: float, by: str) -> dict:
+        """Run the step's script as the engine runs it (`final_run.execute`): the engine's interpreter on the
+        script's absolute path, from the run directory, no arguments, stdout and stderr apart; recorded."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        argv = [self.python, str(self.script)]
+        profile = _sandbox_profile([str(x) for x in _Secrets.get().paths])
+        if profile:
+            argv = ["/usr/bin/sandbox-exec", "-p", profile] + argv
+        mtime = self.script.stat().st_mtime if self.script.exists() else None
+        with self._lock:
+            self.n_shell += 1
+        rec = _fr.execute(argv, self.root, self.script, self.python, self._env(), self.logs_dir, self.outputs_dir,
+                          timeout, self.step_number, self.attempt, by, on_start=self.groups.add, kill=kill_group)
+        for g in list(self.groups):
+            if not _group_alive(g):
+                self.groups.discard(g)
+        with self._lock:
+            self.final_runs.append(rec)
+            self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"]})
+        return rec
+
+    def final_run_text(self, rec: dict) -> str:
+        """What a final run printed (stdout, then stderr under a marker), cut as any shell output, with its exit
+        code, wall time and the note that it was recorded."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        out = _fr.read_stream(rec["stdout_path"], _MAX_SHELL_CAPTURE)
+        err = _fr.read_stream(rec["stderr_path"], _MAX_SHELL_CAPTURE)
+        text = out
+        if err.strip():
+            text += ("" if not text or text.endswith("\n") else "\n") + "--- stderr ---\n" + err
+        text = redact(text)
+        shown, cut = truncate(text, None)
+        if cut:
+            shown, _ = truncate(text, Path(rec["stdout_path"]).with_suffix(".txt"))
+        notes = []
+        if rec["timed_out"]:
+            notes.append(f"Timed out after {rec['timeout_s']} s: the script and every process it started were killed.")
+        elif rec["returncode"] != 0:
+            notes.append(f"Exit code: {rec['returncode']}")
+        notes.append(f"Wall time: {rec['wall_s']:.0f} s. Final run of {self.script_rel} as the engine runs it; "
+                     f"recorded ({len(rec.get('written') or [])} file(s) written).")
+        body = shown.rstrip("\n") if shown.strip() else "(no output)"
+        return body + "\n\n" + "\n".join(notes)
+
+    def final_run_state(self) -> tuple:
+        """(state, record, why) of the last final run: "none" (no final run yet), "stale" (the script, another
+        script of `codebase/` or the run directory changed after it), "failed" (still current, but it did not exit 0
+        in time) or "ok"."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        if not self.final_runs:
+            return "none", None, "the script has not been run as the engine runs it"
+        rec = self.final_runs[-1]
+        current, why = _fr.still_current(rec, self.root, script=self.script)
+        if not current:
+            return "stale", rec, why
+        if rec["timed_out"] and int(rec.get("timeout_s") or 0) < self.shell_timeout_max:
+            return "stale", rec, (f"the last run was stopped at {rec.get('timeout_s')} s, before the step's execution "
+                                  f"timeout of {self.shell_timeout_max} s")
+        if not _fr.succeeded(rec):
+            return "failed", rec, f"exit code {rec['returncode']}" + (", timed out" if rec["timed_out"] else "")
+        return "ok", rec, ""
 
     # files
     def read(self, path: str, offset: int = 1, limit: int = MAX_LINES) -> str:
@@ -591,11 +682,13 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
                 box.refusals += 1
             else:
                 box.refusals = 0
+                t0 = time.time()
                 try:
                     out = redact(fn(**kwargs))
                 except Exception as e:  # noqa: BLE001 - a tool never ends the loop
                     out = redact(f"Error: {type(e).__name__}: {e}")
                 with box._lock:
+                    box.tool_s += time.time() - t0
                     box.recent = (box.recent + [(key, hash(out))])[-_REPEAT_LIMIT:]
             transcript.add(kind="tool", tool=name, args=json.loads(redact(json.dumps(kwargs, default=str))),
                            output=out[:4000])
@@ -699,11 +792,7 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
     class LoopControl(AgentMiddleware):
         @hook_config(can_jump_to=["end"])
         def before_model(self, state, runtime) -> dict[str, Any] | None:
-            first = state["messages"][0] if state["messages"] else None
-            if (isinstance(first, HumanMessage) and (first.additional_kwargs or {}).get("lc_source") == "summarization"
-                    and first.id not in stats["summaries"]):
-                stats["summaries"].append(first.id)
-                transcript.add(kind="compaction", messages_after=len(state["messages"]), summary=first.text[:6000])
+            stats["model_t0"] = time.time()
             why = None
             if box.calls >= limits["tool_calls"]:
                 why = "tool-call"
@@ -717,10 +806,20 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 stats["stop"] = f"{why} budget"
                 transcript.add(kind="stop", reason=stats["stop"])
                 return {"jump_to": "end"}
+            if not stats["nudged_half"] and not box.script.exists() and _half_spent(box, limits, stats):
+                # Three loops of a benchmark pilot ended on their 90-minute wall budget without any script: past
+                # half the budget, the model is told once to write and run it now.
+                stats["nudged_half"] = True
+                transcript.add(kind="reminder", reason="half the budget spent without the step's script")
+                return {"messages": [HumanMessage(notes["half_budget_no_script"].format(
+                    script_path=box.script_rel).strip())]}
             return None
 
         @hook_config(can_jump_to=["model", "end"])
         def after_model(self, state, runtime) -> dict[str, Any] | None:
+            if stats.get("model_t0") is not None:
+                stats["model_s"] += time.time() - stats["model_t0"]
+                stats["model_t0"] = None
             msg = state["messages"][-1]
             if not isinstance(msg, AIMessage):
                 return None
@@ -757,14 +856,159 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 stats["nudged_missing"] = True
                 return {"messages": [HumanMessage(notes["missing_script"].format(
                     script_path=box.script_rel).strip())], "jump_to": "model"}
-            if box.script.exists() and not box.script_ran_since_change() and not stats["nudged_run"]:
-                stats["nudged_run"] = True
-                return {"messages": [HumanMessage(notes["not_run_since_change"].format(
-                    script_path=box.script_rel).strip())], "jump_to": "model"}
+            if box.script.exists():
+                back = _final_run_check(box, transcript, notes, limits, stats)
+                if back is not None:
+                    return back
             stats["stop"] = stats["stop"] or "done"
             return None
 
     return LoopControl()
+
+
+def _half_spent(box: Toolbox, limits: dict, stats: dict) -> bool:
+    """Half of the loop's wall time, tool calls or tokens is used."""
+    wall = limits["deadline"] - limits["start"]
+    return (time.time() - limits["start"] >= 0.5 * wall or box.calls >= 0.5 * limits["tool_calls"]
+            or stats["tokens"] >= 0.5 * limits["tokens"])
+
+
+class _SummaryFailed(Exception):
+    pass
+
+
+def _compaction_middleware(model, trigger: int, keep: int, hard: int, summary_cap: int, summary_prompt: str,
+                           transcript: _Transcript, stats: dict):
+    """Compaction: LangChain's `SummarizationMiddleware` with the loop's own rule for when it runs.
+
+    - It runs when the estimated size of the conversation (`estimate_tokens`, the system prompt excluded, as in
+      `trigger`) reaches `trigger`. Never on the provider-reported size of the last call: that one counts the
+      system prompt and the call's own output, so with `trigger` computed without them, the base middleware fired
+      again on nearly every turn after a first compaction (a benchmark pilot: 1,134 of 1,335 loop calls).
+    - It keeps the last `keep` tokens and a summary cut at `summary_cap`, so a compaction ends well below
+      `trigger`.
+    - It never runs on two model calls in a row, unless the conversation has reached `hard`, past which the
+      call itself would not fit the window.
+    - Its time and its summary call's tokens count in the loop's budgets; each one is written to the transcript
+      when it happens, with the size before and after.
+    - A failed summary call leaves the conversation as it is.
+    """
+    from langchain.agents.middleware import SummarizationMiddleware
+    from langchain_core.messages import RemoveMessage
+
+    class LoopCompaction(SummarizationMiddleware):
+        def _should_summarize(self, messages, total_tokens: int) -> bool:
+            if total_tokens < trigger:
+                return False
+            last = stats["last_compaction_at"]
+            if last is not None and stats["model_calls"] - last < 2 and total_tokens < hard:
+                stats["compactions_deferred"] += 1
+                return False
+            return True
+
+        def _create_summary(self, messages_to_summarize) -> str:
+            from langchain_core.messages.utils import get_buffer_string
+
+            if not messages_to_summarize:
+                return "No previous conversation history."
+            try:
+                reply = self.model.invoke(
+                    self.summary_prompt.format(messages=get_buffer_string(messages_to_summarize)).rstrip(),
+                    config={"metadata": {"lc_source": "summarization"}})
+            except Exception as e:  # noqa: BLE001 - the conversation is kept as it is
+                raise _SummaryFailed(f"{type(e).__name__}: {str(e)[:300]}") from e
+            usage = getattr(reply, "usage_metadata", None) or {}
+            used = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            stats["tokens"] += used
+            stats["compaction_tokens"] += used
+            text = (reply.text or "").strip()
+            if not text:
+                raise _SummaryFailed("the summary call returned no text")
+            if estimate_tokens([text]) > summary_cap:
+                text = text[: summary_cap * 3] + "\n[summary cut at its size limit]"
+            return text
+
+        def before_model(self, state, runtime):
+            messages = state["messages"]
+            t0 = time.time()
+            size = self.token_counter(messages)
+            try:
+                out = super().before_model(state, runtime)
+            except _SummaryFailed as e:
+                stats["last_compaction_at"] = stats["model_calls"]
+                transcript.add(kind="compaction", error=str(e), tokens_before=size)
+                return None
+            if out is None:
+                return None
+            dt = time.time() - t0
+            kept = [m for m in out["messages"] if not isinstance(m, RemoveMessage)]
+            after = self.token_counter(kept)
+            stats["compactions"] += 1
+            stats["compaction_s"] += dt
+            stats["last_compaction_at"] = stats["model_calls"]
+            summary = kept[0].text if kept else ""
+            transcript.add(kind="compaction", at_model_call=stats["model_calls"] + 1, tokens_before=size,
+                           tokens_after=after, trigger=trigger, seconds=round(dt, 1),
+                           messages_before=len(messages), messages_after=len(kept), summary=summary[:6000])
+            return out
+
+    return LoopCompaction(model, trigger=("tokens", trigger), keep=("tokens", keep), token_counter=estimate_tokens,
+                          summary_prompt=summary_prompt, trim_tokens_to_summarize=None)
+
+
+def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int) -> dict:
+    """The compaction thresholds, in estimated tokens of the conversation (the system prompt excluded):
+    `hard`, past which the next call would not fit the window with its output limit; `trigger`, 85 % of that or
+    `compact_at` less the system prompt, whichever is lower; `keep`, the recent part kept verbatim (30 % of
+    `trigger`, at most 12000); `summary_cap` (15 % of `trigger`). A compaction thus ends at about half the trigger."""
+    hard = max(2000, window - int(max_output or 16000) - system_tokens - 1000)
+    trigger = max(min(4000, hard), min(int(0.85 * hard), int(compact_at) - system_tokens))
+    keep = max(1000, min(12000, int(0.30 * trigger)))
+    summary_cap = max(800, int(0.15 * trigger))
+    return {"hard": hard, "trigger": trigger, "keep": keep, "summary_cap": summary_cap}
+
+
+def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
+    """The stop rule for a reply without a tool call when the script exists: the step is done when the last final
+    run (the script run as the engine runs it) exited 0 and nothing changed since. Otherwise the model is sent back
+    (at most `_MAX_FINAL_RUN_TURNS` times): after a failed final run that is still current, with a note; else the
+    loop runs the script itself, within the remaining wall budget and the step's execution timeout, and shows the
+    model the result. None ends the loop."""
+    from langchain_core.messages import HumanMessage
+
+    from cmbagent_lg.self_debug import final_run as _fr
+
+    state, rec, why = box.final_run_state()
+    if state == "ok":
+        return None
+    if stats["final_run_turns"] >= _MAX_FINAL_RUN_TURNS:
+        transcript.add(kind="final_run", action="ended without a successful final run", state=state, why=why)
+        return None
+    if state == "failed":
+        stats["final_run_turns"] += 1
+        transcript.add(kind="final_run", action="sent back", state=state, why=why)
+        return {"messages": [HumanMessage(notes["final_run_failed"].format(
+            script_path=box.script_rel, returncode=rec["returncode"],
+            timed_out=" (timed out)" if rec["timed_out"] else "").strip())], "jump_to": "model"}
+    left = limits["deadline"] - time.time()
+    if left < _MIN_FINAL_RUN_S:
+        transcript.add(kind="final_run", action="not run: the wall budget is spent", state=state, why=why)
+        return None
+    stats["final_run_turns"] += 1
+    t0 = time.time()
+    rec = box.final_run(min(float(box.shell_timeout_max), left), by="loop")
+    stats["final_run_s"] += time.time() - t0
+    transcript.add(kind="final_run", action="run by the loop", before=state, why=why, **(_fr.summary(rec) or {}))
+    ok = _fr.succeeded(rec)
+    print(f"[engineer_loop] step {box.step_number} attempt {box.attempt}: the model ended without a current "
+          f"successful final run ({why}); the loop ran {box.script_rel}: exit {rec['returncode']}"
+          f"{' (timed out)' if rec['timed_out'] else ''}, {rec['wall_s']:.0f} s", file=sys.stderr, flush=True)
+    if time.time() >= limits["deadline"]:
+        return None
+    nxt = notes["final_run_ok_next" if ok else "final_run_fix_next"]
+    return {"messages": [HumanMessage(notes["final_run_by_loop"].format(
+        script_path=box.script_rel, why=why, output=box.final_run_text(rec),
+        next=nxt.format(script_path=box.script_rel).strip()).strip())], "jump_to": "model"}
 
 
 _ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__"}
@@ -819,7 +1063,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     loop stopped, whether the step's script exists, and counts (tool calls, model calls, tokens, wall time,
     background process groups killed). Raises only what the model client raises after its retries."""
     from langchain.agents import create_agent
-    from langchain.agents.middleware import ModelRetryMiddleware, SummarizationMiddleware
+    from langchain.agents.middleware import ModelRetryMiddleware
     from langchain_core.messages import AIMessage, HumanMessage
 
     from cmbagent_lg.context import effective_code_execution_timeout
@@ -833,36 +1077,39 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     logs = Path(logs_dir) if logs_dir else Path(work_dir) / "logs"
     box = Toolbox(work_dir, logs / f"step_{step_number}_loop_outputs" / f"attempt_{attempt}", script_rel,
                   shell_timeout=min(300, effective_code_execution_timeout(ctx, step)),
-                  shell_timeout_max=effective_code_execution_timeout(ctx, step), deadline=deadline)
+                  shell_timeout_max=effective_code_execution_timeout(ctx, step), deadline=deadline,
+                  logs_dir=logs, step_number=step_number, attempt=attempt)
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
-             "nudged_missing": False, "nudged_run": False, "stop": None, "summaries": []}
+             "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,
+             "model_t0": None, "final_run_s": 0.0, "compactions": 0, "compactions_deferred": 0, "compaction_s": 0.0,
+             "compaction_tokens": 0, "last_compaction_at": None}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
-              "tokens": int(ctx.engineer_loop_max_tokens)}
+              "tokens": int(ctx.engineer_loop_max_tokens), "start": t0}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
-                               "not_run_since_change")}
+                               "final_run_failed", "final_run_by_loop", "final_run_ok_next", "final_run_fix_next",
+                               "half_budget_no_script")}
 
     max_out = getattr(ctx, "engineer_loop_max_output_tokens", None)
     model = loop_model(ctx, max_out)
     window = context_window(ctx)
     system_tokens = estimate_tokens([HumanMessage(system_prompt)])
-    room = window - int(max_out or 16000) - system_tokens - 3000
-    # Never above the room the window leaves (a small window with a long prompt compacts early rather than overflow).
-    trigger = max(min(4000, room), min(room, int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)) - system_tokens))
-    keep = max(3000, min(12000, trigger // 3))
+    sizes = compaction_sizes(window, max_out, system_tokens,
+                             int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)))
+    trigger, keep = sizes["trigger"], sizes["keep"]
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
-        SummarizationMiddleware(model, trigger=("tokens", trigger), keep=("tokens", keep),
-                                token_counter=estimate_tokens, summary_prompt=Y["summary_prompt"],
-                                trim_tokens_to_summarize=None),
+        _compaction_middleware(model, trigger, keep, sizes["hard"], sizes["summary_cap"], Y["summary_prompt"],
+                               transcript, stats),
         ModelRetryMiddleware(max_retries=3, retry_on=transient_model_errors() or (Exception,),
                              on_failure="error", initial_delay=5.0, max_delay=60.0),
     ]
     agent = create_agent(model, make_tools(box, transcript, notes), system_prompt=system_prompt,
                          middleware=middleware)
     transcript.add(kind="start", step=step_number, attempt=attempt, window=window, compaction_trigger=trigger,
-                   keep=keep, system_tokens=system_tokens, max_output=max_out,
+                   keep=keep, compaction_hard=sizes["hard"], summary_cap=sizes["summary_cap"],
+                   system_tokens=system_tokens, max_output=max_out,
                    reasoning_budget=getattr(ctx, "engineer_loop_reasoning_budget", None),
                    habits=getattr(ctx, "engineer_loop_habits", True))
     final_text, error = "", None
@@ -874,7 +1121,9 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
         if stats["stop"] and stats["stop"].endswith("budget"):
             # As opencode's last allowed step: one more call, without tools, for what was done and what remains,
             # which the next attempt is given.
+            t_wrap = time.time()
             final_text = _wrap_up(model, system_prompt, out.get("messages", []), Y["wrap_up"], stats, transcript)
+            stats["model_s"] += time.time() - t_wrap
     except Exception as e:  # noqa: BLE001 - reported to the caller with what the loop left on disk
         error = e
     finally:
@@ -882,14 +1131,29 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     stats["stop"] = stats["stop"] or ("error" if error else "done")
     after = file_states(work_dir)
     written = sorted(k for k, v in after.items() if before.get(k) != v)
+    from cmbagent_lg.self_debug import final_run as _fr
+
+    try:
+        fr_state, fr_rec, fr_why = box.final_run_state()
+    except Exception as e:  # noqa: BLE001 - the record is a saving, not a condition of the step
+        fr_state, fr_rec, fr_why = "none", None, f"not checked ({type(e).__name__})"
     res = {"final_text": redact(final_text.strip()), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
-           "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written, "compactions": len(stats["summaries"]),
+           "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written,
+           "compactions": stats["compactions"],
+           "compactions_deferred": stats["compactions_deferred"], "compaction_s": round(stats["compaction_s"], 1),
+           "compaction_tokens": stats["compaction_tokens"],
+           "model_s": round(stats["model_s"], 1), "tool_s": round(box.tool_s, 1),
+           "final_run_s": round(stats["final_run_s"], 1), "final_runs": len(box.final_runs),
+           "final_run_state": fr_state, "final_run_why": fr_why, "final_run": _fr.summary(fr_rec),
+           "final_run_ok": fr_state == "ok",
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "
           f"model_calls={res['model_calls']} tokens={res['tokens']} wall={res['wall_s']}s "
+          f"model={res['model_s']}s tools={res['tool_s']}s compactions={res['compactions']} "
+          f"({res['compaction_s']}s) final_run={fr_state} "
           f"script={'yes' if res['script_exists'] else 'no'} background_killed={killed}"
           + (f" error={res['error']}" if error else ""), file=sys.stderr, flush=True)
     if error is not None and not res["script_exists"]:

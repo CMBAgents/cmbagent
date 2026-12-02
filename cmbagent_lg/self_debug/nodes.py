@@ -47,6 +47,7 @@ from cmbagent_lg.llms import (
 from cmbagent_lg.prompt_utils import schema_field_brief
 from cmbagent_lg.self_debug.api_digest import digest_for_step as api_digest_for_step
 from cmbagent_lg.self_debug import attempt_manifest as _attempt_manifest
+from cmbagent_lg.self_debug import final_run as _final_run
 from cmbagent_lg.self_debug import check_messages as _checks
 from cmbagent_lg.self_debug.attempt_budget import attempt_cap, grace_note, grant_grace_attempt
 from cmbagent_lg.self_debug import api_history as _api_history
@@ -385,9 +386,22 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         (logs / f"step_{n}_loop_attempt_{attempts}_report.md").write_text(res["final_text"])
     code = script.read_text() if script.exists() else None
     explanation, body = _loop.engineer_result(res, code)
+    # The loop's successful final run of exactly this script, which the executor may take as its own run
+    # (`final_run.reusable`); None when there is none, so an earlier attempt's never stands in.
+    final = res.get("final_run") if res.get("final_run_ok") and code is not None else None
+    if final is not None and (final.get("attempt") != attempts
+                              or final.get("script_sha256") != _final_run.sha256_text(code)):
+        final = None
+    try:
+        from cmbagent_lg.workflow import run_timing
+
+        run_timing.loop_done(ctx, state.get("work_dir"), n, attempts, res)
+    except Exception:  # noqa: BLE001 - timing is a record, never a cause of failure
+        pass
     return {
         "raw_engineer": explanation,
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
+        "loop_final_run": final,
         "loop_written": list(res.get("written") or []),
         "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
         "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("tokens") or 0),
@@ -897,6 +911,10 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     code_path = code_path.resolve()
     if run_cwd is None:
         run_cwd = code_path.parent
+    if state.get("loop_final_run") and codebase is not None:
+        reused = _reuse_loop_final_run(state, ctx, code, n, step, run_cwd, data_dir, data_baseline)
+        if reused is not None:
+            return reused
 
     # Re-snapshot at the START of *every* attempt, so the manifest holds the LATEST
     # attempt's outputs only: files written by an earlier step or failed attempt land in
@@ -1007,6 +1025,10 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         "data_manifest": manifest,
         "data_manifest_info": manifest_info,
     }
+    if state.get("loop_final_run"):
+        # Offered but not usable (`_reuse_loop_final_run` said why): spent either way.
+        out["loop_final_run"] = None
+        out["execution_reused"] = None
     if history is not None:
         try:
             # `clean`: this execution exited 0 without timing out. `output_postcondition`
@@ -1019,6 +1041,85 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
             print(f"[executor] step history not saved (non-fatal): {e}", file=sys.stderr,
                   flush=True)
     # Not set in remote mode: engine-side data/ is not the exec dir.
+    if data_dir is not None:
+        fact = _initial_input_dir_empty(state, ctx, data_dir, data_baseline)
+        if fact is not None:
+            out["input_dir_empty"] = fact
+    return out
+
+
+def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int, step, run_cwd: Path,
+                          data_dir: Optional[Path], data_baseline: dict) -> Optional[DebugState]:
+    """The executor's result taken from the loop's recorded final run of this very script (`final_run.py`), or None
+    to run the script as usual. Used when `loop_trust_final_run` is on and `final_run.reusable` holds: the run
+    exited 0 with the engine's interpreter, the script has the recorded hash, no other script of `codebase/`
+    changed and the run directory is exactly as the run left it. The manifest is built from the run's own before and
+    after walks, the step history and `step_N.log` are written as after a run, so everything downstream reads what
+    a rerun would have given it."""
+    offered = state.get("loop_final_run") or {}
+    if not getattr(ctx, "loop_trust_final_run", True):
+        print(f"[executor] step {n}: loop_trust_final_run is off; the loop's final run is not reused, the script "
+              f"runs again", file=sys.stderr, flush=True)
+        return None
+    logs = _logs_dir(state)
+    rec = _final_run.load(logs, n) if logs is not None else None
+    if rec is not None and (rec.get("attempt") != offered.get("attempt")
+                            or rec.get("script_sha256") != offered.get("script_sha256")):
+        rec = None
+    ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable)
+    if not ok:
+        print(f"[executor] step {n}: the loop's final run is not reused ({why}); the script runs again",
+              file=sys.stderr, flush=True)
+        return None
+    try:
+        before, after, started_ns = _final_run.manifest_walks(rec)
+        stdout = _final_run.read_stream(rec["stdout_path"])
+        stderr = _final_run.read_stream(rec["stderr_path"])
+        history = None
+        try:
+            history = _attempt_manifest.StepHistory.load(
+                state.get("step_history"), logs, n, _attempt_manifest.step_key(step), state.get("attempts", 0))
+            history.ensure_baseline(before, started_ns)
+        except Exception as e:  # noqa: BLE001 — bookkeeping must never fail the attempt
+            print(f"[executor] step history not loaded (non-fatal): {e}", file=sys.stderr, flush=True)
+            history = None
+        manifest, manifest_info = _attempt_manifest.build(before, after, started_ns, stdout, run_cwd, run_cwd,
+                                                          history=history)
+    except Exception as e:  # noqa: BLE001 — a record that cannot be read is no reason to fail: run the script
+        print(f"[executor] step {n}: the loop's final run is not reused (its record could not be read: "
+              f"{type(e).__name__}: {str(e)[:200]}); the script runs again", file=sys.stderr, flush=True)
+        return None
+    returncode, elapsed = int(rec["returncode"]), float(rec.get("wall_s") or 0.0)
+    manifest = _add_loop_written(state, manifest, run_cwd)
+    codebase = _codebase_dir(state)
+    (codebase / f"step_{n}.log").write_text(_run_log(returncode, False, elapsed, stdout, stderr))
+    _write_manifest_log(state, n, step, manifest, manifest_info)
+    reused = {"record": str(_final_run.record_path(logs, n)), "by": rec.get("by"), "attempt": rec.get("attempt"),
+              "wall_s": elapsed, "ended": rec.get("ended"), "script_sha256": rec.get("script_sha256")}
+    print(f"[executor] step {n}: REUSED the loop's final run of codebase/step_{n}.py instead of running it again "
+          f"(same script, sha256 {str(rec.get('script_sha256'))[:12]}; run directory unchanged since the run ended "
+          f"at {rec.get('ended')}; exit code 0, {elapsed:.1f} s, run by the {rec.get('by')}; record "
+          f"logs/step_{n}_final_run.json)", file=sys.stderr, flush=True)
+    print(f"[time] executor.subprocess: {elapsed:.2f}s (reused from the loop's final run)", file=sys.stderr,
+          flush=True)
+    out: DebugState = {
+        "execution_stdout": stdout,
+        "execution_stderr": stderr,
+        "execution_returncode": returncode,
+        "execution_timed_out": False,
+        "execution_elapsed_s": elapsed,
+        "data_baseline": data_baseline,
+        "data_manifest": manifest,
+        "data_manifest_info": manifest_info,
+        "loop_final_run": None,
+        "execution_reused": reused,
+    }
+    if history is not None:
+        try:
+            history.record(manifest, after, run_cwd, clean=True)
+            out["step_history"] = history.save()
+        except Exception as e:  # noqa: BLE001 — bookkeeping must never fail the attempt
+            print(f"[executor] step history not saved (non-fatal): {e}", file=sys.stderr, flush=True)
     if data_dir is not None:
         fact = _initial_input_dir_empty(state, ctx, data_dir, data_baseline)
         if fact is not None:

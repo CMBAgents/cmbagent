@@ -1,9 +1,9 @@
 """The loop engineer (`self_debug/loop_engineer.py`, `engineer_mode = "loop"`): its tools (shell with timeout,
 background kill and head+tail truncation; read with line numbers and ranges; edit with a unique exact match; write;
 grep; glob), the repeat and budget refusals, the loop's stop rules (a reply without a tool call ends it, after one
-reminder each for a missing script and a script not run since its last change; budgets; the output-limit
-continuation), compaction, the reasoning-budget setting, the prompt with and without the working habits, and the
-engineer node handing the loop's script to `format_engineer` unchanged. No network: the model is scripted.
+reminder for a missing script; a script without a current successful final run is run by the loop, as
+`test_loop_final_run.py` checks in detail; budgets; the output-limit continuation), compaction, the
+reasoning-budget setting, the prompt with and without the working habits, and the engineer node handing the loop's script to `format_engineer` unchanged. No network: the model is scripted.
 
     PYTHONPATH=. python -m pytest tests/test_loop_engineer.py
 """
@@ -208,7 +208,7 @@ def test_grep_and_glob(tmp_path):
 def _notes():
     from cmbagent_lg.self_debug.prompts import LOOP_ENGINEER_YAML as Y
     return {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
-                              "not_run_since_change")}
+                              "final_run_failed", "final_run_by_loop", "final_run_ok_next", "final_run_fix_next")}
 
 
 def test_third_identical_call_is_refused(tmp_path):
@@ -300,17 +300,16 @@ def test_loop_writes_runs_and_stops_on_a_text_reply(tmp_path, monkeypatch):
     assert any(r["kind"] == "tool" and r["tool"] == "shell" for r in lines)
 
 
-def test_loop_reminds_once_when_the_script_is_missing_or_not_run(tmp_path, monkeypatch):
+def test_loop_reminds_once_when_the_script_is_missing_and_runs_it_when_not_run(tmp_path, monkeypatch):
     res, model = run(tmp_path, monkeypatch, [
         AIMessage("I think I am done"),                                  # no script: reminded
         call("write", path="codebase/step_1.py", content=SCRIPT),
-        AIMessage("done now"),                                           # not run: reminded
-        call("shell", command="python codebase/step_1.py"),
-        AIMessage("really done"),
+        AIMessage("done now"),                                           # not run: the loop runs it
+        lambda msgs: AIMessage("really done" if "result 42" in str(msgs[-1].content) else "result not shown"),
     ])
-    assert res["final_text"] == "really done" and res["script_ran_ok"]
+    assert res["final_text"] == "really done" and res["script_ran_ok"] and res["final_run_ok"]
     texts = [str(m.content) for m in model.seen[-1]]
-    assert any("does not exist" in t for t in texts) and any("changed after its last run" in t for t in texts)
+    assert any("does not exist" in t for t in texts) and any("it was run for you" in " ".join(t.split()) for t in texts)
 
 
 def test_loop_reminders_are_given_once_only(tmp_path, monkeypatch):

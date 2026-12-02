@@ -544,6 +544,11 @@ class PlanContext:
     # The step's loops together get at most this many times one attempt's wall time and tokens; a step whose loops
     # have used that up ends not fulfilled instead of starting another attempt.
     engineer_loop_step_factor: float = 3.0
+    # The executor takes the loop's recorded final run of a step's script (`self_debug/final_run.py`: the script run
+    # as the engine runs it, to exit code 0) as its own run, instead of running the script again, when the script
+    # and the run directory are as that run left them. False: the executor always runs the script again. Read only
+    # when the loop engineer wrote the step.
+    loop_trust_final_run: bool = True
 
     # ── workflow (`workflow/`) ───────────────────────────────────────────────
     # "off" (the default): the run is exactly the planner + steps of before; no router call, no review, no change to

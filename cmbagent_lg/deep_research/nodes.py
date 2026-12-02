@@ -450,16 +450,17 @@ def _write_workflow_record(work_dir, plan, ctx) -> None:
 
 
 def _set_aside_loop_logs(work_dir) -> None:
-    """At the start of a fresh run (no step done yet), move the loop and review logs an earlier run left in this
-    directory to `logs/earlier_run_<time>/`, so no account, transcript or review of another plan is read as this
-    run's (a caller that re-plans in the same directory after a halt)."""
+    """At the start of a fresh run (no step done yet), move the loop, final-run, review and timing logs an earlier run
+    left in this directory to `logs/earlier_run_<time>/`, so no account, transcript, review or time of another plan
+    is read as this run's (a caller that re-plans in the same directory after a halt)."""
     if not work_dir:
         return
     import shutil
     import time as _time
 
     logs = Path(work_dir) / "logs"
-    old = [p for pat in ("step_*_loop_attempt_*", "step_*_loop_outputs", "review_round_*.json", "pre_review_*")
+    old = [p for pat in ("step_*_loop_attempt_*", "step_*_loop_outputs", "step_*_final_run.json", "review_round_*.json",
+                         "pre_review_*", "timing.json")
            for p in logs.glob(pat)] if logs.is_dir() else []
     if not old:
         return
