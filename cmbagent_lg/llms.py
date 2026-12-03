@@ -621,7 +621,8 @@ def attempt_model(model: str | None, role: str, timeout_s: float | None = None, 
     """(client, thinking_off): a client of `model` for ONE attempt of a call whose caller makes, times and records
     its own attempts (the independent review). For a registry model: with `timeout_s`, the request times out after
     at most that long (the entry's own `timeout` when shorter) and the client does not resend it (`max_retries` 0),
-    so the attempt's time is the caller's to bound; with `no_thinking`, the entry's `no_thinking` fields are sent in
+    so the attempt's time is the caller's to bound and every resend is the caller's to make and record
+    (`resend_reason`, `retry_after_s`); with `no_thinking`, the entry's `no_thinking` fields are sent in
     place of the role's `thinking` fields (on top of the endpoint-wide `extra_body`), and `thinking_off` says
     whether the entry had any (without them the role's fields stay). Such a client is built for the attempt and not
     cached. Any other model, or a registry model with neither, is `chat_model(model, role)`: its provider's client
@@ -646,16 +647,105 @@ def invoke_once(client, input, config=None):
     return once(input, config=config) if callable(once) else client.invoke(input, config=config)
 
 
+def resend_reason(err: BaseException) -> str | None:
+    """Why the request that raised `err` may be sent again by a caller that makes its own resends: "rate_limit"
+    (a 429), "timeout" or "server_error" (`transient_model_errors`, or any other 5xx), or "connection" (the server
+    was not reached or the connection broke: the openai / anthropic APIConnectionError, an httpx transport error,
+    a ConnectionError). None for every other error: authentication, unknown model, bad request, a 429 that reports
+    an exhausted quota, and a plain TimeoutError (raised by a caller's own bound, not by a request)."""
+    status = getattr(err, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(err, "response", None), "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(err, "code", None)                 # google-genai: the HTTP status as `code`
+    status = status if isinstance(status, int) and not isinstance(status, bool) else None
+    if status == 429:
+        return None if getattr(err, "code", None) == "insufficient_quota" else "rate_limit"
+    if isinstance(err, transient_model_errors()):
+        return "timeout" if "timeout" in type(err).__name__.lower() else "server_error"
+    if status is not None and 500 <= status <= 599:
+        return "server_error"
+    types: list = [ConnectionError]
+    for mod, name in (("openai", "APIConnectionError"), ("anthropic", "APIConnectionError"),
+                      ("httpx", "TransportError")):
+        try:
+            t = getattr(__import__(mod, fromlist=[name]), name, None)
+        except ImportError:  # pragma: no cover - optional provider
+            continue
+        if isinstance(t, type):
+            types.append(t)
+    if isinstance(err, tuple(types)):
+        return "timeout" if "timeout" in type(err).__name__.lower() else "connection"
+    return None
+
+
+def client_resends(client) -> bool:
+    """Whether `client` sends a failed request again by itself: its `max_retries` is above 0, or None (the default
+    of its provider's SDK). A client built by `attempt_model` with a time bound has 0, and a client without the
+    field does not resend."""
+    if not hasattr(client, "max_retries"):
+        return False
+    n = client.max_retries
+    return n is None or (isinstance(n, int) and not isinstance(n, bool) and n > 0)
+
+
+def retry_after_s(err: BaseException) -> float | None:
+    """The seconds the server asked to wait before the next request, from the response headers of `err`
+    (`retry-after-ms`, or `retry-after` as seconds or as an HTTP date); None when the error has no such header or
+    its value cannot be read."""
+    headers = getattr(getattr(err, "response", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        ms, after = headers.get("retry-after-ms"), headers.get("retry-after")
+    except Exception:  # noqa: BLE001 - headers of an unknown client
+        return None
+    seconds = None
+    try:
+        if ms is not None:
+            seconds = float(ms) / 1000.0
+        elif after is not None:
+            seconds = float(after)
+    except (TypeError, ValueError):
+        try:
+            import time
+            from email.utils import parsedate_to_datetime
+
+            seconds = parsedate_to_datetime(str(after)).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if seconds is None or seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, seconds)
+
+
+# Where each provider's message metadata says why a reply ended: `finish_reason` (OpenAI-compatible chat
+# completions, Gemini), `stop_reason` (Anthropic), `stopReason` (the Bedrock Converse API), `done_reason` (Ollama).
+_FINISH_KEYS = ("finish_reason", "stop_reason", "stopReason", "done_reason")
+_OUTPUT_LIMIT_REASONS = ("length", "max_tokens", "max_output_tokens")
+
+
 def finish_reason(msg) -> str | None:
-    """Why a reply ended, as its provider reported it (`finish_reason`, or `stop_reason`); None when not given."""
+    """Why a reply ended, as its provider reported it: the first of `_FINISH_KEYS` the message metadata holds, else,
+    for a reply whose `status` is "incomplete" (the OpenAI Responses API), the `reason` of its
+    `incomplete_details`. None when the metadata gives no reason."""
     meta = getattr(msg, "response_metadata", None) or {}
-    reason = meta.get("finish_reason") or meta.get("stop_reason")
-    return str(reason) if reason else None
+    for key in _FINISH_KEYS:
+        if meta.get(key):
+            return str(meta[key])
+    details = meta.get("incomplete_details")
+    if str(meta.get("status") or "").lower() == "incomplete" or details:
+        reason = details.get("reason") if isinstance(details, dict) else getattr(details, "reason", None)
+        return str(reason) if reason else "incomplete"
+    return None
 
 
 def cut_at_output_limit(msg) -> bool:
-    """True for a reply that ended because the output-token limit was reached, in any provider's spelling."""
-    return (finish_reason(msg) or "").lower() in ("length", "max_tokens", "max_output_tokens")
+    """True for a reply that ended because the output-token limit was reached, in any provider's spelling: "length",
+    "max_tokens", "MAX_TOKENS", an enum printed as "FinishReason.MAX_TOKENS", or "max_output_tokens" (also as the
+    reason of an incomplete Responses-API reply). A reply whose metadata gives no reason at all is not known to be
+    cut."""
+    return (finish_reason(msg) or "").lower().rsplit(".", 1)[-1] in _OUTPUT_LIMIT_REASONS
 
 
 def output_tokens(msg) -> dict:

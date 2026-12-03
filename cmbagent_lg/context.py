@@ -5,6 +5,7 @@ The values the cmbagent YAML templates reference as `{main_task}`,
 state, so a single compiled graph generalizes across tasks.
 """
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -581,7 +582,7 @@ class PlanContext:
     # `review_unavailable`.
     review_fallback_model: str | None = None
     # Seconds one attempt of a review may take before it is abandoned as failed (None or 0: no bound). One review
-    # makes at most three attempts.
+    # makes at most three attempts. Anything but None or a finite number >= 0 is refused when the context is built.
     review_call_timeout_s: float | None = 600.0
 
     def __post_init__(self):
@@ -595,3 +596,9 @@ class PlanContext:
         if self.vlm_thinking_level not in VLM_THINKING_LEVELS:
             raise ValueError("PlanContext.vlm_thinking_level must be one of %s, got %r"
                              % (", ".join(repr(v) for v in VLM_THINKING_LEVELS), self.vlm_thinking_level))
+        # An infinite bound fails every attempt after its request was sent, and text raises inside the review: both
+        # are refused here, where the caller can read why.
+        t = self.review_call_timeout_s
+        if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0):
+            raise ValueError("PlanContext.review_call_timeout_s must be None or a finite number of seconds >= 0 "
+                             "(None or 0: no bound), got %r" % (t,))

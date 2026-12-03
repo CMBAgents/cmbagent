@@ -1,7 +1,8 @@
 """The workflow layer (`cmbagent_lg/workflow/`): the router and its one-step `single` plan, the per-workflow loop
 budgets, the planner's unverified-numbers note and the no-numbers-from-memory rule, the independent review (what it
 reads, how its findings become a step, when it runs), and the accounts carried from one step's loop to the next.
-No network: models are stubbed.
+No outside network: models are stubbed, and one test of the review's resends talks to a server it starts on the
+loopback interface.
 
     PYTHONPATH=. python -m pytest tests/test_workflow.py
 """
@@ -190,9 +191,10 @@ def test_review_prompt_holds_task_code_transcript_outputs_and_deliverables(tmp_p
 
 
 def test_review_reply_parsing():
-    reply = 'analysis...\n```json\n{"verdict": "findings", "findings": [{"title": "exponent", "action": "fix"}, ' \
-            '{"title": "passed", "action": "no action needed"}]}\n```'
-    assert review.parse(reply) == {"verdict": "findings", "findings": [{"title": "exponent", "action": "fix"}]}
+    reply = 'analysis...\n```json\n{"verdict": "findings", "findings": [{"title": "exponent", "evidence": "s.py:2", ' \
+            '"action": "fix"}, {"title": "passed", "action": "no action needed"}]}\n```'
+    assert review.parse(reply) == {"verdict": "findings", "malformed_entries": 0,
+                                   "findings": [{"title": "exponent", "evidence": "s.py:2", "action": "fix"}]}
     assert review.parse("no json here") is None
 
 
@@ -531,6 +533,7 @@ FINDING = '''```json
 {"verdict": "findings", "findings": [{"title": "exponent sign", "evidence": "step_1.py:2", "action": "use x**-2"}]}
 ```'''
 NO_FINDING = 'analysis\n```json\n{"verdict": "ok", "findings": []}\n```'
+OK = {"verdict": "ok", "findings": [], "malformed_entries": 0}
 BUDGET_FIELDS = {"reasoning_budget_tokens": 4000}
 THINKING_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
 
@@ -622,7 +625,8 @@ def test_an_empty_reply_is_asked_again_with_thinking_off(tmp_path, registry, mon
     assert rec["verdict_model"] == "rev-test" and rec["attempts"] == 2 and "error" not in rec
     first, second = rec["attempt_records"]
     assert first == {"kind": "configured", "model": "rev-test", "seconds": first["seconds"], "finish_reason": "length",
-                     "reply_chars": 0, "output_tokens": 32000, "reasoning_tokens": 32000, "failure": "empty_reply"}
+                     "reply_chars": 0, "output_tokens": 32000, "reasoning_tokens": 32000, "failure": "empty_reply",
+                     "requests": 1}
     assert second["kind"] == "thinking_off" and second["thinking_off"] is True and "failure" not in second
     assert second["finish_reason"] == "stop" and second["output_tokens"] == 180
     # Two requests in all: the review makes its own attempts, the model's own empty-answer retry is not nested in.
@@ -668,8 +672,9 @@ def test_a_cut_reply_and_an_object_that_is_no_findings_block_are_failures(tmp_pa
     assert rec["verdict"] == "no_verdict" and rec["verdict_model"] is None and rec["findings"] == []
     assert "configured (rev): cut_at_output_limit" in rec["error"] and "thinking_off (rev)" in rec["error"]
     assert review.parse('{"error": "x"}') is None and review.parse('{"verdict": "findings"}') is None
-    assert review.parse('{"verdict": "ok"}') == {"verdict": "ok", "findings": []}
-    assert review.parse('{"findings": []}') == {"verdict": "ok", "findings": []}
+    assert review.parse('{"verdict": "ok", "findings": []}') == OK
+    # "ok" needs both the verdict and the empty list: neither alone is a verdict.
+    assert review.parse('{"verdict": "ok"}') is None and review.parse('{"findings": []}') is None
 
 
 def test_an_attempt_without_a_reply_in_time_is_abandoned(tmp_path, monkeypatch):
@@ -782,3 +787,466 @@ def test_the_review_settings_have_defaults():
     c = PlanContext(main_task="t")
     assert c.review_fallback_model is None and c.review_call_timeout_s == 600.0
     assert review._call_timeout(ctx(review_call_timeout_s=None)) is None and review._call_timeout(ctx()) == 600.0
+
+
+# ── a reply that states findings is never read as "ok" ───────────────────
+
+
+E = '"evidence": "step_1.py:2"'
+# Replies that the review once read as "ok" although each states a finding or cannot be read.
+STRINGS = '```json\n{"verdict": "findings", "findings": ["step_1.py:2 computes x**2 where the task defines x**-2"]}\n```'
+EMPTY_LIST = ('The exponent has the wrong sign in step_1.py line 2, so q.json is wrong.\n'
+              '```json\n{"verdict": "findings", "findings": []}\n```')
+OK_THEN_UNPARSABLE = ('```json\n{"verdict": "ok", "findings": []}\n```\nOn a second reading the exponent is wrong.\n'
+                      '```json\n{"verdict": "findings", "findings": [{"title": "wrong sign in "x ** 2"", '
+                      '"action": "use x ** -2"}]}\n```')
+ECHO_THEN_CUT = ('The instruction says: with no finding, the object is {"verdict": "ok", "findings": []}. But '
+                 'step_1.py line 2 has the wrong exponent.\n```json\n{"verdict": "findings", "findings": '
+                 '[{"title": "exponent sign", "action": "use x ** -2')
+NOT_OK = {
+    "entries that are not objects": STRINGS,
+    "the verdict findings with an empty list": EMPTY_LIST,
+    "an ok block, then a last block that does not parse": OK_THEN_UNPARSABLE,
+    "the instruction's ok object echoed, then a block cut without a finish reason": ECHO_THEN_CUT,
+    "an ok block, then a last block that is cut": '```json\n{"verdict": "ok", "findings": []}\n```\nWait.\n```json\n'
+                                                  '{"verdict": "findings", "findings": [{"title": "bug", "action": "fi',
+    "the instruction's ok object echoed, then findings in prose":
+        'With no finding, the object is {"verdict": "ok", "findings": []}. But here I found a sign error in '
+        'step_1.py line 2 that must be fixed.',
+    "an object quoted from a file": 'The file out.json holds {"findings": []} which is wrong: the count should be 3.',
+    "an ok block, then a remark": '```json\n{"verdict": "ok", "findings": []}\n```\nExcept for the sign in line 2.',
+    "an ok block and a findings block": 'The form is {"verdict": "ok", "findings": []}. But:\n```json\n'
+                                        '{"verdict": "findings", "findings": [{"title": "t", %s}]}\n```' % E,
+    "a trailing comma": '```json\n{"verdict": "findings", "findings": [{"title": "t", %s},]}\n```' % E,
+    "a list in place of the object": '```json\n[{"title": "t", %s}]\n```' % E,
+    "findings that are not a list": '{"verdict": "findings", "findings": {"title": "t", %s}}' % E,
+    "ok with a null list": '{"verdict": "ok", "findings": null}',
+    "ok with a list that is not empty": '{"verdict": "ok", "findings": ["the sign in line 2 is wrong"]}',
+    "ok with entries that ask for nothing": '{"verdict": "ok", "findings": [{"title": "units", %s, "action": "none"}]}' % E,
+    "a finding without evidence": '{"verdict": "findings", "findings": [{"title": "bug", "action": "fix it"}]}',
+    "a finding without a title": '{"verdict": "findings", "findings": [{%s, "action": "fix it"}]}' % E,
+    "quotes that are not JSON": "{'verdict': 'ok', 'findings': []}",
+    "the object inside another": '{"review": {"verdict": "ok", "findings": []}}',
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_OK))
+def test_a_reply_that_states_findings_or_cannot_be_read_is_never_ok(case):
+    parsed, why = review.read_reply(NOT_OK[case])
+    assert parsed is None and why and review.parse(NOT_OK[case]) is None
+
+
+def test_ok_needs_every_block_to_say_ok_and_the_last_one_to_end_the_reply():
+    assert review.parse('{"verdict": "ok", "findings": []}') == OK
+    assert review.parse(NO_FINDING) == OK and review.parse(NO_FINDING + "\n\n") == OK
+    assert review.parse('analysis {"q": 4}\n```json\n{"findings": [], "verdict": "OK"}\n```') == OK
+    # The instruction's example quoted before the reviewer's own ok block agrees with it.
+    assert review.parse('The form is {"verdict": "ok", "findings": []}.\n' + NO_FINDING) == OK
+    assert review.read_reply(NO_FINDING + "\nNothing else.") == (None, "text follows its ok block")
+    assert "disagree" in review.read_reply(NO_FINDING + "\n" + FINDING)[1]
+    assert "outside every JSON object" in review.read_reply(OK_THEN_UNPARSABLE)[1]
+    assert review.read_reply(EMPTY_LIST)[1] == "its verdict is findings but its list holds no finding"
+    assert "none of the 1 entries" in review.read_reply(STRINGS)[1]
+
+
+def test_a_reply_made_of_fragments_is_given_up_on_quickly():
+    import time
+    t0 = time.time()
+    for text in ('{"a": ' * 40_000, '{"a": "x {b} ' * 20_000):
+        assert "fragments" in review.read_reply(text + NO_FINDING)[1]
+    assert review.parse("{" * 200_000 + NO_FINDING) == OK                 # a brace alone does not start an object
+    assert "fragments" in review.read_reply('{"a" 1} ' * (review._MAX_FRAGMENTS + 1) + NO_FINDING)[1]
+    assert review.parse('{"a" 1} d = {"k": [1, 2]} f"{x}" ' * 500 + NO_FINDING) == OK      # quoted code is not in the way
+    assert time.time() - t0 < 20
+
+
+def test_usable_findings_are_kept_and_the_malformed_entries_counted():
+    good = {"title": "exponent sign", "evidence": "step_1.py:2", "action": "use x**-2"}
+    reply = "analysis\n```json\n" + json.dumps({"verdict": "findings", "findings": [
+        good, "the mean is over the wrong axis", {"title": "no evidence here", "action": "fix"},
+        {"title": "units", "evidence": "t.py:3", "action": "No action needed."}]}) + "\n```\nThat is all."
+    assert review.parse(reply) == {"verdict": "findings", "findings": [good], "malformed_entries": 2}
+    # A usable finding makes the verdict "findings" whatever the block calls itself, in a fence of any kind.
+    assert review.parse('```\n{"verdict": "ok", "findings": [%s]}\n```' % json.dumps(good))["verdict"] == "findings"
+    assert review.parse('```JSON\n{"findings": [%s]}\n```' % json.dumps(good))["findings"] == [good]
+    # Of several findings blocks the last one is the reply's; a line break inside a string is read.
+    later = {"title": "second reading", "evidence": "step_1.py:2\nprint(x ** 2)"}
+    two = FINDING + '\n```json\n{"verdict": "findings", "findings": [{"title": "second reading", ' \
+                    '"evidence": "step_1.py:2\nprint(x ** 2)"}]}\n```'
+    assert review.parse(two)["findings"] == [later]
+    many = json.dumps({"verdict": "findings", "findings": [dict(good, title=f"f{i}") for i in range(9)]})
+    assert len(review.parse(many)["findings"]) == review.MAX_FINDINGS
+
+
+def test_only_a_whole_action_that_asks_for_nothing_is_left_out():
+    def entries(action):
+        return review.parse(json.dumps({"verdict": "findings", "findings": [
+            {"title": "kept", "evidence": "a.py:1", "action": "fix"},
+            {"title": "units", "evidence": "t.py:3", "action": action}]}))["findings"]
+    for nothing in ("no action", "No action needed.", "None", "none required", "Nothing to change", "no further action"):
+        assert [f["title"] for f in entries(nothing)] == ["kept"], nothing
+    for asks in ("None of the outputs can be trusted; recompute", "No action on the table, but recompute the mean",
+                 "nothing to change in step 1; step 2 must divide by x"):
+        assert [f["title"] for f in entries(asks)] == ["kept", "units"], asks
+
+
+def _review_node(tmp_path, monkeypatch, *replies, **kw):
+    rev = _Scripted(*replies)
+    _models(monkeypatch, rev=rev)
+    wd = _run_dir(tmp_path)
+    c = ctx(review_model="rev", engineer_model="rev", **kw)
+    state = _state(wd, [ENG, RES])
+    out = review.independent_review(state, SimpleNamespace(context=c))
+    return rev, out, json.loads((wd / "logs" / "review_round_1.json").read_text())
+
+
+@pytest.mark.parametrize("reply", [STRINGS, EMPTY_LIST, OK_THEN_UNPARSABLE], ids=["strings", "empty_list", "unparsable"])
+def test_a_reply_once_read_as_ok_is_a_failed_attempt_and_the_model_is_asked_again(tmp_path, monkeypatch, reply):
+    rev, out, rec = _review_node(tmp_path, monkeypatch, _reply(reply), _reply(FINDING))
+    one = rec["reviews"][0]
+    assert [(a["kind"], a.get("failure")) for a in one["attempt_records"]] == [
+        ("configured", "no_findings_block"), ("thinking_off", None)]
+    assert one["attempt_records"][0]["detail"] and one["attempt_records"][0]["reply"]
+    # The second attempt is told what was wrong with the first reply.
+    assert one["attempt_records"][0]["detail"] in " ".join(rev.prompts[1].split())
+    assert rec["verdict"] == "findings" and out["review_inserted"] and out["review_rounds_done"] == 1
+    assert out["plan"].sub_tasks[1].kind == "review" and "review_unavailable" not in out
+
+
+def test_an_echoed_ok_object_before_a_cut_block_is_not_a_verdict(tmp_path, monkeypatch):
+    rev, out, rec = _review_node(tmp_path, monkeypatch, _reply("", "length"), _reply(ECHO_THEN_CUT, "stop"))
+    assert [a["failure"] for a in rec["reviews"][0]["attempt_records"]] == ["empty_reply", "no_findings_block"]
+    assert rec["verdict"] == "no_verdict" and rec["reviews_failed"] == 1 and "plan" not in out
+    assert out["review_unavailable"] and out["step_outcomes"][-1]["review_unavailable"]
+    # The retry note still holds the literal ok object the reply echoed.
+    assert '{"verdict": "ok", "findings": []}' in rev.prompts[1]
+
+
+def test_malformed_entries_are_recorded_with_the_findings_that_are_kept(tmp_path, monkeypatch):
+    reply = '```json\n{"verdict": "findings", "findings": ["a remark", {"title": "exponent sign", %s}]}\n```' % E
+    _, out, rec = _review_node(tmp_path, monkeypatch, _reply(reply))
+    one = rec["reviews"][0]
+    assert one["verdict"] == "findings" and one["malformed_entries"] == 1 and one["attempts"] == 1
+    assert one["attempt_records"][0]["malformed_entries"] == 1 and "failure" not in one["attempt_records"][0]
+    assert [f["title"] for f in rec["findings_sent"]] == ["exponent sign"] and out["review_inserted"]
+
+
+def test_the_review_prompt_asks_for_the_block_last():
+    from cmbagent_lg.workflow.router import WORKFLOW_YAML
+    assert "The block ends the reply" in WORKFLOW_YAML["review"]
+    assert review.parse(WORKFLOW_YAML["review_retry"].format(why="x")) is None   # the note alone is not a verdict
+
+
+# ── resends inside an attempt ────────────────────────────────────────────
+
+
+def _http_error(cls_name, status, headers=None, message="the request failed"):
+    import httpx
+    import openai
+    req = httpx.Request("POST", "http://127.0.0.1:1/v1/chat/completions")
+    if status is None:
+        return getattr(openai, cls_name)(request=req)
+    return getattr(openai, cls_name)(message, response=httpx.Response(status, request=req, headers=headers or {},
+                                                                      json={}), body=None)
+
+
+@pytest.fixture
+def fast_resends(monkeypatch):
+    import cmbagent_lg.llms as llms
+    monkeypatch.setattr(llms, "TRANSIENT_RETRY_PAUSE_S", 0.01)
+    monkeypatch.setattr(review, "RESEND_MIN_PAUSE_S", 0.01)
+
+
+def test_which_errors_are_sent_again_and_what_wait_a_response_asks_for():
+    import httpx
+
+    import cmbagent_lg.llms as llms
+    assert llms.resend_reason(_http_error("RateLimitError", 429)) == "rate_limit"
+    assert llms.resend_reason(_http_error("APIConnectionError", None)) == "connection"
+    assert llms.resend_reason(_http_error("APITimeoutError", None)) == "timeout"
+    assert llms.resend_reason(_http_error("InternalServerError", 503)) == "server_error"
+    assert llms.resend_reason(httpx.ConnectError("refused")) == "connection"
+    assert llms.resend_reason(ConnectionResetError("reset")) == "connection"
+    for cls, status in (("BadRequestError", 400), ("AuthenticationError", 401), ("NotFoundError", 404)):
+        assert llms.resend_reason(_http_error(cls, status)) is None
+    quota = _http_error("RateLimitError", 429)
+    quota.code = "insufficient_quota"
+    assert llms.resend_reason(quota) is None
+    assert llms.resend_reason(TimeoutError("the caller's own bound")) is None and llms.resend_reason(KeyError("x")) is None
+    assert llms.retry_after_s(_http_error("RateLimitError", 429, {"retry-after": "7"})) == 7.0
+    assert llms.retry_after_s(_http_error("RateLimitError", 429, {"retry-after-ms": "250", "retry-after": "7"})) == 0.25
+    assert llms.retry_after_s(_http_error("RateLimitError", 429)) is None
+    assert llms.retry_after_s(_http_error("RateLimitError", 429, {"retry-after": "soon"})) is None
+    assert llms.retry_after_s(_http_error("RateLimitError", 429, {"retry-after": "-3"})) == 0.0
+    from email.utils import formatdate
+    import time
+    dated = llms.retry_after_s(_http_error("RateLimitError", 429, {"retry-after": formatdate(time.time() + 40, usegmt=True)}))
+    assert 30 < dated <= 41
+    assert llms.retry_after_s(ValueError("no response")) is None
+
+
+def test_the_pause_before_a_resend(monkeypatch):
+    import cmbagent_lg.llms as llms
+    limited = lambda h=None: _http_error("RateLimitError", 429, h)           # noqa: E731
+    assert review._resend_pause(limited({"retry-after": "7"}), "rate_limit", 0.2, 600.0) == (7.0, "")
+    assert review._resend_pause(limited({"retry-after": "0"}), "rate_limit", 0.2, 600.0) == (review.RESEND_MIN_PAUSE_S, "")
+    assert review._resend_pause(limited(), "rate_limit", 0.2, 600.0) == (llms.TRANSIENT_RETRY_PAUSE_S, "")
+    # A wait longer than the bound is not cut short: the request is not sent again.
+    pause, why = review._resend_pause(limited({"retry-after": "900"}), "rate_limit", 0.2, 6000.0)
+    assert pause is None and "900 s" in why and "120 s" in why
+    # Nothing is sent again in the second half of the attempt's time; without a bound, the count alone limits.
+    pause, why = review._resend_pause(limited({"retry-after": "100"}), "rate_limit", 250.0, 600.0)
+    assert pause is None and "second half" in why
+    assert review._resend_pause(_http_error("APIConnectionError", None), "connection", 250.0, 600.0)[0] == 30.0
+    assert review._resend_pause(_http_error("APIConnectionError", None), "connection", 280.0, 600.0)[0] is None
+    assert review._resend_pause(limited({"retry-after": "100"}), "rate_limit", 5000.0, None) == (100.0, "")
+
+
+def test_one_rate_limit_or_connection_error_does_not_fail_the_attempt(tmp_path, monkeypatch, fast_resends):
+    rev = _Scripted(_http_error("RateLimitError", 429, {"retry-after": "0"}, "rate limited"), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", engineer_model="rev"))
+    assert rec["verdict"] == "ok" and rec["attempts"] == 1 and len(rev.prompts) == 2 and "error" not in rec
+    a = rec["attempt_records"][0]
+    assert a["requests"] == 2 and "failure" not in a and "not_resent" not in a
+    assert a["resends"] == [{"after": "rate_limit", "error": a["resends"][0]["error"], "at_s": a["resends"][0]["at_s"],
+                             "pause_s": 0.0}]
+    assert a["resends"][0]["error"].startswith("RateLimitError: ") and "rate limited" in a["resends"][0]["error"]
+    # A server that is not reached twice, then answers: two resends, still one attempt.
+    down = _http_error("APIConnectionError", None)
+    rev = _Scripted(down, down, _reply(FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path / "second"), ctx(review_model="rev", engineer_model="rev"))
+    a = rec["attempt_records"][0]
+    assert rec["verdict"] == "findings" and rec["attempts"] == 1 and a["requests"] == 3
+    assert [r["after"] for r in a["resends"]] == ["connection", "connection"]
+
+
+def test_a_request_is_sent_again_at_most_twice_then_the_fallback_is_next(tmp_path, monkeypatch, fast_resends):
+    limited = _http_error("RateLimitError", 429)
+    rev, fb = _Scripted(limited, limited, limited, _reply(NO_FINDING)), _Scripted(_reply(FINDING))
+    _models(monkeypatch, rev=rev, fb=fb)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", review_fallback_model="fb"))
+    first, second = rec["attempt_records"]
+    assert len(rev.prompts) == 3 and first["requests"] == 3 and len(first["resends"]) == 2
+    assert first["failure"] == "error" and "RateLimitError" in first["detail"] and "2 times" in first["not_resent"]
+    assert second["kind"] == "fallback" and second["requests"] == 1 and rec["verdict_model"] == "fb"
+
+
+def test_a_long_retry_after_and_an_error_that_does_not_pass_are_not_sent_again(tmp_path, monkeypatch, fast_resends):
+    rev = _Scripted(_http_error("RateLimitError", 429, {"retry-after": "900"}), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", engineer_model="rev"))
+    a = rec["attempt_records"][0]
+    assert rec["verdict"] == "no_verdict" and len(rev.prompts) == 1 and a["requests"] == 1
+    assert "900 s" in a["not_resent"] and "resends" not in a and a["failure"] == "error"
+    rev = _Scripted(_http_error("AuthenticationError", 401), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path / "second"), ctx(review_model="rev", engineer_model="rev"))
+    a = rec["attempt_records"][0]
+    assert len(rev.prompts) == 1 and a["failure"] == "error" and "not_resent" not in a and "resends" not in a
+
+
+def test_a_client_that_resends_by_itself_is_not_resent_on_a_rate_limit(tmp_path, monkeypatch, fast_resends):
+    import cmbagent_lg.llms as llms
+    assert llms.client_resends(SimpleNamespace(max_retries=2)) and llms.client_resends(SimpleNamespace(max_retries=None))
+    assert not llms.client_resends(SimpleNamespace(max_retries=0)) and not llms.client_resends(SimpleNamespace())
+    for error, requests, why in ((_http_error("RateLimitError", 429), 1, "its client had already sent it again"),
+                                 (_http_error("APIConnectionError", None), 1, "its client had already sent it again"),
+                                 (_http_error("InternalServerError", 503), 2, None)):
+        rev = _Scripted(error, _reply(NO_FINDING))
+        rev.max_retries = 2                                   # a provider's client with resends of its own
+        _models(monkeypatch, rev=rev)
+        rec = review.review_once(_run_dir(tmp_path / type(error).__name__), ctx(review_model="rev", engineer_model="rev"))
+        a = rec["attempt_records"][0]
+        assert (a["requests"], a.get("not_resent")) == (requests, why) and len(rev.prompts) == requests
+        assert rec["verdict"] == ("ok" if requests == 2 else "no_verdict")
+
+
+def test_an_abandoned_attempt_sends_nothing_more_and_changes_no_record(tmp_path, monkeypatch, fast_resends):
+    import threading
+    import time
+    release, done = threading.Event(), threading.Event()
+
+    def late_error():
+        release.wait(30)
+        done.set()
+        raise _http_error("APIConnectionError", None)
+    rev, fb = _Scripted(late_error, _reply(NO_FINDING)), _Scripted(_reply(FINDING))
+    _models(monkeypatch, rev=rev, fb=fb)
+    try:
+        rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", review_fallback_model="fb",
+                                                         review_call_timeout_s=0.3))
+    finally:
+        release.set()
+    before = json.dumps(rec, sort_keys=True, default=str)
+    assert done.wait(10)
+    time.sleep(0.3)                     # the time a resend would have taken
+    assert len(rev.prompts) == 1 and json.dumps(rec, sort_keys=True, default=str) == before
+    assert rec["attempt_records"][0] == {"kind": "configured", "model": "rev", "failure": "timeout", "requests": 1,
+                                         "seconds": rec["attempt_records"][0]["seconds"],
+                                         "detail": "no reply within 0.3 s"}
+
+
+def test_a_registry_model_that_answers_429_once_still_gives_the_verdict(tmp_path, registry, monkeypatch, fast_resends):
+    """The real client stack against a server on the loopback interface: 429 once, then a reply."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            seen.append(body["model"])
+            if len(seen) == 1:
+                code, data, extra = 429, {"error": {"message": "rate limited", "code": 429}}, [("retry-after", "0")]
+            else:
+                code, extra = 200, []
+                data = {"id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant", "content": NO_FINDING}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}}
+            raw = json.dumps(data).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    except OSError as e:
+        pytest.skip(f"no loopback server here: {e}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        registry({"limited-test": {"base_url": f"http://127.0.0.1:{server.server_address[1]}/v1", "max_tokens": 500}})
+        rec = review.review_once(_run_dir(tmp_path), ctx(review_model="limited-test", engineer_model="limited-test"))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == ["limited-test", "limited-test"]
+    assert rec["verdict"] == "ok" and rec["attempts"] == 1 and rec["verdict_model"] == "limited-test"
+    a = rec["attempt_records"][0]
+    assert a["requests"] == 2 and [r["after"] for r in a["resends"]] == ["rate_limit"] and "failure" not in a
+
+
+# ── records without secrets, the timeout setting, a stale flag, cut replies ──
+
+
+def test_exception_text_and_replies_are_redacted_in_records_outcomes_and_stderr(tmp_path, monkeypatch, capsys,
+                                                                               fast_resends):
+    import cmbagent_lg.self_debug.loop_engineer as L
+    key = "sk-TESTONLY1234567890abcdef"
+    monkeypatch.setenv("REVIEW_TEST_API_KEY", key)
+    monkeypatch.setattr(L._Secrets, "_inst", None)
+    refused = _http_error("AuthenticationError", 401, message=f"Incorrect API key provided: {key}")
+    limited = _http_error("RateLimitError", 429, {"retry-after": "0"}, f"slow down, {key}")
+    rev = _Scripted(_reply(f"I looked at it. The key in the script is {key}."), _reply(""))
+    fb = _Scripted(limited, refused)
+    _models(monkeypatch, rev=rev, fb=fb)
+    wd = _run_dir(tmp_path)
+    c = ctx(review_model="rev", review_fallback_model="fb")
+    try:
+        out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=c))
+        # A reply that gives findings is redacted before it is read: nothing of it reaches the plan either.
+        found = _Scripted(_reply(FINDING.replace("step_1.py:2", f"step_1.py:2 holds {key}")))
+        _models(monkeypatch, rev=found)
+        second = tmp_path / "second"
+        with_findings = review.independent_review(_state(_run_dir(second), [ENG]), SimpleNamespace(context=c))
+        # An error raised by the review itself is redacted on its way to the outcome.
+        monkeypatch.setattr(review, "review_once", lambda *a, **k: (_ for _ in ()).throw(RuntimeError(f"lost {key}")))
+        raised = review.independent_review(_state(_run_dir(tmp_path / "third"), [ENG]), SimpleNamespace(context=c))
+    finally:
+        L._Secrets._inst = None
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    one = rec["reviews"][0]
+    assert [(a["kind"], a["failure"]) for a in one["attempt_records"]] == [
+        ("configured", "no_findings_block"), ("thinking_off", "empty_reply"), ("fallback", "error")]
+    assert "[redacted]" in one["attempt_records"][0]["reply"] and "[redacted]" in one["reply"]
+    assert "[redacted]" in one["attempt_records"][2]["detail"] and "[redacted]" in one["error"]
+    assert "[redacted]" in one["attempt_records"][2]["resends"][0]["error"]
+    assert "[redacted]" in out["step_outcomes"][-1]["review_unavailable_reason"]
+    assert "[redacted]" in raised["step_outcomes"][-1]["review_unavailable_reason"]
+    assert "[redacted]" in " ".join(with_findings["plan"].sub_tasks[1].bullet_points)
+    texts = [p.read_text() for d in (wd, second, tmp_path / "third") for p in (d / "logs").glob("*.json")]
+    texts += [json.dumps(o, default=str) for o in (out, raised)] + [with_findings["plan"].model_dump_json()]
+    captured = capsys.readouterr()
+    assert len(texts) >= 8 and not any(key in t for t in texts + [captured.err, captured.out])
+
+
+def test_the_review_timeout_setting_is_checked_when_the_context_is_built():
+    for bad in ("abc", "600", float("inf"), float("-inf"), float("nan"), -5, -0.1, True, [600]):
+        with pytest.raises(ValueError, match="review_call_timeout_s"):
+            PlanContext(main_task="t", review_call_timeout_s=bad)
+    for good, bound in ((None, None), (0, None), (0.0, None), (30, 30.0), (0.5, 0.5), (600.0, 600.0)):
+        assert review._call_timeout(PlanContext(main_task="t", review_call_timeout_s=good)) == bound
+    # A value that became invalid after the context was built gives the default bound: no error, no unbounded call.
+    for bad in ("abc", float("inf"), float("nan"), -5, True):
+        assert review._call_timeout(SimpleNamespace(review_call_timeout_s=bad)) == 600.0
+    assert review._call_timeout(SimpleNamespace()) == 600.0
+    assert review._within(lambda: "answered", 1e300) == "answered"          # a bound too large for a thread's join
+
+
+def test_a_verdict_after_a_resume_clears_the_stale_flag(tmp_path, monkeypatch):
+    rev = _Scripted(_reply(""), _reply(""), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    wd = _run_dir(tmp_path)
+    c = ctx(review_model="rev", engineer_model="rev")
+    state = _state(wd, [ENG])
+    first = review.independent_review(state, SimpleNamespace(context=c))
+    assert first["review_unavailable"] and first["step_outcomes"][-1]["review_unavailable"]
+    assert json.loads((wd / "logs" / "analysis_status.json").read_text())["review_unavailable_steps"] == [1]
+    # The resume kept the outcomes and lost the round counter: the review is due again, and this time it answers.
+    resumed = {**state, "step_outcomes": first["step_outcomes"], "review_unavailable": True}
+    resumed.pop("review_rounds_done")
+    assert review._due(resumed, c) == 1
+    second = review.independent_review(resumed, SimpleNamespace(context=c))
+    assert second["review_unavailable"] is False and second["review_rounds_done"] == 2
+    assert second["step_outcomes"] == [{"step_number": 1, "fulfilled": True}]
+    assert resumed["step_outcomes"][-1]["review_unavailable"] is True         # the state given is not edited in place
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["verdict"] == "ok" and rec["review_unavailable"] is False
+    assert rec["earlier_no_verdict"][0]["step_number"] == 1 and "no review of round 1" in rec["earlier_no_verdict"][0]["reason"]
+    assert "review_unavailable_steps" not in json.loads((wd / "logs" / "analysis_status.json").read_text())
+    run = json.loads((wd / "logs" / "deep_research_run.json").read_text())
+    assert "review_unavailable" not in run["outcomes"][-1]
+    # With findings the flag goes too, next to the inserted step; a second round without a verdict sets it again.
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: {"verdict": "findings", "findings": [
+        {"title": "exponent sign", "evidence": "step_1.py:2"}]})
+    third = review.independent_review(resumed, SimpleNamespace(context=c))
+    assert third["review_inserted"] and third["review_unavailable"] is False
+    assert "review_unavailable" not in third["step_outcomes"][-1]
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: {"verdict": "no_verdict", "findings": [], "error": "x"})
+    again = review.independent_review(resumed, SimpleNamespace(context=c))
+    assert again["review_unavailable"] is True and again["step_outcomes"][-1]["review_unavailable"] is True
+
+
+@pytest.mark.parametrize("meta, cut", [
+    ({"finish_reason": "length"}, True), ({"finish_reason": "MAX_TOKENS"}, True),
+    ({"finish_reason": "FinishReason.MAX_TOKENS"}, True), ({"stop_reason": "max_tokens"}, True),
+    ({"stopReason": "max_tokens"}, True), ({"done_reason": "length"}, True),
+    ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, True),
+    ({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}}, False),
+    ({"status": "completed"}, False), ({"finish_reason": "stop"}, False), ({"stop_reason": "end_turn"}, False),
+    ({"finish_reason": None}, False), ({}, False)])
+def test_a_reply_cut_at_the_output_limit_is_recognised_in_each_providers_metadata(tmp_path, monkeypatch, meta, cut):
+    from langchain_core.messages import AIMessage
+
+    import cmbagent_lg.llms as llms
+    msg = AIMessage(NO_FINDING, response_metadata=meta)
+    assert llms.cut_at_output_limit(msg) is cut
+    # A cut reply is a failed attempt even when it holds a complete block; one without a reason is not known to be cut.
+    rev = _Scripted(msg, _reply(FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", engineer_model="rev"))
+    assert rec["attempt_records"][0].get("failure") == ("cut_at_output_limit" if cut else None)
+    assert rec["verdict"] == ("findings" if cut else "ok")
+    if "incomplete_details" in meta:
+        assert rec["attempt_records"][0]["finish_reason"] == meta["incomplete_details"]["reason"]

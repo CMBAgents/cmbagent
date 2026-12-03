@@ -55,11 +55,34 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 
 A reply is a failed review, not "no finding", when it is:
 - empty;
-- cut at the output limit;
-- without a findings block that parses. A JSON object counts as one only when it holds a `findings` list, or the
-  verdict `ok` with no `findings`.
+- cut at the output limit. The limit is read from the reply's metadata: `finish_reason`, `stop_reason`,
+  `stopReason` or `done_reason`, or the reason of a reply whose `status` is `incomplete`. A reply whose metadata
+  gives no reason is not known to be cut;
+- without a findings block that can be used (below).
 
-One review makes up to three attempts and stops at the first findings block:
+**Reading a reply.** The findings blocks of a reply are all its JSON objects that name `verdict` or `findings`,
+fenced or not: an object the reviewer quotes from the instruction or from a file counts like its own.
+
+| The reply | Read as |
+|---|---|
+| Every block says `ok` with an empty `findings` list, and the last block ends the reply | `ok` |
+| Every block holds at least one usable finding | `findings`: those of the last block |
+| Anything else | a failed attempt |
+
+- **Usable finding:** an object with a `title` and `evidence`. Other entries (text, an object without evidence) are
+  malformed: the usable ones of the block are kept, and the record counts the others as `malformed_entries`.
+- **Entries that ask for nothing:** an entry whose whole `action` is "no action", "none" or "nothing to do" is a
+  check that passed and is left out.
+- **Failed, never `ok`:**
+  - a block with the verdict `findings` and no usable finding;
+  - a block with the verdict `ok` and a list that is not empty, or with no `findings` list;
+  - a block that states no verdict and holds no usable finding;
+  - a `verdict` or `findings` key outside every object that parses (a block that was cut or is not valid JSON);
+  - blocks that disagree, one saying `ok` and another holding findings;
+  - text after an `ok` block;
+  - more than 2000 fragments that start like a JSON object and are not one (the reply is not searched further).
+
+One review makes up to three attempts and stops at the first reply that can be used:
 
 | Attempt | Model | Request |
 |---|---|---|
@@ -71,11 +94,24 @@ One review makes up to three attempts and stops at the first findings block:
   asked again only when the registry can turn its thinking off. After an error of the call, the next attempt is
   the fallback. Without a fallback model the review ends after the attempts of its own model.
 - **Time.** Each attempt is given up after `review_call_timeout_s` (600 s; None or 0 removes the bound), so one
-  review takes at most three times that.
+  review takes at most three times that. `PlanContext` refuses any other value that is not a finite number >= 0.
   - For a registry model, the request carries that timeout and the client does not resend it.
   - For other providers, the call is abandoned at the deadline and left to end by its client's own timeout.
-- **Requests.** One per attempt: the registry model's own repeat of an empty answer is not used here, so every
-  request is timed and recorded.
+- **Requests.** One per attempt, sent again inside the attempt after an error that may pass:
+  - **Which errors:** a rate limit (429), a connection error, a timeout of the request, a 5xx. Any other error
+    (authentication, bad request, an exhausted quota) ends the attempt at once.
+  - **How often:** at most twice, so an attempt sends at most three requests.
+  - **Pause:** 30 s. After a rate limit whose response carries `Retry-After`, that wait instead (at least 1 s). When
+    it asks for more than 120 s the request is not sent again and the attempt fails.
+  - **Time:** the resends run inside the attempt's `review_call_timeout_s`. None starts in the second half of that
+    time.
+  - **Record:** `requests` counts them, `resends` lists each resend, and `not_resent` says why a request that could
+    have been sent again was not.
+  - **Clients that resend by themselves.** A registry model's client is built for the attempt without resends of
+    its own, and its repeat of an empty answer is not used, so the review's requests are all there are. Another
+    provider's client, and a registry model's when the attempt has no time bound, resends on its own and those
+    requests are not recorded: a rate limit or a connection error it gave up on is not sent again by the review, a
+    timeout or a 5xx is.
 - **No verdict.** When no review of a round gives a verdict, the round is recorded with the verdict `no_verdict`,
   no further review is made, and the run continues: a review never ends a run. The same holds when the review
   raises. The flag `review_unavailable` is then set:
@@ -84,6 +120,11 @@ One review makes up to three attempts and stops at the first findings block:
   - in `logs/analysis_status.json`, as `review_unavailable_steps` (written only when it is not empty; `status` is
     unchanged);
   - on the round's entry in `logs/timing.json`.
+- **A verdict after no verdict.** When a resumed run makes the review due again and it then gives a verdict, the
+  flag and its reason are taken off the outcomes and the state, the run and status records are written again, and
+  the round's record keeps the earlier reason as `earlier_no_verdict`.
+- **Secrets.** The text of an exception and of a reply goes through the same redaction as the prompt before it is
+  written to a record, to a step outcome or to stderr.
 - **Samples.** With `review_samples` above 1, the round has a verdict when at least one review answered;
   `reviews_failed` counts the others.
 
@@ -94,8 +135,9 @@ One review makes up to three attempts and stops at the first findings block:
 | `verdict` | `findings`, `ok` or `no_verdict` |
 | `verdict_models` | the models whose replies gave the verdict |
 | `reviews_failed`, `review_unavailable` | reviews without a verdict; true when none had one |
-| `reviews[i].model`, `.verdict`, `.verdict_model`, `.attempts`, `.seconds`, `.error` | per review; `error` lists every failure when there is no verdict |
-| `reviews[i].attempt_records[j]` | `kind`, `model`, `seconds`, `reply_chars`, `finish_reason`, `output_tokens` and `reasoning_tokens` when the reply reports them, `thinking_off` (second attempt: whether the registry had fields for it), `failure` (`empty_reply`, `cut_at_output_limit`, `no_findings_block`, `timeout`, `error`), `detail`, and the end of an unusable reply |
+| `earlier_no_verdict` | only after a resume: the steps an earlier review of this run had flagged, with the reasons |
+| `reviews[i].model`, `.verdict`, `.verdict_model`, `.attempts`, `.seconds`, `.malformed_entries`, `.error` | per review; `error` lists every failure when there is no verdict |
+| `reviews[i].attempt_records[j]` | `kind`, `model`, `seconds`, `requests`, `resends` (per resend: `after`, `error`, `at_s`, `pause_s`), `not_resent`, `reply_chars`, `finish_reason`, `output_tokens` and `reasoning_tokens` when the reply reports them, `thinking_off` (second attempt: whether the registry had fields for it), `malformed_entries`, `failure` (`empty_reply`, `cut_at_output_limit`, `no_findings_block`, `timeout`, `error`), `detail`, and the end of an unusable reply |
 
 Registry fields the review reads, per model (`cmbagent_lg/llms.py`): `thinking.reviewer` or `thinking.critic`,
 `no_thinking`, `timeout`, `context_tokens`. An endpoint whose entry gives none of the first three runs the review
