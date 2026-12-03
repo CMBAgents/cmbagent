@@ -44,11 +44,62 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
   reviews.
 - **After a fix:** the next round sees the previous findings and the delivered files from before the fix. It checks
   that the change has the size and direction each finding implies.
-- **When it fails:**
-  - A review that fails for any reason is skipped.
-  - When the step that checks the findings fails, the outputs from before it (copied to `logs/pre_review_K/`) are
-    put back, its outcome is recorded as failed but non-blocking, and the run continues.
+- **Model call:** the `reviewer` role. A registry entry's `thinking` fields for `reviewer`, or for `critic` when it
+  names no `reviewer`, are sent with the request, so a reasoning budget given there keeps the answer inside the
+  output limit. An entry with neither sends none, and the model's reasoning is then unbounded.
+- **When the step that checks the findings fails:** the outputs from before it (copied to `logs/pre_review_K/`) are
+  put back, its outcome is recorded as failed but non-blocking, and the run continues.
 - **Records:** `logs/review_round_K.json`.
+
+### A review without a usable reply
+
+A reply is a failed review, not "no finding", when it is:
+- empty;
+- cut at the output limit;
+- without a findings block that parses. A JSON object counts as one only when it holds a `findings` list, or the
+  verdict `ok` with no `findings`.
+
+One review makes up to three attempts and stops at the first findings block:
+
+| Attempt | Model | Request |
+|---|---|---|
+| `configured` | `review_model` (None: the engineer's) | The review prompt, with the role's reasoning budget. |
+| `thinking_off` | the same | The registry's `no_thinking` fields in place of the role's budget, and an added instruction to reply with the findings block alone. Without `no_thinking` in the registry, only the instruction changes. |
+| `fallback` | `review_fallback_model`; None: the engineer's model when it is not the review's | The review prompt, rendered for that model's context window. |
+
+- **Which attempts run.** After an unusable reply, all of them in order. After no reply in time, the same model is
+  asked again only when the registry can turn its thinking off. After an error of the call, the next attempt is
+  the fallback. Without a fallback model the review ends after the attempts of its own model.
+- **Time.** Each attempt is given up after `review_call_timeout_s` (600 s; None or 0 removes the bound), so one
+  review takes at most three times that.
+  - For a registry model, the request carries that timeout and the client does not resend it.
+  - For other providers, the call is abandoned at the deadline and left to end by its client's own timeout.
+- **Requests.** One per attempt: the registry model's own repeat of an empty answer is not used here, so every
+  request is timed and recorded.
+- **No verdict.** When no review of a round gives a verdict, the round is recorded with the verdict `no_verdict`,
+  no further review is made, and the run continues: a review never ends a run. The same holds when the review
+  raises. The flag `review_unavailable` is then set:
+  - on the outcome of the reviewed step, with `review_unavailable_reason`, and so in `logs/deep_research_run.json`;
+  - in the graph state;
+  - in `logs/analysis_status.json`, as `review_unavailable_steps` (written only when it is not empty; `status` is
+    unchanged);
+  - on the round's entry in `logs/timing.json`.
+- **Samples.** With `review_samples` above 1, the round has a verdict when at least one review answered;
+  `reviews_failed` counts the others.
+
+`logs/review_round_K.json` holds:
+
+| Field | Content |
+|---|---|
+| `verdict` | `findings`, `ok` or `no_verdict` |
+| `verdict_models` | the models whose replies gave the verdict |
+| `reviews_failed`, `review_unavailable` | reviews without a verdict; true when none had one |
+| `reviews[i].model`, `.verdict`, `.verdict_model`, `.attempts`, `.seconds`, `.error` | per review; `error` lists every failure when there is no verdict |
+| `reviews[i].attempt_records[j]` | `kind`, `model`, `seconds`, `reply_chars`, `finish_reason`, `output_tokens` and `reasoning_tokens` when the reply reports them, `thinking_off` (second attempt: whether the registry had fields for it), `failure` (`empty_reply`, `cut_at_output_limit`, `no_findings_block`, `timeout`, `error`), `detail`, and the end of an unusable reply |
+
+Registry fields the review reads, per model (`cmbagent_lg/llms.py`): `thinking.reviewer` or `thinking.critic`,
+`no_thinking`, `timeout`, `context_tokens`. An endpoint whose entry gives none of the first three runs the review
+with unbounded reasoning and cannot switch it off on the second attempt.
 
 ### Safety of the loop engineer
 

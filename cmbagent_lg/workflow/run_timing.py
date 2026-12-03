@@ -23,7 +23,7 @@ Layout:
                                   "compaction_tokens", "model_calls", "tool_calls", "tokens", "stop",
                                   "final_run_state"}],
                        "executor_runs": [{"attempt", "s", "script_s", "reused"}]}},
-     "review_rounds": [{"round", "s", "findings_step_inserted"}]}
+     "review_rounds": [{"round", "s", "findings_step_inserted", "review_unavailable" (only when true)}]}
 """
 
 from __future__ import annotations
@@ -238,8 +238,11 @@ def review_done(ctx, work_dir, seconds: float, result) -> None:
     try:
         def fn(rec):
             _bump(rec["phases"], "review", seconds)
-            rec["review_rounds"].append({"round": result.get("review_rounds_done"), "s": round(seconds, 3),
-                                         "findings_step_inserted": bool(result.get("review_inserted"))})
+            entry = {"round": result.get("review_rounds_done"), "s": round(seconds, 3),
+                     "findings_step_inserted": bool(result.get("review_inserted"))}
+            if result.get("review_unavailable"):       # the round ended without a verdict from any model
+                entry["review_unavailable"] = True
+            rec["review_rounds"].append(entry)
 
         _update(work_dir, fn)
     except Exception:  # noqa: BLE001

@@ -163,7 +163,7 @@ def test_planner_and_replanner_are_told_not_to_write_numbers_from_memory():
 
 
 def _run_dir(tmp_path):
-    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase").mkdir(parents=True)
     (tmp_path / "codebase" / "step_1.py").write_text("x = 2\nprint(x ** 2)\n")
     (tmp_path / "codebase" / "step_1_failure_1.py").write_text("old\n")
     (tmp_path / "codebase" / "step_1.log").write_text("4\n")
@@ -446,7 +446,10 @@ def test_a_review_error_never_ends_the_run(tmp_path, monkeypatch):
     assert rec["findings"] == [] and "BadRequest" in rec["error"]
     monkeypatch.setattr(review, "review_once", bad)
     out = review.independent_review(_state(tmp_path, [ENG]), SimpleNamespace(context=ctx()))
-    assert out == {"review_rounds_done": 2}
+    assert out["review_rounds_done"] == 2 and "plan" not in out
+    # A review that raised is not "no finding": the reviewed step says that it was not reviewed.
+    assert out["review_unavailable"] and out["step_outcomes"][-1]["review_unavailable"]
+    assert "BadRequest" in out["step_outcomes"][-1]["review_unavailable_reason"]
 
 
 def test_review_rounds_survive_a_resume():
@@ -519,3 +522,263 @@ def test_a_spent_loop_budget_is_an_exhausted_step_not_a_model_failure():
     from cmbagent_lg.deep_research.nodes import _engineer_model_reason, _step_exhausted
     sub = {"loop_step_budget_spent": "used up", "attempts": 2}
     assert _step_exhausted(sub, ENG, ctx(max_n_attempts=6)) and _engineer_model_reason(sub) is None
+
+
+# ── an empty, cut or unparsable review is a failed review (attempts, fallback, no_verdict) ──
+
+
+FINDING = '''```json
+{"verdict": "findings", "findings": [{"title": "exponent sign", "evidence": "step_1.py:2", "action": "use x**-2"}]}
+```'''
+NO_FINDING = 'analysis\n```json\n{"verdict": "ok", "findings": []}\n```'
+BUDGET_FIELDS = {"reasoning_budget_tokens": 4000}
+THINKING_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _reply(text, reason="stop", out=None, reasoning=None):
+    from langchain_core.messages import AIMessage
+    usage = None
+    if out is not None:
+        usage = {"input_tokens": 10, "output_tokens": out, "total_tokens": 10 + out,
+                 "output_token_details": {"reasoning": reasoning or 0}}
+    return AIMessage(text, response_metadata={"finish_reason": reason}, usage_metadata=usage)
+
+
+class _Scripted:
+    """A model that gives its replies in turn (a message, an exception to raise, or a function to call)."""
+
+    def __init__(self, *replies):
+        self.replies, self.prompts = list(replies), []
+
+    def invoke(self, messages, config=None):
+        self.prompts.append(messages[0].content)
+        r = self.replies.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r() if callable(r) else r
+
+
+def _models(monkeypatch, **by_name):
+    """`chat_model` gives the scripted model of each name; a name without a script is a test error."""
+    import cmbagent_lg.llms as llms
+    roles = []
+
+    def chat_model(model=None, role="generator", thinking_level=None):
+        roles.append(role)
+        return by_name[model]
+    monkeypatch.setattr(llms, "chat_model", chat_model)
+    return roles
+
+
+@pytest.fixture
+def registry(tmp_path_factory, monkeypatch):
+    """Point LLM_ENDPOINTS at a registry file and give chat_model a fresh cache."""
+    import cmbagent_lg.llms as llms
+
+    def write(reg):
+        p = tmp_path_factory.mktemp("registry") / "llm_endpoints.json"
+        p.write_text(json.dumps(reg))
+        monkeypatch.setenv("LLM_ENDPOINTS", str(p))
+        llms.chat_model.cache_clear()
+    yield write
+    llms.chat_model.cache_clear()
+
+
+def _http(monkeypatch, replies):
+    """Every request of a registry model returns `replies` in turn; the log holds what each request was sent with."""
+    from langchain_openai import ChatOpenAI
+    calls = []
+
+    def invoke(self, input, config=None, **kwargs):
+        calls.append({"extra_body": self.extra_body, "prompt": input[0].content, "timeout": self.request_timeout,
+                      "max_retries": self.max_retries, "temperature": self.temperature})
+        return replies[len(calls) - 1]
+    monkeypatch.setattr(ChatOpenAI, "invoke", invoke)
+    return calls
+
+
+def test_the_reviewer_role_reads_the_critics_reasoning_budget(registry, monkeypatch):
+    import cmbagent_lg.llms as llms
+    entry = {"base_url": "http://127.0.0.1:1/v1", "max_tokens": 32000}
+    registry({"with-critic": {**entry, "thinking": {"critic": BUDGET_FIELDS}},
+              "with-reviewer": {**entry, "thinking": {"critic": BUDGET_FIELDS, "reviewer": {"reasoning_budget_tokens": 9000}}},
+              "with-neither": {**entry, "thinking": {"coder": BUDGET_FIELDS}}})
+    assert llms.chat_model("with-critic", "reviewer").extra_body == BUDGET_FIELDS
+    assert llms.chat_model("with-reviewer", "reviewer").extra_body == {"reasoning_budget_tokens": 9000}
+    assert llms.chat_model("with-reviewer", "critic").extra_body == BUDGET_FIELDS
+    assert llms.chat_model("with-neither", "reviewer").extra_body is None
+    assert llms.chat_model("with-critic", "reviewer").temperature == llms.chat_model("with-critic", "critic").temperature
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key-not-used")
+    assert llms.chat_model("gemini-3.1-flash-lite", "reviewer").thinking_level == "low"
+
+
+def test_an_empty_reply_is_asked_again_with_thinking_off(tmp_path, registry, monkeypatch):
+    registry({"rev-test": {"base_url": "http://127.0.0.1:1/v1", "max_tokens": 32000, "timeout": 900,
+                           "extra_body": {"cache": {"no-store": True}},
+                           "thinking": {"critic": BUDGET_FIELDS}, "no_thinking": THINKING_OFF}})
+    calls = _http(monkeypatch, [_reply("", "length", out=32000, reasoning=32000), _reply(FINDING, out=180)])
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev-test", engineer_model="rev-test"))
+    assert rec["verdict"] == "findings" and rec["findings"][0]["title"] == "exponent sign"
+    assert rec["verdict_model"] == "rev-test" and rec["attempts"] == 2 and "error" not in rec
+    first, second = rec["attempt_records"]
+    assert first == {"kind": "configured", "model": "rev-test", "seconds": first["seconds"], "finish_reason": "length",
+                     "reply_chars": 0, "output_tokens": 32000, "reasoning_tokens": 32000, "failure": "empty_reply"}
+    assert second["kind"] == "thinking_off" and second["thinking_off"] is True and "failure" not in second
+    assert second["finish_reason"] == "stop" and second["output_tokens"] == 180
+    # Two requests in all: the review makes its own attempts, the model's own empty-answer retry is not nested in.
+    assert len(calls) == 2
+    everywhere = {"cache": {"no-store": True}}
+    assert calls[0]["extra_body"] == {**everywhere, **BUDGET_FIELDS}     # a bounded reasoning budget by default
+    assert calls[1]["extra_body"] == {**everywhere, **THINKING_OFF}      # thinking off, in place of the budget
+    assert "YOUR PREVIOUS REPLY COULD NOT BE USED" not in calls[0]["prompt"]
+    tail = " ".join(calls[1]["prompt"][len(calls[0]["prompt"]):].split())
+    assert "It was empty" in tail and "reply with the JSON object alone" in tail
+    assert calls[1]["prompt"].startswith(calls[0]["prompt"])
+    # Each request is bounded by the review's timeout and is not resent by the client.
+    assert [c["timeout"] for c in calls] == [600.0, 600.0] and [c["max_retries"] for c in calls] == [0, 0]
+
+
+def test_two_failures_then_the_fallback_model_answers(tmp_path, monkeypatch):
+    rev = _Scripted(_reply("", "length"), _reply("The check of clause 2 shows {no object here", "stop", out=40))
+    fb = _Scripted(_reply(NO_FINDING, out=25))
+    roles = _models(monkeypatch, rev=rev, fb=fb)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", review_fallback_model="fb"))
+    assert rec["verdict"] == "ok" and rec["findings"] == [] and rec["verdict_model"] == "fb" and rec["model"] == "rev"
+    assert [(a["kind"], a["model"], a.get("failure")) for a in rec["attempt_records"]] == [
+        ("configured", "rev", "empty_reply"), ("thinking_off", "rev", "no_findings_block"), ("fallback", "fb", None)]
+    assert rec["attempt_records"][1]["thinking_off"] is False            # no registry entry: nothing to switch off
+    assert "no object here" in rec["attempt_records"][1]["reply"]
+    assert rec["attempts"] == 3 and set(roles) == {"reviewer"}
+    assert "YOUR PREVIOUS REPLY" in rev.prompts[1] and "YOUR PREVIOUS REPLY" not in fb.prompts[0]
+
+
+def test_the_engineers_model_is_the_fallback_unless_it_is_the_reviews_own():
+    assert review.fallback_model(ctx(review_model="rev", engineer_model="eng"), "rev") == "eng"
+    assert review.fallback_model(ctx(review_model="rev", engineer_model="eng", review_fallback_model="fb"), "rev") == "fb"
+    assert review.fallback_model(ctx(engineer_model="eng"), "eng") is None
+    assert review.fallback_model(ctx(engineer_model="eng", review_fallback_model="eng"), "eng") is None
+
+
+def test_a_cut_reply_and_an_object_that_is_no_findings_block_are_failures(tmp_path, monkeypatch):
+    cut = 'analysis {"note": 1} ... ```json\n{"verdict": "findings", "findings": [{"title": "t", "action": "a'
+    rev = _Scripted(_reply(cut, "length", out=32000), _reply('{"error": "the request was refused"}'))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", engineer_model="rev"))
+    assert [a["failure"] for a in rec["attempt_records"]] == ["cut_at_output_limit", "no_findings_block"]
+    assert rec["verdict"] == "no_verdict" and rec["verdict_model"] is None and rec["findings"] == []
+    assert "configured (rev): cut_at_output_limit" in rec["error"] and "thinking_off (rev)" in rec["error"]
+    assert review.parse('{"error": "x"}') is None and review.parse('{"verdict": "findings"}') is None
+    assert review.parse('{"verdict": "ok"}') == {"verdict": "ok", "findings": []}
+    assert review.parse('{"findings": []}') == {"verdict": "ok", "findings": []}
+
+
+def test_an_attempt_without_a_reply_in_time_is_abandoned(tmp_path, monkeypatch):
+    import threading
+    import time
+    release = threading.Event()
+
+    def hang():
+        release.wait(30)
+        return _reply(NO_FINDING)
+    rev, fb = _Scripted(hang), _Scripted(_reply(FINDING))
+    _models(monkeypatch, rev=rev, fb=fb)
+    t0 = time.time()
+    try:
+        rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", review_fallback_model="fb",
+                                                         review_call_timeout_s=0.3))
+    finally:
+        release.set()
+    assert time.time() - t0 < 10
+    first, second = rec["attempt_records"]
+    assert first["failure"] == "timeout" and "0.3 s" in first["detail"] and 0.2 < first["seconds"] < 5
+    # Nothing can turn this model's thinking off, so the same slow request is not made again: the fallback is next.
+    assert second["kind"] == "fallback" and rec["verdict_model"] == "fb" and rec["verdict"] == "findings"
+    assert len(rev.prompts) == 1
+
+
+def test_a_server_error_early_in_an_attempt_is_sent_once_more_a_late_one_is_not(tmp_path, monkeypatch):
+    import cmbagent_lg.llms as llms
+
+    class ServerError(Exception):
+        pass
+    monkeypatch.setattr(llms, "transient_model_errors", lambda: (ServerError,))
+    monkeypatch.setattr(llms, "TRANSIENT_RETRY_PAUSE_S", 0.01)
+    rev = _Scripted(ServerError("503"), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    rec = review.review_once(_run_dir(tmp_path), ctx(review_model="rev", engineer_model="rev"))
+    assert rec["verdict"] == "ok" and rec["attempts"] == 1 and len(rev.prompts) == 2
+    monkeypatch.setattr(llms, "TRANSIENT_RETRY_PAUSE_S", 400.0)          # the pause would pass half of the 600 s
+    late = _Scripted(ServerError("503"), _reply(NO_FINDING))
+    _models(monkeypatch, rev=late)
+    rec = review.review_once(_run_dir(tmp_path / "second"), ctx(review_model="rev", engineer_model="rev"))
+    assert rec["verdict"] == "no_verdict" and len(late.prompts) == 1
+    assert rec["attempt_records"][0]["failure"] == "error" and "ServerError" in rec["attempt_records"][0]["detail"]
+
+
+def test_after_a_timeout_a_model_whose_thinking_can_be_turned_off_is_asked_again(registry):
+    registry({"rev-test": {"base_url": "http://127.0.0.1:1/v1", "no_thinking": THINKING_OFF},
+              "plain-test": {"base_url": "http://127.0.0.1:1/v1"}})
+    late = {"failure": "timeout"}
+    assert review._same_model_again(late, "rev-test") and not review._same_model_again(late, "plain-test")
+    assert not review._same_model_again(late, "not-in-the-registry")
+    assert not review._same_model_again({"failure": "error"}, "rev-test")
+    assert review._same_model_again({"failure": "empty_reply"}, "plain-test")
+
+
+def test_a_round_without_a_verdict_is_recorded_flagged_and_the_run_continues(tmp_path, monkeypatch):
+    from cmbagent_lg.deep_research.nodes import route_after_review
+    from cmbagent_lg.workflow import run_timing
+    wd = _run_dir(tmp_path)
+    rev = _Scripted(_reply("", "length", out=32000), _reply("", "length", out=32000))
+    eng = _Scripted(TimeoutError("the server did not answer"))
+    _models(monkeypatch, rev=rev, eng=eng)
+    c = ctx(review_model="rev", engineer_model="eng")
+    state = _state(wd, [ENG, RES])
+    out = review.independent_review(state, SimpleNamespace(context=c))       # never raises
+    assert "plan" not in out and out["review_rounds_done"] == 2 and out["review_unavailable"] is True
+    last = out["step_outcomes"][-1]
+    assert last["fulfilled"] and last["review_unavailable"] and "no review of round 1 gave a verdict" in last["review_unavailable_reason"]
+    assert state["step_outcomes"][-1].get("review_unavailable") is None      # the state given is not edited in place
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["verdict"] == "no_verdict" and rec["review_unavailable"] and rec["verdict_models"] == []
+    assert rec["reviews_failed"] == 1 and rec["findings_sent"] == []
+    one = rec["reviews"][0]
+    assert one["verdict"] == "no_verdict" and one["verdict_model"] is None and one["attempts"] == 3
+    assert [(a["kind"], a["model"], a["failure"]) for a in one["attempt_records"]] == [
+        ("configured", "rev", "empty_reply"), ("thinking_off", "rev", "empty_reply"), ("fallback", "eng", "timeout")]
+    assert all("seconds" in a for a in one["attempt_records"]) and one["attempt_records"][0]["output_tokens"] == 32000
+    assert "TimeoutError" in one["attempt_records"][2]["detail"] and "fallback (eng): timeout" in one["error"]
+    # The run record and the status record say so too, and the run goes on to the report step.
+    run = json.loads((wd / "logs" / "deep_research_run.json").read_text())
+    assert run["outcomes"][-1]["review_unavailable"] is True
+    status = json.loads((wd / "logs" / "analysis_status.json").read_text())
+    assert status["review_unavailable_steps"] == [1] and status["status"] == "in_progress"
+    assert route_after_review({**state, **out, "step_index": 2}, SimpleNamespace(context=c)) == "run_step"
+    assert review._due({**state, **out}, c) is None                          # the same attempts are not made again
+    run_timing.review_done(c, str(wd), 1.0, out)
+    assert json.loads((wd / "logs" / "timing.json").read_text())["review_rounds"][-1]["review_unavailable"] is True
+
+
+def test_one_answer_among_the_samples_is_a_verdict(tmp_path, monkeypatch):
+    replies = iter([{"verdict": "no_verdict", "findings": [], "error": "configured (rev): empty_reply"},
+                    {"verdict": "ok", "findings": [], "verdict_model": "fb", "model": "rev"}])
+    monkeypatch.setattr(review, "review_once", lambda *a, **k: next(replies))
+    out = review.independent_review(_state(_run_dir(tmp_path), [ENG]), SimpleNamespace(context=ctx(review_samples=2)))
+    assert out == {"review_rounds_done": 2}
+    rec = json.loads((tmp_path / "logs" / "review_round_1.json").read_text())
+    assert rec["verdict"] == "ok" and rec["verdict_models"] == ["fb"] and rec["reviews_failed"] == 1
+    assert rec["review_unavailable"] is False
+
+
+def test_the_status_record_of_a_reviewed_run_is_the_one_of_before():
+    from cmbagent_lg.persistence import analysis_status
+    plan = Plan(sub_tasks=[ENG])
+    assert "review_unavailable_steps" not in analysis_status(plan, [{"step_number": 1, "fulfilled": True}])
+    flagged = analysis_status(plan, [{"step_number": 1, "fulfilled": True, "review_unavailable": True}])
+    assert flagged["review_unavailable_steps"] == [1] and flagged["status"] == "complete"
+
+
+def test_the_review_settings_have_defaults():
+    c = PlanContext(main_task="t")
+    assert c.review_fallback_model is None and c.review_call_timeout_s == 600.0
+    assert review._call_timeout(ctx(review_call_timeout_s=None)) is None and review._call_timeout(ctx()) == 600.0

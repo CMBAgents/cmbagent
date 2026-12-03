@@ -3,8 +3,8 @@
 `chat_model(model, role)` builds a LangChain chat model. A model listed in the endpoint
 registry (below) is served by an OpenAI-compatible endpoint; otherwise the provider is
 inferred from the model name (gemini-* → Google, gpt-*/o[1-4]* → OpenAI, claude-* →
-Anthropic). The role (`generator` / `coder` / `critic` / `formatter` / `classifier`) sets temperature and,
-for Gemini-3+, the thinking level. A `None` model falls back to `_DEFAULT_MODEL`. Per-run
+Anthropic). The role (`generator` / `coder` / `critic` / `reviewer` / `formatter` / `classifier`) sets temperature
+and, for Gemini-3+, the thinking level. A `None` model falls back to `_DEFAULT_MODEL`. Per-run
 overrides arrive via `PlanContext.*_model`.
 
 Endpoint registry: `LLM_ENDPOINTS` names a JSON file that maps model names to servers that
@@ -30,13 +30,18 @@ request's `extra_body`; when two are combined, nested dicts such as `chat_templa
 are merged key by key, the later one winning):
 
 - `no_thinking`: the fields that turn the model's thinking off, e.g.
-  {"chat_template_kwargs": {"enable_thinking": false}}. Sent only by the two retries: an
-  empty plain answer is asked once more with them, and an unusable structured answer is
-  retried once with them (below).
+  {"chat_template_kwargs": {"enable_thinking": false}}, or, for a model that cannot stop
+  thinking, the smallest reasoning setting its server takes. Sent only by the retries: an
+  empty plain answer is asked once more with them, an unusable structured answer is
+  retried once with them (below), and the independent review's second attempt is made
+  with them in place of the role's `thinking` fields (`attempt_model`).
 - `thinking`: role -> fields merged into every request of that role, e.g.
   {"formatter": {"chat_template_kwargs": {"enable_thinking": false}}}. A role the
-  registry does not name gets none; a role `chat_model` does not know is read under the
-  same fallback key as its temperature ("formatter").
+  registry does not name gets none, with one exception: `reviewer` (the independent
+  review of a finished run) reads the `critic` fields when the registry does not name
+  it, so a reasoning budget given to the critic bounds the review too. A role
+  `chat_model` does not know is read under the same fallback key as its temperature
+  ("formatter").
 - `structured_body`: fields added to every `with_structured_output` call whatever the
   role, after the role's, e.g. a llama.cpp reasoning budget
   {"reasoning_budget_tokens": 4000, "reasoning_budget_message": "..."}.
@@ -48,7 +53,10 @@ are merged key by key, the later one winning):
 
 Precedence, lowest first (each layer deep-merged onto the one before, so a later layer
 wins key by key inside nested dicts): `extra_body` < `thinking[role]` < `structured_body`
-(structured calls) < `no_thinking` (the retries only).
+(structured calls) < `no_thinking` (the retries only). The review's second attempt is the
+one request that drops a layer: it sends `extra_body` < `no_thinking`, without the role's
+`thinking` fields, so that a reasoning budget and the switch that turns reasoning off are
+never sent together in one nested field.
 
 A structured answer is retried once, and only once, when it is unusable: it stopped at the
 output limit (openai.LengthFinishReasonError) or did not parse or validate (a ValueError:
@@ -91,11 +99,18 @@ _ROLE_DEFAULTS = {
     # creativity) and high-thinking while the planner/researcher stay creative.
     "coder":     {"temperature": 0.2, "thinking_level": "high"},
     "critic":    {"temperature": 0.4, "thinking_level": "low"},
+    # The independent review of a finished run (`workflow/review.py`): the critic's settings under its own key, so a
+    # registry can give the review a reasoning budget of its own (`_THINKING_FALLBACK` otherwise reads the critic's).
+    "reviewer":  {"temperature": 0.4, "thinking_level": "low"},
     "formatter": {"temperature": 0.0},
     # A short judgement given as a structured answer (the intent gate): the formatter's temperature, but its own key
     # for the registry's `thinking` fields, so a formatter that does not think does not make the judge stop thinking.
     "classifier": {"temperature": 0.0},
 }
+
+
+# A role whose registry `thinking` fields are read under another role's key when the registry does not name it.
+_THINKING_FALLBACK = {"reviewer": "critic"}
 
 
 def _google_api_key() -> str:
@@ -425,6 +440,15 @@ def _log_entry(name: str, e: dict, role, role_body, max_tokens) -> None:
               json.dumps(e.get("structured_body"))), file=sys.stderr, flush=True)
 
 
+def _role_thinking(e: dict, role: str | None):
+    """The entry's `thinking` fields of a role: its own, else those of the role it falls back to
+    (`_THINKING_FALLBACK`), else None."""
+    fields = e.get("thinking") or {}
+    if role in fields:
+        return fields[role]
+    return fields.get(_THINKING_FALLBACK.get(role))
+
+
 def _compat_model(name: str, e: dict, temperature, role: str | None = None):
     from langchain_openai import ChatOpenAI
     from langchain_core.runnables import RunnableLambda
@@ -457,6 +481,11 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
                 self.model_name, reason, " with thinking off" if extra else ""), file=sys.stderr, flush=True)
             retry = self.model_copy(update={"extra_body": _merge_body(self.extra_body, extra)}) if extra else self
             return ChatOpenAI.invoke(retry, _add_brevity(input, _EMPTY_NOTE), config=config, **kwargs)
+
+        def invoke_once(self, input, config=None, **kwargs):
+            """One request, without the empty-answer retry above: for a caller that makes and records its own
+            attempts (`invoke_once`)."""
+            return ChatOpenAI.invoke(self, input, config=config, **kwargs)
 
         def with_structured_output(self, schema=None, *, method=None, **kwargs):
             base = self
@@ -497,7 +526,7 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
         kw["timeout"] = float(e["timeout"])
     if e.get("max_retries") is not None:
         kw["max_retries"] = int(e["max_retries"])
-    role_body = _merge_body((e.get("thinking") or {}).get(role)) if role else None
+    role_body = _merge_body(_role_thinking(e, role)) if role else None
     # `extra_body` is the endpoint-wide base layer: everything later (structured_body, no_thinking) is merged onto
     # `self.extra_body`, so it reaches every request and both retries.
     body = _merge_body(e.get("extra_body"), role_body)
@@ -577,6 +606,68 @@ def chat_model(model: str | None = None, role: str = "generator", thinking_level
     if thinking_level is not None and _gemini_supports_thinking_level(model):
         kw["thinking_level"] = thinking_level
     return ChatGoogleGenerativeAI(**kw)
+
+
+# ── one bounded attempt of a call that has its own attempts ──────────────
+
+
+def no_thinking_fields(model: str | None) -> dict | None:
+    """The registry's `no_thinking` fields of a model; None for a model without them or outside the registry."""
+    model = model or _DEFAULT_MODEL
+    return (endpoints().get(model) or {}).get("no_thinking") or None
+
+
+def attempt_model(model: str | None, role: str, timeout_s: float | None = None, no_thinking: bool = False):
+    """(client, thinking_off): a client of `model` for ONE attempt of a call whose caller makes, times and records
+    its own attempts (the independent review). For a registry model: with `timeout_s`, the request times out after
+    at most that long (the entry's own `timeout` when shorter) and the client does not resend it (`max_retries` 0),
+    so the attempt's time is the caller's to bound; with `no_thinking`, the entry's `no_thinking` fields are sent in
+    place of the role's `thinking` fields (on top of the endpoint-wide `extra_body`), and `thinking_off` says
+    whether the entry had any (without them the role's fields stay). Such a client is built for the attempt and not
+    cached. Any other model, or a registry model with neither, is `chat_model(model, role)`: its provider's client
+    keeps its own timeout and has no thinking switch here."""
+    model = model or _DEFAULT_MODEL
+    if _provider(model) != "compat" or not (timeout_s or no_thinking):
+        return chat_model(model, role), False
+    e = dict(endpoints()[model])
+    if timeout_s:
+        e["timeout"] = min(float(e.get("timeout") or timeout_s), float(timeout_s))
+        e["max_retries"] = 0
+    role_key = _role_key(role)
+    off = bool(no_thinking and e.get("no_thinking"))
+    if off:     # the role's thinking fields are left out: a budget and the off switch may share one nested field
+        e["thinking"] = {role_key: e["no_thinking"]}
+    return _compat_model(model, e, _ROLE_DEFAULTS[role_key].get("temperature"), role_key), off
+
+
+def invoke_once(client, input, config=None):
+    """One request to `client`: a registry model's `invoke_once` (no empty-answer retry inside), else `invoke`."""
+    once = getattr(client, "invoke_once", None)
+    return once(input, config=config) if callable(once) else client.invoke(input, config=config)
+
+
+def finish_reason(msg) -> str | None:
+    """Why a reply ended, as its provider reported it (`finish_reason`, or `stop_reason`); None when not given."""
+    meta = getattr(msg, "response_metadata", None) or {}
+    reason = meta.get("finish_reason") or meta.get("stop_reason")
+    return str(reason) if reason else None
+
+
+def cut_at_output_limit(msg) -> bool:
+    """True for a reply that ended because the output-token limit was reached, in any provider's spelling."""
+    return (finish_reason(msg) or "").lower() in ("length", "max_tokens", "max_output_tokens")
+
+
+def output_tokens(msg) -> dict:
+    """{"output_tokens": n, "reasoning_tokens": n} as far as the reply's usage reports them ({} when it does not)."""
+    usage = getattr(msg, "usage_metadata", None) or {}
+    out = {}
+    if usage.get("output_tokens") is not None:
+        out["output_tokens"] = int(usage["output_tokens"])
+    reasoning = (usage.get("output_token_details") or {}).get("reasoning")
+    if reasoning is not None:
+        out["reasoning_tokens"] = int(reasoning)
+    return out
 
 
 # ── default (no-arg) wrappers — env overrides for the standalone examples ──

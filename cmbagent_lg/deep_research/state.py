@@ -44,9 +44,11 @@ class DeepResearchState(TypedDict, total=False):
     new_tail: Optional[Plan]
     adaptive_history: List[dict]
 
-    # The independent review (`workflow/review.py`): reviews done, and whether the last one inserted a step.
+    # The independent review (`workflow/review.py`): reviews done, whether the last one inserted a step, and whether
+    # a round ended without a verdict from any model (the work then went on unreviewed).
     review_rounds_done: int
     review_inserted: bool
+    review_unavailable: bool
 
     # Per-node wall-clock, concatenated by operator.add.
     node_elapsed_s: Annotated[List[NodeTiming], operator.add]

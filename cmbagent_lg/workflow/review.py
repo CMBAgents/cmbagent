@@ -9,19 +9,28 @@ to check each finding, fix what it confirms and refute the rest; the step after 
 planned. At most `PlanContext.review_rounds` reviews, each of `review_samples` independent calls whose findings are
 sent together.
 
+A reply that is empty, cut at the output limit or without a findings block that parses is a failed review, never
+"no finding". One review makes up to three attempts, each bounded by `PlanContext.review_call_timeout_s`: the review
+model; the same model once more with thinking off (the registry's `no_thinking` fields) and an instruction to reply
+with the findings block alone; then the fallback model (`review_fallback_model`, else the engineer's when it is
+another model). A round in which no review gave a verdict is recorded as "no_verdict": the run continues, and the
+reviewed step's outcome and the graph state carry `review_unavailable`.
+
 Ported from the benchmark's opencode+review harness (its review_phase.py), where a reviewer
 of the agent's own model found the dominant cause in 4 of 6 wrong answers and raised no finding on 14 correct ones.
-Every review is written to `logs/review_round_K.json`.
+Every review is written to `logs/review_round_K.json`, with each of its attempts.
 """
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -221,7 +230,9 @@ def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDI
 
 
 def parse(text: str):
-    """The findings of a reply (the last ```json block, else the outermost braces); None when there is none."""
+    """The findings of a reply (the last ```json block, else the outermost braces); None when there is none. A JSON
+    object counts only when it is a findings block: it holds a `findings` list, or the verdict "ok" with no
+    `findings` at all. Any other object (an error message, a fragment quoted in the analysis) is not a verdict."""
     blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text or "", re.S)
     cands = blocks[::-1]
     if not cands and text and "{" in text:
@@ -231,10 +242,14 @@ def parse(text: str):
             d = json.loads(c)
         except ValueError:
             continue
-        if isinstance(d, dict):
-            f = [x for x in (d.get("findings") or []) if isinstance(x, dict)
-                 and not NO_ACTION.match(str(x.get("action") or ""))][:MAX_FINDINGS]
-            return {"verdict": "findings" if f else "ok", "findings": f}
+        if not isinstance(d, dict):
+            continue
+        raw = d.get("findings")
+        if not isinstance(raw, list) and not (raw is None and str(d.get("verdict") or "").strip().lower() == "ok"):
+            continue
+        f = [x for x in (raw or []) if isinstance(x, dict)
+             and not NO_ACTION.match(str(x.get("action") or ""))][:MAX_FINDINGS]
+        return {"verdict": "findings" if f else "ok", "findings": f}
     return None
 
 
@@ -247,43 +262,201 @@ def format_findings(findings: list) -> list:
     return out
 
 
-def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optional[dict] = None) -> dict:
-    """One review: collect, render (with the previous round's findings and delivered files when it follows a fix),
-    call (one more call when the reply has no JSON), parse."""
+NO_VERDICT = "no_verdict"
+
+# Why an attempt failed (`failure` in its record), and what the second attempt of the same model is told about it.
+_WHY = {"empty_reply": "It was empty: the output ran out before the answer began.",
+        "cut_at_output_limit": "It stopped at the output limit before the JSON object was complete.",
+        "no_findings_block": "It held no JSON object of the required form.",
+        "timeout": "It did not arrive in time."}
+
+
+class _AttemptTimeout(Exception):
+    """An attempt that gave no reply within its time."""
+
+
+def _within(call, seconds: Optional[float]):
+    """`call()`, given up after `seconds` (None or 0: no bound): the call runs in a thread of its own, and when the
+    time is up `_AttemptTimeout` is raised and the thread is left to end by itself (a daemon thread, so it never
+    holds the process open). The caller's context variables reach the call."""
+    if not seconds or seconds <= 0:
+        return call()
+    box: dict = {}
+    context = contextvars.copy_context()
+
+    def run():
+        try:
+            box["value"] = context.run(call)
+        except BaseException as e:  # noqa: BLE001 - handed to the caller below
+            box["error"] = e
+
+    t = threading.Thread(target=run, name="independent-review-attempt", daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise _AttemptTimeout(f"no reply within {seconds:g} s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _call_timeout(ctx) -> Optional[float]:
+    v = getattr(ctx, "review_call_timeout_s", 600.0)
+    return float(v) if v and float(v) > 0 else None
+
+
+def fallback_model(ctx, model_name: str) -> Optional[str]:
+    """The model a failed review falls back to: `review_fallback_model`, else the engineer's; None when that is the
+    review's own model."""
+    fb = getattr(ctx, "review_fallback_model", None) or getattr(ctx, "engineer_model", None)
+    return fb if fb and fb != model_name else None
+
+
+def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float], no_thinking: bool = False):
+    """One attempt of a review: one request to `model_name` under the `reviewer` role, given up after `timeout_s`.
+    Returns (record, parsed): the record holds the attempt's kind ("configured", "thinking_off" or "fallback"), the
+    model, the seconds, the finish reason and the output tokens when the reply reports them, and, when it failed,
+    `failure` ("empty_reply", "cut_at_output_limit", "no_findings_block", "timeout" or "error") with `detail`.
+    `parsed` is the findings block, None for a failed attempt. Never raises."""
     from langchain_core.messages import HumanMessage
 
-    from cmbagent_lg.llms import chat_model, invoke_with_transient_retry
+    from cmbagent_lg import llms
+
+    rec: dict = {"kind": kind, "model": model_name}
+    t0 = time.time()
+
+    def call():
+        client, off = llms.attempt_model(model_name, "reviewer", timeout_s=timeout_s, no_thinking=no_thinking)
+        if no_thinking:
+            rec["thinking_off"] = off
+
+        def once():
+            return llms.invoke_once(client, [HumanMessage(prompt)], config={"tags": ["independent_review"]})
+
+        try:
+            return once()
+        except llms.transient_model_errors() as e:
+            # A timeout or a 5xx gets one more request after the usual pause, unless that would start in the second
+            # half of the attempt's time: a request that failed late is not sent again.
+            pause = llms.TRANSIENT_RETRY_PAUSE_S
+            if timeout_s and time.time() - t0 + pause > timeout_s / 2:
+                raise
+            print(f"[independent_review] {kind} attempt of {model_name}: the request failed "
+                  f"({type(e).__name__}); sending it once more in {pause:g} s", file=sys.stderr, flush=True)
+            time.sleep(pause)
+            return once()
+
+    try:
+        msg = _within(call, timeout_s)
+    except _AttemptTimeout as e:
+        rec.update(seconds=round(time.time() - t0, 1), failure="timeout", detail=str(e))
+        return rec, None
+    except Exception as e:  # noqa: BLE001 - any model error (context too long, rate limit, ...) is a failed attempt
+        timed_out = isinstance(e, TimeoutError) or "timeout" in type(e).__name__.lower()
+        rec.update(seconds=round(time.time() - t0, 1), failure="timeout" if timed_out else "error",
+                   detail=f"{type(e).__name__}: {str(e)[:300]}")
+        return rec, None
+    text = llms._msg_text(msg) or ""
+    rec.update(seconds=round(time.time() - t0, 1), finish_reason=llms.finish_reason(msg), reply_chars=len(text),
+               **llms.output_tokens(msg))
+    parsed = None
+    if not text.strip():
+        rec["failure"] = "empty_reply"
+    elif llms.cut_at_output_limit(msg):
+        rec["failure"] = "cut_at_output_limit"
+    else:
+        parsed = parse(text)
+        if parsed is None:
+            rec["failure"] = "no_findings_block"
+    if rec.get("failure") and text.strip():
+        rec["reply"] = text[-4000:]
+    rec["_text"] = text
+    return rec, parsed
+
+
+def _same_model_again(first: dict, model_name: str) -> bool:
+    """Whether the review model gets its second attempt. After a reply that could not be used, yes. After no reply in
+    time, only when the registry can turn its thinking off: the same request would take as long again. After an
+    error of the call (refused, or failed after its retry), no: the next attempt belongs to another model."""
+    if first.get("failure") in ("empty_reply", "cut_at_output_limit", "no_findings_block"):
+        return True
+    if first.get("failure") != "timeout":
+        return False
+    try:
+        from cmbagent_lg.llms import no_thinking_fields
+
+        return bool(no_thinking_fields(model_name))
+    except Exception:  # noqa: BLE001 - a registry problem is not a reason to skip the fallback
+        return False
+
+
+def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optional[dict] = None) -> dict:
+    """One review: collect, render (with the previous round's findings and delivered files when it follows a fix),
+    then up to three attempts, stopping at the first findings block that parses:
+
+    1. "configured": the review model;
+    2. "thinking_off": the same model with the registry's `no_thinking` fields (when it has them) and the
+       `review_retry` instruction, to reply with the findings block alone (`_same_model_again` says when);
+    3. "fallback": `fallback_model`, with the prompt rendered for its context window.
+
+    The record: `model` (the review model), `verdict` ("ok", "findings", or "no_verdict" when every attempt failed),
+    `findings`, `verdict_model` (the model whose reply gave the verdict, else None), `attempts` (how many),
+    `attempt_records` (one per attempt, see `_attempt`), `prompt_chars`, `seconds`, `reply` (of the attempt that gave
+    the verdict, else the last reply that was not empty), and `error` (every failure, in order) when there is no
+    verdict. Never raises."""
     from cmbagent_lg.self_debug.loop_engineer import context_window, redact
 
     model_name = model_name or getattr(ctx, "review_model", None) or ctx.engineer_model
-    rec = {"model": model_name}
+    rec: dict = {"model": model_name, "verdict": NO_VERDICT, "findings": [], "verdict_model": None, "attempts": 0,
+                 "attempt_records": []}
     t0 = time.time()
-    parsed, text = None, ""
+    timeout_s = _call_timeout(ctx)
+
+    def budget_of(model):
+        return BUDGET["large"] if context_window(ctx, model) >= 150_000 else BUDGET["small"]
+
     try:
-        budget = BUDGET["large"] if context_window(ctx, model_name) >= 150_000 else BUDGET["small"]
-        prompt = redact(render(collect(work_dir, ctx), budget, previous=previous))
+        bundle = collect(work_dir, ctx)
+        prompt = redact(render(bundle, budget_of(model_name), previous=previous))
         rec["prompt_chars"] = len(prompt)
-    except Exception as e:  # noqa: BLE001 - a review that cannot be prepared is skipped, never fatal
-        rec.update(error=f"{type(e).__name__}: {str(e)[:300]}", findings=[], verdict=None)
+    except Exception as e:  # noqa: BLE001 - a review that cannot be prepared has no verdict; it is never fatal
+        rec.update(error=f"{type(e).__name__}: {str(e)[:300]}", seconds=round(time.time() - t0, 1))
         return rec
-    for attempt in (1, 2):
+
+    parsed, text = None, ""
+
+    def attempt(kind, model, text_in, no_thinking=False):
+        nonlocal text
+        a, got = _attempt(kind, model, text_in, timeout_s, no_thinking=no_thinking)
+        text = a.pop("_text", "") or text
+        rec["attempt_records"].append(a)
+        rec["attempts"] = len(rec["attempt_records"])
+        if a.get("failure"):
+            print(f"[independent_review] attempt {rec['attempts']} ({kind}, {model}) failed after "
+                  f"{a.get('seconds')} s: {a['failure']}" + (f" ({a['detail']})" if a.get("detail") else ""),
+                  file=sys.stderr, flush=True)
+        return a, got
+
+    first, parsed = attempt("configured", model_name, prompt)
+    if parsed is None and _same_model_again(first, model_name):
+        note = WORKFLOW_YAML["review_retry"].format(why=_WHY[first["failure"]])
+        _, parsed = attempt("thinking_off", model_name, prompt + "\n" + note, no_thinking=True)
+    fb = fallback_model(ctx, model_name) if parsed is None else None
+    if fb:
         try:
-            msg = invoke_with_transient_retry(
-                lambda: chat_model(model_name, "critic").invoke([HumanMessage(prompt)],
-                                                                config={"tags": ["independent_review"]}),
-                label=f"independent review attempt {attempt}")
-        except Exception as e:  # noqa: BLE001 - any model error (context too long, rate limit, ...): no review
-            rec.update(error=f"{type(e).__name__}: {str(e)[:300]}", findings=[], verdict=None)
-            return rec
-        text = msg.text or ""
-        parsed = parse(text)
-        rec["attempts"] = attempt
-        if parsed is not None:
-            break
-    rec.update(reply=text[-20000:], seconds=round(time.time() - t0, 1),
-               verdict=parsed["verdict"] if parsed else None, findings=parsed["findings"] if parsed else [])
-    if parsed is None:
-        rec["error"] = "no JSON findings in the reply"
+            fb_prompt = prompt if budget_of(fb) == budget_of(model_name) else redact(
+                render(bundle, budget_of(fb), previous=previous))
+        except Exception:  # noqa: BLE001 - the first prompt is still a prompt
+            fb_prompt = prompt
+        _, parsed = attempt("fallback", fb, fb_prompt)
+    rec.update(reply=text[-20000:], seconds=round(time.time() - t0, 1))
+    if parsed is not None:
+        rec.update(verdict=parsed["verdict"], findings=parsed["findings"],
+                   verdict_model=rec["attempt_records"][-1]["model"])
+    else:
+        rec["error"] = "; ".join(
+            f"{a['kind']} ({a['model']}): {a.get('failure')}" + (f" ({a['detail']})" if a.get("detail") else "")
+            for a in rec["attempt_records"])
     return rec
 
 
@@ -456,10 +629,39 @@ def _independent_review(state, runtime):
         return _after_failed_review_step(state, ctx)
     try:
         return _review_round(state, ctx)
-    except Exception as e:  # noqa: BLE001 - a review that fails is skipped; the run's own outcome stands
-        print(f"[independent_review] skipped after an error: {type(e).__name__}: {str(e)[:300]}",
-              file=sys.stderr, flush=True)
-        return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
+    except Exception as e:  # noqa: BLE001 - a review that fails has no verdict; the run's own outcome stands
+        from cmbagent_lg.workflow import review_on
+
+        why = f"the review raised {type(e).__name__}: {str(e)[:300]}"
+        rounds = int(getattr(ctx, "review_rounds", 2))
+        try:
+            if not review_on(ctx):     # no review was asked for: nothing is missing
+                print(f"[independent_review] skipped after an error: {why}", file=sys.stderr, flush=True)
+                return {"review_rounds_done": rounds}
+            return _unavailable(state, ctx, why)
+        except Exception:  # noqa: BLE001 - the flag is a record, never a cause of failure
+            return {"review_rounds_done": rounds, "review_unavailable": True}
+
+
+def _unavailable(state, ctx, why: str) -> dict:
+    """No review of this round gave a verdict: the work goes on unreviewed, and says so. The outcome of the step
+    that was to be reviewed gets `review_unavailable` and the reason (and so does the run record, which holds the
+    outcomes), the state carries `review_unavailable`, and no further review is made: the same attempts would be
+    made again."""
+    from cmbagent_lg.deep_research.nodes import _checkpoint
+
+    out: dict = {"review_rounds_done": int(getattr(ctx, "review_rounds", 2)), "review_unavailable": True}
+    print(f"[independent_review] NO VERDICT: {why}; the work is not reviewed and the run continues",
+          file=sys.stderr, flush=True)
+    outcomes = [dict(o) if isinstance(o, dict) else o for o in (state.get("step_outcomes") or [])]
+    if outcomes and isinstance(outcomes[-1], dict):
+        outcomes[-1].update(review_unavailable=True, review_unavailable_reason=why)
+        out["step_outcomes"] = outcomes
+        try:
+            _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 def _review_round(state, ctx):
@@ -489,15 +691,29 @@ def _review_round(state, ctx):
                 titles.add(t)
                 findings.append(f)
     findings = findings[:MAX_FINDINGS * samples]
+    # A review answered when it gave a verdict or findings; the round has a verdict when one review answered.
+    answered = [r for r in records if r.get("verdict") in ("ok", "findings") or r.get("findings")]
+    verdict = "findings" if findings else ("ok" if answered else NO_VERDICT)
+    models = []
+    for r in answered:
+        m = r.get("verdict_model") or r.get("model")
+        if m and m not in models:
+            models.append(m)
     try:
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"review_round_{k}.json").write_text(json.dumps(
-            {"round": k, "after_step": n, "reviews": records, "findings_sent": findings, "delivered": delivered,
+            {"round": k, "after_step": n, "verdict": verdict, "verdict_models": models,
+             "reviews_failed": len(records) - len(answered), "review_unavailable": verdict == NO_VERDICT,
+             "reviews": records, "findings_sent": findings, "delivered": delivered,
              "follows_fix": previous is not None}, indent=1, default=str))
     except OSError:
         pass
-    print(f"[independent_review] round {k} after step {n}: {len(findings)} finding(s) from {samples} review(s)"
+    print(f"[independent_review] round {k} after step {n}: {verdict}, {len(findings)} finding(s) from "
+          f"{len(answered)} of {samples} review(s)"
           + "".join(f"\n  - {f.get('title')}" for f in findings), file=sys.stderr, flush=True)
+    if verdict == NO_VERDICT:
+        errors = "; ".join(str(r.get("error")) for r in records if r.get("error"))
+        return _unavailable(state, ctx, f"no review of round {k} gave a verdict" + (f" ({errors})" if errors else ""))
     if not findings:
         # Nothing to check: no further review either (the work has not changed since).
         return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}

@@ -67,6 +67,12 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          the only model judgement in the engine that can
                                          weaken a deterministic finding, so it is listed
                                          for audit. Additive — never changes `status`,
+      "review_unavailable_steps":        present ONLY when it is not empty: the steps
+                        [<int>, ...]     after which the independent review
+                                         (`workflow/review.py`) was due and no model gave
+                                         a verdict, so the work went on unreviewed. The
+                                         step outcome carries `review_unavailable` and
+                                         the reason. Additive — never changes `status`,
       "updated_at":       <ISO-8601 UTC timestamp>
     }
 
@@ -197,6 +203,8 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
     if halted is not None and halted_step is None:
         halted_step = outcomes.index(halted) + 1
     reason = _get("reason")
+    unreviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
+                  if isinstance(o, dict) and o.get("review_unavailable")]
     return {
         "status": status,
         "n_steps": n_steps,
@@ -226,6 +234,8 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
             o.get("step_number", i + 1) for i, o in enumerate(outcomes)
             if isinstance(o, dict) and o.get("input_sourced_demotions")
         ],
+        # Only when a review was due and unavailable: a run without the review writes the record of before.
+        **({"review_unavailable_steps": unreviewed} if unreviewed else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

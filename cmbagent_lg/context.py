@@ -574,6 +574,15 @@ class PlanContext:
     review_samples: int = 1
     # Model of the review (None: `engineer_model`).
     review_model: str | None = None
+    # A review whose reply is empty, cut at the output limit or without a findings block that parses is a failed
+    # review, never "no finding". It is then asked once more of the same model with thinking off, and after that of
+    # this model (None: `engineer_model`, when that is another model than the review's). A round in which no review
+    # gave a verdict is recorded as "no_verdict", the run continues, and the reviewed step's outcome carries
+    # `review_unavailable`.
+    review_fallback_model: str | None = None
+    # Seconds one attempt of a review may take before it is abandoned as failed (None or 0: no bound). One review
+    # makes at most three attempts.
+    review_call_timeout_s: float | None = 600.0
 
     def __post_init__(self):
         if self.workflow not in ("off", "auto", "single", "staged", "open"):
