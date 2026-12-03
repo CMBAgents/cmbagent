@@ -73,6 +73,7 @@ _MAX_BAD_CALL_NOTES = 5
 _MAX_FINAL_RUN_TURNS = 3         # times a reply without a tool call is sent back for want of a successful final run
 _MIN_FINAL_RUN_S = 30            # budget seconds the loop needs left to run the final script itself
 _SUMMARY_RETRY_AFTER = 4         # model calls before a failed summary call is tried again
+_SAVED_NOTE = re.compile(r"full output saved to \S+")
 
 
 # ── output truncation ────────────────────────────────────────────────────
@@ -369,9 +370,9 @@ class Toolbox:
                 rc = proc.wait()
         elapsed = time.time() - t0
         text = redact(_read_capped(out_path, _MAX_SHELL_CAPTURE))
-        shown, cut = truncate(text, None)
+        shown, cut = truncate(text, None, max_bytes=self.inline_bytes)
         if cut:
-            shown, _ = truncate(text, out_path)
+            shown, _ = truncate(text, out_path, max_bytes=self.inline_bytes)
         else:
             out_path.unlink(missing_ok=True)
         background = _group_alive(proc.pid)
@@ -392,10 +393,9 @@ class Toolbox:
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + ("\n\n" + "\n".join(notes) if notes else "")
 
-    def set_inline_cap(self, tokens: int) -> None:
-        """Bound one tool result kept inline to about `tokens` estimated tokens (never above `MAX_BYTES`), so one
-        turn cannot fill what compaction keeps; the rest stays in a saved file, as for any cut output."""
-        self.inline_bytes = int(max(4096, min(MAX_BYTES, 3 * int(tokens))))
+    def set_inline_cap(self, nbytes: int) -> None:
+        """Bound one tool result kept inline to `nbytes` (`inline_cap_bytes`); the rest stays in a saved file."""
+        self.inline_bytes = int(nbytes)
 
     # the final run
     def final_run(self, timeout: float, by: str) -> dict:
@@ -428,9 +428,9 @@ class Toolbox:
         if err.strip():
             text += ("" if not text or text.endswith("\n") else "\n") + "--- stderr ---\n" + err
         text = redact(text)
-        shown, cut = truncate(text, None)
+        shown, cut = truncate(text, None, max_bytes=self.inline_bytes)
         if cut:
-            shown, _ = truncate(text, Path(rec["stdout_path"]).with_suffix(".txt"))
+            shown, _ = truncate(text, Path(rec["stdout_path"]).with_suffix(".txt"), max_bytes=self.inline_bytes)
         notes = []
         if rec["timed_out"]:
             notes.append(f"Timed out after {rec['timeout_s']} s: the script and every process it started were killed.")
@@ -471,10 +471,15 @@ class Toolbox:
         limit = max(1, min(int(limit or MAX_LINES), MAX_LINES))
         if p.is_dir():
             entries = sorted(e.name + ("/" if e.is_dir() else "") for e in p.iterdir())
-            page = entries[offset - 1: offset - 1 + limit]
+            page, size = [], 400
+            for e in entries[offset - 1: offset - 1 + limit]:
+                size += len(e.encode("utf-8", "replace")) + 1
+                if size > self.inline_bytes and page:
+                    break
+                page.append(e)
             out = [f"Directory {self._show(p)}, entries {offset}-{offset + len(page) - 1} of {len(entries)}"] + page
-            if offset - 1 + limit < len(entries):
-                out.append(f"[more entries: continue with offset {offset + limit}]")
+            if offset - 1 + len(page) < len(entries):
+                out.append(f"[more entries: continue with offset {offset + len(page)}]")
             return "\n".join(out)
         if not _is_regular(p):
             return f"Error: {path} is not a regular file (a device, a pipe or a socket); it is not read."
@@ -491,13 +496,16 @@ class Toolbox:
             lines.append(f"[the file has {size} bytes; only its first {_MAX_READ_FILE} were read: use grep or code]")
         if offset > len(lines) and lines:
             return f"Error: offset {offset} is past the end; {self._show(p)} has {len(lines)} lines."
-        out, size, last = [], 0, offset - 1
+        # A page is sized in UTF-8 bytes, line-number prefixes, header and continuation line included, so it is never
+        # cut again on its way to the model and its header is always true.
+        out, size, last = [], 400, offset - 1
         for i in range(offset - 1, min(len(lines), offset - 1 + limit)):
             line = lines[i] if len(lines[i]) <= 2000 else lines[i][:2000] + " [line cut at 2000 characters]"
-            size += len(line) + 8
+            entry = f"{i + 1}: {line}"
+            size += len(entry.encode("utf-8", "replace")) + 1
             if size > self.inline_bytes and out:
                 break
-            out.append(f"{i + 1}: {line}")
+            out.append(entry)
             last = i + 1
         head = f"File {self._show(p)}, lines {offset}-{last} of {len(lines)}"
         tail = [f"[more lines: continue with offset {last + 1}]"] if last < len(lines) else []
@@ -708,14 +716,17 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
                     out = redact(fn(**kwargs))
                 except Exception as e:  # noqa: BLE001 - a tool never ends the loop
                     out = redact(f"Error: {type(e).__name__}: {e}")
-                if len(out.encode("utf-8", "replace")) > box.inline_bytes:
+                # The repeat check compares outputs without the path of their saved copy, which differs per call.
+                same = hash(_SAVED_NOTE.sub("", out))
+                # `shell` and `read` size their own results; any other result over the cap is cut here.
+                if name not in ("shell", "read") and len(out.encode("utf-8", "replace")) > box.inline_bytes:
                     with box._lock:
                         box.n_cut += 1
                         where = box.outputs_dir / f"{name}_result_{box.n_cut:03d}.txt"
                     out, _ = truncate(out, where, max_bytes=box.inline_bytes)
                 with box._lock:
                     box.tool_s += time.time() - t0
-                    box.recent = (box.recent + [(key, hash(out))])[-_REPEAT_LIMIT:]
+                    box.recent = (box.recent + [(key, same)])[-_REPEAT_LIMIT:]
             transcript.add(kind="tool", tool=name, args=json.loads(redact(json.dumps(kwargs, default=str))),
                            output=out[:4000])
             return out
@@ -728,7 +739,8 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
 
     def read(path: str, offset: int = 1, limit: int = MAX_LINES) -> str:
         """Read a text file (each line prefixed by its 1-based number as `<n>: `, which is not part of the file) or
-        list a directory. `offset` is the first line, `limit` the number of lines (at most 2000 or 50 KB per call)."""
+        list a directory. `offset` is the first line, `limit` the number of lines (at most 2000 lines, and at most
+        the output size stated in the instructions, per call; the page says where to continue)."""
 
     def write(path: str, content: str) -> str:
         """Create a file, or replace its whole content, inside the run directory. Prefer `edit` to change part of an
@@ -904,7 +916,7 @@ class _SummaryFailed(Exception):
 
 
 def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_prompt: str, dropped_note: str,
-                           transcript: _Transcript, stats: dict):
+                           transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None):
     """Compaction: LangChain's `SummarizationMiddleware` (its cutoff that keeps tool calls with their results, its
     summary message) with the loop's own rule for when and how far it compacts.
 
@@ -945,9 +957,22 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
         for k in tools:
             m = kept[k]
             if estimate_tokens([m]) > per:
-                cut, _ = truncate(str(m.content), None, max_bytes=3 * per)
-                out[k] = ToolMessage(content=cut + "\n[cut at compaction to fit the context]",
-                                     tool_call_id=m.tool_call_id, name=m.name, id=m.id)
+                text = str(m.content)
+                # Where the whole output is: the copy the tool saved, else one saved now.
+                saved = _SAVED_NOTE.search(text)
+                where = saved.group(0)[len("full output saved to "):].rstrip(".;]") if saved else None
+                if where is None and outputs_dir is not None:
+                    stats["shrunk"] += 1
+                    path = Path(outputs_dir) / f"compacted_result_{stats['shrunk']:03d}.txt"
+                    try:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(text, errors="replace")
+                        where = str(path)
+                    except OSError:
+                        where = None
+                cut, _ = truncate(text, None, max_bytes=3 * per)
+                note = "[cut at compaction to fit the context" + (f"; full output in {where}]" if where else "]")
+                out[k] = ToolMessage(content=cut + "\n" + note, tool_call_id=m.tool_call_id, name=m.name, id=m.id)
         return out
 
     class LoopCompaction(SummarizationMiddleware):
@@ -1012,15 +1037,20 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             t0 = time.time()
             failed = stats["summary_failed_at"]
             summary, error = None, None
-            if failed is not None and calls - failed < _SUMMARY_RETRY_AFTER:
+            # A failed summary waits `_SUMMARY_RETRY_AFTER` calls, except that before the oldest turns are dropped
+            # (at `hard`) it gets one more try, so one transient failure never costs the history.
+            waiting = failed is not None and calls - failed < _SUMMARY_RETRY_AFTER
+            if waiting and not (size >= hard and stats["summary_failures_in_row"] < 2):
                 error = f"the summary failed {calls - failed} call(s) ago; not retried yet"
             else:
                 try:
                     summary = self._create_summary(old)
+                    stats["summary_failures_in_row"] = 0
                 except _SummaryFailed as e:
                     error = str(e)
                     stats["summary_failed_at"] = calls
                     stats["compactions_failed"] += 1
+                    stats["summary_failures_in_row"] += 1
             dt = time.time() - t0
             stats["compaction_s"] += dt
             if summary is None and size < hard:
@@ -1029,7 +1059,8 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
                                action="conversation kept", seconds=round(dt, 1))
                 return None
             if summary is None:
-                new = [HumanMessage(dropped_note.format(n=len(old), transcript=transcript.path).strip())]
+                new = [HumanMessage(dropped_note.format(n=len(old), transcript=transcript.path,
+                                                        outputs=outputs_dir or "the step's loop outputs").strip())]
                 stats["dropped"] += 1
                 action = "oldest turns dropped"
             else:
@@ -1048,6 +1079,19 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
 
     return LoopCompaction(model, trigger=("tokens", trigger), keep=("tokens", keep), token_counter=estimate_tokens,
                           summary_prompt=summary_prompt, trim_tokens_to_summarize=None)
+
+
+def inline_cap_bytes(ctx, system_prompt: str) -> int:
+    """Bytes of one tool result kept inline: what compaction keeps at half, or 15 % of its trigger if more, between
+    4 KB and `MAX_BYTES`; so one result cannot fill the part a compaction keeps on a small window, and a large window
+    is not paged in small pieces. Computed from the run's context and the system prompt, the same way by the engineer
+    node (for the number the prompt states) and by `run_loop`."""
+    from langchain_core.messages import HumanMessage
+
+    sizes = compaction_sizes(context_window(ctx), getattr(ctx, "engineer_loop_max_output_tokens", None) or 16000,
+                             estimate_tokens([HumanMessage(system_prompt)]),
+                             int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)))
+    return int(max(4096, min(MAX_BYTES, 3 * max(sizes["keep"] // 2, int(0.15 * sizes["trigger"])))))
 
 
 def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int) -> dict:
@@ -1162,7 +1206,8 @@ def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, 
 
 
 def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
-             logs_dir: Optional[Path] = None, user_message: str = "Begin.", step=None) -> dict:
+             logs_dir: Optional[Path] = None, user_message: str = "Begin.", step=None,
+             inline_bytes: Optional[int] = None) -> dict:
     """Run one loop for step `step_number`, attempt `attempt`, in `work_dir`. Returns the final reply text, why the
     loop stopped, whether the step's script exists, and counts (tool calls, model calls, tokens, wall time,
     background process groups killed). Raises only what the model client raises after its retries."""
@@ -1189,7 +1234,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
              "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,
              "model_t0": None, "final_run_s": 0.0, "compactions": 0, "compactions_deferred": 0, "compaction_s": 0.0,
              "compaction_tokens": 0, "last_compaction_at": None, "compactions_failed": 0, "dropped": 0,
-             "summary_failed_at": None, "stale_usage": set(), "ratio": 1.0}
+             "summary_failed_at": None, "stale_usage": set(), "ratio": 1.0, "summary_failures_in_row": 0,
+             "shrunk": 0}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
               "tokens": int(ctx.engineer_loop_max_tokens), "start": t0}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
@@ -1205,11 +1251,11 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     sizes = compaction_sizes(window, out_limit, system_tokens,
                              int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)))
     trigger, keep = sizes["trigger"], sizes["keep"]
-    box.set_inline_cap(keep // 2)
+    box.set_inline_cap(inline_bytes or inline_cap_bytes(ctx, system_prompt))
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
         _compaction_middleware(model, sizes, system_tokens, Y["summary_prompt"], Y["dropped_history"],
-                               transcript, stats),
+                               transcript, stats, box.outputs_dir),
         ModelRetryMiddleware(max_retries=3, retry_on=transient_model_errors() or (Exception,),
                              on_failure="error", initial_delay=5.0, max_delay=60.0),
     ]

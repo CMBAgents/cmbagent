@@ -105,7 +105,7 @@ where one edit fixes it, and a verified run must not be repeated.
   with no arguments, to the end with exit code 0, and nothing changed since.
   - The shell runs exactly that command as the executor does: the engine's interpreter, the same environment
     policy, stdout and stderr apart. It keeps the shell's default timeout unless the model asks for more; a run
-    stopped before the step's execution timeout does not count as the final run.
+    stopped before the step's execution timeout does not count as the final run. The prompt says both.
   - When the model replies without a tool call and that run is missing or out of date, the loop runs the script
     itself with the execution timeout and shows the model the output. It does not start the run when less wall
     budget is left than an earlier run of this loop took.
@@ -122,7 +122,11 @@ where one edit fixes it, and a verified run must not be repeated.
   - stdout and stderr, kept whole beside the loop's shell outputs, with their sha256;
   - the run directory as the manifest walk sees it before and after the run, and a digest of every file of the run
     directory, which also covers what the walk skips (hidden files, tracker and cache directories, directories over
-    its per-directory limit);
+    its per-directory limit). Desktop and version-tool metadata (`.DS_Store`, `._*`, `.git/`) is left out, so a
+    file browser opening the directory does not make a finished run look changed;
+  - the state of `codebase/` as the run left it, so a file the script itself writes there is part of its result.
+    A symlink there is hashed by its target's content. A pipe, socket, device or symlinked directory, there or in
+    the run directory, is never opened (a read could block) and makes the reuse impossible;
   - the files the run wrote, with their sha256 (by size and time above 256 MB).
 
   Files the script reads are not recorded: telling them apart would need an audit hook in the interpreter, and the
@@ -182,17 +186,19 @@ which runs before the summarization middleware.
   the loop's setting or, when unset, the model's own.
 - **How far it shrinks.** It keeps 30 % of the trigger verbatim, divided by the observed ratio, and asks the summary
   to stay under, and cuts it at, 15 %. Tool results in the kept part are cut to their head and tail when the kept
-  part is still over 1.25 times its share. One tool result is kept inline up to half of what compaction keeps, the
-  whole of it in a saved file, so a full-page output cannot fill the kept part. A compaction ends near half the
-  trigger.
+  part is still over 1.25 times its share; each cut result names the file that holds it whole. One tool result is
+  kept inline up to half of what compaction keeps, or 15 % of the trigger if more (4-50 KB; the prompt states the
+  number), the whole of it in a saved file. `read` sizes its pages in bytes to that limit, so a page is never cut
+  again and its header and continuation offset are always true. A compaction ends near half the trigger.
 - **Spacing.** It never runs on two calls in a row, unless the conversation would not fit the next call.
 - **Failed summary.** A failed summary call is not retried for four calls. Below the window's limit the
-  conversation is kept as it is. At or above it, the oldest turns are dropped (calls kept with their results) with
-  a note naming the transcript, so the next call fits.
+  conversation is kept as it is. At or above it, the summary is tried once more; if that fails too, the oldest
+  turns are dropped (calls kept with their results) with a note naming the transcript and the saved outputs, so
+  the next call fits.
 - **Accounting.** The summary call's tokens count in the token budget, and its time (failed calls included) in the
   loop's model time.
-  - Both reach `logs/timing.json` (`compactions`, `compactions_failed`, `compaction_s`, `compaction_tokens` per
-    loop).
+  - Both reach `logs/timing.json` (`compactions`, `compactions_failed`, `history_dropped`, `compaction_s`,
+    `compaction_tokens` per loop).
   - The transcript records each compaction, failure and drop when it happens, with the size before and after.
 
 **Half-budget reminder.** In three pilot cases the first 90-minute loop ended on its wall budget without any script.
@@ -215,8 +221,9 @@ over the run:
 Model time counts every model call of the loop: compaction and the closing account included. Tool time is summed
 over calls, so parallel calls overlap.
 
-The router and the planner run before the run directory is known. Their time is held under the run's context and
-written when that run starts executing, so it reaches the file only when planning and execution run in one process,
+The router and the planner run before the run directory is known. Their time is held under the run's context object
+(the one passed to both planning and execution; two equal contexts are two runs) and written when that run starts
+executing, so it reaches the file only when planning and execution run in one process,
 and never another run's file. A default run writes no such file.
 
 ## Workflow types

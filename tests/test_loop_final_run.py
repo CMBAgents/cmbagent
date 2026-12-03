@@ -36,7 +36,7 @@ from cmbagent_lg.self_debug import loop_engineer as L
 from cmbagent_lg.self_debug import nodes
 from cmbagent_lg.self_debug.schemas import EngineerResponse
 
-from test_loop_engineer import Scripted, call  # noqa: E402
+from test_loop_engineer import Scripted, _notes, box, call  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -304,7 +304,7 @@ def test_an_offer_from_another_attempt_is_not_taken(tmp_path, monkeypatch, capsy
 
 def test_the_engineer_node_offers_only_a_current_successful_run_of_its_script(tmp_path, monkeypatch):
     def fake_loop(res_extra):
-        def f(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+        def f(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
             (Path(work_dir) / "codebase" / f"step_{n}.py").write_text(GOOD)
             return {"final_text": "ok", "stop": "done", "script_path": f"codebase/step_{n}.py", "wall_s": 1.0,
                     **res_extra}
@@ -417,7 +417,7 @@ def test_the_whole_step_graph_takes_the_loops_run_and_judges_it(tmp_path, monkey
     monkeypatch.delenv("CMBAGENT_LG_API_PREFLIGHT", raising=False)
     seen = {"after_loop": False, "popen": 0, "outcomes": []}
 
-    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
         b = L.Toolbox(work_dir, Path(logs_dir) / f"step_{n}_loop_outputs" / f"attempt_{attempt}",
                       f"codebase/step_{n}.py", shell_timeout=20, shell_timeout_max=30, logs_dir=logs_dir,
                       step_number=n, attempt=attempt)
@@ -562,7 +562,7 @@ def test_a_symlinked_directory_prevents_reuse(tmp_path, monkeypatch, capsys):
     assert out["execution_reused"] is None and "symlinked directory linked" in capsys.readouterr().err
 
 
-ENV_SCRIPT = ("import os\nif __name__ == '__main__':\n    print('home', os.environ['HOME'])\n"
+ENV_SCRIPT = ("import os\nif __name__ == '__main__':\n    print('home', os.environ.get('HOME'))\n"
               "    print('key', os.environ.get('SAMPLE_SERVICE_API_KEY'))\n"
               "    print('backend', os.environ.get('MPLBACKEND'))\n")
 
@@ -579,7 +579,7 @@ def test_the_executor_runs_a_loop_step_under_the_loop_shells_policy(tmp_path, mo
     one = tmp_path / "one"
     (one / "data").mkdir(parents=True)
     one_out = _execute(_state(one, code=ENV_SCRIPT), PlanContext(main_task="t"))["execution_stdout"]
-    assert "key abcdefgh12345678" in one_out and f"home {os.environ['HOME']}" in one_out
+    assert "key abcdefgh12345678" in one_out and f"home {os.environ.get('HOME')}" in one_out
 
 
 def test_a_changed_environment_prevents_reuse(tmp_path, monkeypatch, capsys):
@@ -649,3 +649,123 @@ def test_a_final_run_that_cannot_finish_in_the_budget_left_is_not_started(tmp_pa
     assert L._final_run_check(b, tr, notes, {"deadline": time.time() + 120}, stats) is None
     assert len(b.final_runs) == 1
     assert "shorter than the script needs" in (tmp_path / "t.jsonl").read_text()
+
+
+# ── second review: paging, codebase writes, special files, prompt, small fixes ──
+
+
+def test_read_pages_are_whole_and_their_headers_true(tmp_path):
+    """Pages are sized in bytes, prefixes and header included, and never cut again by the result cap: every line of
+    a long file with non-ASCII text appears once, under a header that names exactly the lines shown."""
+    lines = [f"ligne {i}: équation à résoudre, ∑ αβγ {'é' * (i % 40)}" for i in range(1, 12001)]
+    (tmp_path / "big.txt").write_text("\n".join(lines) + "\n")
+    b = box(tmp_path)
+    b.set_inline_cap(8000)
+    tools = {t.name: t for t in L.make_tools(b, L._Transcript(None), _notes())}
+    seen, offset, pages = [], 1, 0
+    while offset:
+        page = tools["read"].invoke({"path": "big.txt", "offset": offset})
+        pages += 1
+        assert len(page.encode()) <= 8000 + 2000 and "omitted" not in page
+        head = page.splitlines()[0]
+        first, last = (int(x) for x in head.split("lines ")[1].split(" of ")[0].split("-"))
+        body = [ln for ln in page.splitlines()[1:] if not ln.startswith("[more lines")]
+        assert [int(ln.split(":", 1)[0]) for ln in body] == list(range(first, last + 1))
+        seen += body
+        more = [ln for ln in page.splitlines() if ln.startswith("[more lines")]
+        offset = int(more[0].split("offset ")[1].rstrip("]")) if more else None
+    assert [s.split(": ", 1)[1] for s in seen] == lines and pages > 10
+
+
+def test_a_script_that_writes_under_codebase_during_its_run_stays_current(tmp_path, monkeypatch):
+    script = ("import time\nif __name__ == '__main__':\n"
+              "    open('codebase/run_history.txt', 'a').write(str(time.time()) + '\\n')\n" + GOOD.split("\n", 1)[1])
+    script = "import json\n" + script
+    state, rec = _final_run(tmp_path, code=script)
+    assert state == "ok", rec
+    out = _execute(_state(tmp_path, code=script, offer=_offer(rec)), ctx(), no_run=True, monkeypatch=monkeypatch)
+    assert out["execution_reused"] is not None
+
+
+def test_a_pipe_under_codebase_never_hangs_and_prevents_reuse(tmp_path, monkeypatch, capsys):
+    import threading
+
+    (tmp_path / "codebase").mkdir()
+    os.mkfifo(tmp_path / "codebase" / "pipe")
+    os.mkfifo(tmp_path / "data_pipe")
+    done = {}
+
+    def work():
+        done["final"] = _final_run(tmp_path)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "hashing a pipe blocked"
+    state, rec = done["final"]
+    assert state == "ok" and rec["codebase_sha256"]["pipe"].startswith(FR.SPECIAL)
+    ok, why = FR.still_current(rec, tmp_path, strict=True)
+    assert not ok and "codebase/pipe cannot be compared" in why
+    assert not rec["skipped_signature"]["complete"] and "special file data_pipe" in rec["skipped_signature"]["why"]
+
+
+def test_a_desktop_metadata_file_does_not_make_a_finished_run_stale(tmp_path, monkeypatch):
+    state, rec = _final_run(tmp_path)
+    for rel in ("data/.DS_Store", ".DS_Store", "data/._result.json", ".git/index"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("metadata")
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "x", "codebase/step_1.py", shell_timeout=20, shell_timeout_max=30)
+    b.final_runs.append(rec)
+    assert b.final_run_state()[0] == "ok"
+    out = _execute(_state(tmp_path, offer=_offer(rec)), ctx(), no_run=True, monkeypatch=monkeypatch)
+    assert out["execution_reused"] is not None
+
+
+def test_the_prompt_states_the_timeouts_and_the_output_size_the_code_uses(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
+        seen["system"], seen["inline"] = " ".join(system.split()), kw.get("inline_bytes")
+        return {"final_text": "x", "stop": "done", "script_path": f"codebase/step_{n}.py"}
+
+    monkeypatch.setattr(L, "run_loop", fake_loop)
+    nodes.engineer.__wrapped__({"step": STEP, "step_number": 1, "work_dir": str(tmp_path), "attempts": 0},
+                               SimpleNamespace(context=ctx(code_execution_timeout=1200)))
+    text = seen["system"]
+    assert "It has the shell's default timeout (300 s) unless you give a longer `timeout_s`, up to the step's " \
+           "execution timeout (1200 s)" in text
+    assert "with the step's execution timeout (1200 s) unless you give a shorter" not in text
+    assert f"{seen['inline'] // 1024} KB is cut" in text
+    tools = L.make_tools(box(tmp_path), L._Transcript(None), _notes())
+    assert "50 KB" not in next(t for t in tools if t.name == "read").description
+
+
+def test_the_repeat_guard_holds_for_outputs_over_the_cap(tmp_path):
+    (tmp_path / "many.txt").write_text("".join(f"match line {i} {'x' * 80}\n" for i in range(400)))
+    b = box(tmp_path)
+    b.set_inline_cap(8000)
+    tools = {t.name: t for t in L.make_tools(b, L._Transcript(None), _notes())}
+    for name, args in (("grep", {"pattern": "match", "path": "many.txt"}),
+                       ("shell", {"command": "cat many.txt"})):
+        outs = [tools[name].invoke(args) for _ in range(3)]
+        assert "full output saved to" in outs[0] and "third identical" in outs[2], name
+        tools["glob"].invoke({"pattern": "*.txt"})
+
+
+def test_timing_loop_entries_carry_failed_and_dropped_summaries(tmp_path):
+    from cmbagent_lg.workflow import run_timing as T
+
+    T.loop_done(ctx(), str(tmp_path), 1, 1, {"compactions_failed": 2, "history_dropped": 1})
+    loop = json.loads((tmp_path / "logs" / "timing.json").read_text())["steps"]["1"]["loops"][0]
+    assert loop["compactions_failed"] == 2 and loop["history_dropped"] == 1
+
+
+def test_equal_contexts_are_two_runs_for_the_timing(tmp_path):
+    from cmbagent_lg.workflow import run_timing as T
+
+    a, b = ctx(main_task="same task"), ctx(main_task="same task")
+    assert a == b
+    T.add(a, None, "router", 0.6)
+    T.add(b, None, "router", 0.1)
+    T.claim(b, str(tmp_path))
+    assert json.loads((tmp_path / "logs" / "timing.json").read_text())["phases"]["router"] == {"s": 0.1, "n": 1}

@@ -21,22 +21,24 @@ instructions: |
       in a probe.
     - The step is done only after its final run: run `python {script_path}` (exactly that command, no arguments,
       nothing before or after it) to the end with exit code 0, then check what it printed and the files it wrote.
-      That command runs the script as the engine does, with the step's execution timeout ({shell_timeout_max} s)
-      unless you give a shorter `timeout_s`, and is recorded. When it fails, even at its last line, read the error,
-      fix the lines at fault and run it again. {final_run_use}
+      That command runs the script as the engine does and is recorded. It has the shell's default timeout
+      ({shell_timeout} s) unless you give a longer `timeout_s`, up to the step's execution timeout
+      ({shell_timeout_max} s); a run stopped before the execution timeout does not count as the final run. When it
+      fails, even at its last line, read the error, fix the lines at fault and run it again. {final_run_use}
     - Put probes and throwaway scripts in `{scratch_dir}/`.
     - When the step is done, reply without a tool call: what the script computes, the values it printed, the checks
       you ran and their outcome, and any choice you had to make. A reply without a tool call ends your work on this
       step. If you reply so without a successful final run of the script as it now stands, the script is run for
-      you and you are shown the result.
+      you, with the step's execution timeout, and you are shown the result.
     {habits}
     # Tools and limits
 
     - Each shell call has a timeout: {shell_timeout} s by default, at most {shell_timeout_max} s (`timeout_s`). A
       command still running at its timeout is killed with everything it started. Processes left running in the
       background are killed when the step ends.
-    - Output longer than {max_lines} lines or {max_kb} KB is cut to its first and last part, and the full text is
-      saved to a file whose path the result gives; read or grep that file for the part you need.
+    - A tool's output longer than {max_lines} lines or {max_kb} KB is cut to its first and last part, and the full
+      text is saved to a file whose path the result gives; read or grep that file for the part you need. `read`
+      returns a file in pages of at most that size: continue at the offset each page gives.
     - `edit` needs `old_string` to occur exactly once in the file (add surrounding lines to make it unique), or
       `replace_all`. Copy it from the current file without the line-number prefix that `read` shows.
     - Python is `python` on the PATH. Do not install packages and do not fetch anything from the network.
@@ -163,8 +165,9 @@ half_budget_no_script: |
 
 dropped_history: |
     The {n} oldest messages of this session were dropped to fit the context window (they could not be summarised).
-    Every tool call and its output is in {transcript}; the files on disk are as you left them. Read what you need
-    again rather than relying on memory.
+    {transcript} lists every tool call with the first 4000 characters of its output, one JSON record a line (use
+    `grep` or code on it); outputs that were cut are saved whole under {outputs}. The files on disk are as you left
+    them: read what you need again rather than relying on memory.
 
 repeated_call: |
     This is the third identical `{tool}` call in a row; it was not run, and its result would not change. Do

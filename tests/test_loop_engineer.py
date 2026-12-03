@@ -417,7 +417,7 @@ def test_engineer_node_hands_the_loop_script_to_format_engineer(tmp_path, monkey
     from cmbagent_lg.planning.schemas import Step
     from cmbagent_lg.self_debug import nodes
 
-    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
         assert "Working habits" in system and f"codebase/step_{n}.py" in system
         (Path(work_dir) / "codebase" / f"step_{n}.py").write_text("print('```')\n")
         return {"final_text": "computed", "stop": "done", "script_path": f"codebase/step_{n}.py",
@@ -444,7 +444,7 @@ def test_engineer_node_retry_restores_the_previous_script(tmp_path, monkeypatch)
 
     seen = {}
 
-    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
         seen["system"] = system
         seen["script"] = (Path(work_dir) / "codebase" / f"step_{n}.py").read_text()
         return {"final_text": "fixed", "stop": "done", "script_path": f"codebase/step_{n}.py"}
@@ -473,7 +473,7 @@ def test_engineer_node_passes_the_previous_loops_report(tmp_path, monkeypatch):
 
     seen = []
 
-    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None):
+    def fake_loop(c, system, work_dir, n, attempt, logs_dir=None, user_message="", step=None, **kw):
         seen.append(system)
         return {"final_text": f"report of attempt {attempt}: the table is in pkg/x.py", "stop": "wall-time budget",
                 "script_path": f"codebase/step_{n}.py"}

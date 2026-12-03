@@ -358,8 +358,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
                   "max_lines": _loop.MAX_LINES, "max_kb": _loop.MAX_BYTES // 1024,
                   "max_tool_calls": ctx.engineer_loop_max_tool_calls,
                   "max_wall_min": int(round(ctx.engineer_loop_max_wall_s / 60))}
-    system = loop_engineer_instructions(
-        ctx, step, retry_block, tool_facts,
+    prompt_args = dict(
         previous_accounts=_previous_step_accounts(_logs_dir(state), n),
         previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
         preflight_report=(state.get("preflight_report") if attempts <= 1 else None),
@@ -367,6 +366,13 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         input_dir_empty=state.get("input_dir_empty"),
         api_digest=_first_attempt_api_facts(ctx, step, state.get("work_dir"), attempts),
     )
+    system = loop_engineer_instructions(ctx, step, retry_block, tool_facts, **prompt_args)
+    # The size of one tool result kept inline depends on the prompt's own length (`inline_cap_bytes`); the prompt
+    # states it, so it is built again with the real number, and the loop is given the same number.
+    inline = _loop.inline_cap_bytes(ctx, system)
+    if inline // 1024 != tool_facts["max_kb"]:
+        tool_facts["max_kb"] = inline // 1024
+        system = loop_engineer_instructions(ctx, step, retry_block, tool_facts, **prompt_args)
     # The step's loops share `engineer_loop_step_factor` times one attempt's wall time and tokens.
     factor = float(getattr(ctx, "engineer_loop_step_factor", 3.0) or 3.0)
     wall_left = factor * float(ctx.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
@@ -376,7 +382,8 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
     loop_ctx = dataclasses.replace(ctx, engineer_loop_max_wall_s=min(float(ctx.engineer_loop_max_wall_s), wall_left),
                                    engineer_loop_max_tokens=min(int(ctx.engineer_loop_max_tokens), tokens_left))
     try:
-        res = _loop.run_loop(loop_ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step)
+        res = _loop.run_loop(loop_ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step,
+                             inline_bytes=inline)
     except Exception as err:  # noqa: BLE001 - classified below; never ends the run
         if _is_model_error(err):
             return _engineer_model_failure(state, n, attempts, err)
@@ -384,7 +391,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
     logs = _logs_dir(state)
     if logs is not None and res.get("final_text"):
         (logs / f"step_{n}_loop_attempt_{attempts}_report.md").write_text(res["final_text"])
-    code = script.read_text() if script.exists() else None
+    code = script.read_text() if _final_run.is_regular(script) else None
     explanation, body = _loop.engineer_result(res, code)
     # The loop's successful final run of exactly this script, which the executor may take as its own run
     # (`final_run.reusable`); None when there is none, so an earlier attempt's never stands in.

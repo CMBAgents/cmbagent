@@ -45,6 +45,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -61,6 +62,8 @@ _SIG_MAX_S = 30.0
 _CODEBASE_MAX_FILES = 2000
 _PYTHON_NAME = re.compile(r"^python(?:3(?:\.\d+)?)?$")
 _SCRATCH = re.compile(r"^step_\d+_scratch$")
+_NOISE_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".directory"})
+_NOISE_DIRS = frozenset({".git", ".ipynb_checkpoints", ".Trashes", ".Spotlight-V100", ".fseventsd"})
 
 
 def record_path(logs_dir, step_number) -> Path:
@@ -72,7 +75,17 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def is_regular(p) -> bool:
+    """A regular file (after symlinks): never a pipe, socket or device, which would block or never end a read."""
+    try:
+        return stat.S_ISREG(os.stat(p).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def script_sha256(p) -> Optional[str]:
+    if not is_regular(p):
+        return None
     try:
         return sha256_text(Path(p).read_text(errors="surrogateescape"))
     except OSError:
@@ -80,7 +93,9 @@ def script_sha256(p) -> Optional[str]:
 
 
 def sha256_file(p, limit: Optional[int] = None) -> Optional[str]:
-    """The file's sha256, or None when it is unreadable or larger than `limit` bytes."""
+    """The file's sha256, or None when it is unreadable, not a regular file, or larger than `limit` bytes."""
+    if not is_regular(p):
+        return None
     try:
         p = Path(p)
         if limit is not None and p.stat().st_size > limit:
@@ -99,18 +114,30 @@ def env_digest(env: dict) -> str:
     return hashlib.sha256(json.dumps(sorted(env.items())).encode("utf-8", "surrogateescape")).hexdigest()
 
 
+SPECIAL = "special:"   # prefix of an entry that cannot be compared by content (a pipe, a socket, a linked directory)
+
+
 def codebase_hashes(codebase: Path, script: Path) -> dict:
-    """{relative path: sha256} of every regular file under `codebase/` except the step's own script, the scratch
-    directories (`step_N_scratch/`), bytecode and the run logs (`step_*.log`); {"<incomplete>": why} when there are
-    more than `_CODEBASE_MAX_FILES` of them."""
+    """{relative path: sha256} of every file under `codebase/` except the step's own script, the scratch
+    directories (`step_N_scratch/`), bytecode and the run logs (`step_*.log`). A symlink to a file is hashed by its
+    target's content, with the target named. An entry whose content cannot be compared (a symlinked directory, a
+    pipe, a socket, a device: never opened, a read could block) is recorded as `special:<what>`, which makes the
+    executor's reuse impossible. {"<incomplete>": why} when there are more than `_CODEBASE_MAX_FILES` files."""
     out: dict = {}
     codebase, script = Path(codebase), Path(script).resolve()
     if not codebase.is_dir():
         return out
     for dirpath, dirnames, filenames in os.walk(codebase):
         rel_dir = Path(dirpath).relative_to(codebase)
-        dirnames[:] = sorted(d for d in dirnames
-                             if d != "__pycache__" and not (not rel_dir.parts and _SCRATCH.match(d)))
+        keep = []
+        for d in sorted(dirnames):
+            if d == "__pycache__" or (not rel_dir.parts and _SCRATCH.match(d)):
+                continue
+            if (Path(dirpath) / d).is_symlink():
+                out[str(rel_dir / d)] = SPECIAL + "symlinked directory -> " + os.readlink(Path(dirpath) / d)
+                continue
+            keep.append(d)
+        dirnames[:] = keep
         for f in sorted(filenames):
             p = Path(dirpath) / f
             if f.endswith(".pyc") or (not rel_dir.parts and f.startswith("step_") and f.endswith(".log")):
@@ -120,7 +147,12 @@ def codebase_hashes(codebase: Path, script: Path) -> dict:
                     continue
             except OSError:
                 pass
-            out[str(rel_dir / f)] = sha256_file(p) if not p.is_symlink() else "symlink:" + os.readlink(p)
+            if not is_regular(p):
+                out[str(rel_dir / f)] = SPECIAL + ("broken link" if p.is_symlink() else "not a regular file")
+            elif p.is_symlink():
+                out[str(rel_dir / f)] = f"link to {os.path.realpath(p)}: {sha256_file(p)}"
+            else:
+                out[str(rel_dir / f)] = sha256_file(p)
             if len(out) > _CODEBASE_MAX_FILES:
                 return {"<incomplete>": f"more than {_CODEBASE_MAX_FILES} files under codebase/"}
     return out
@@ -131,7 +163,7 @@ def names_scratch(codebase: Path, script: Path) -> Optional[str]:
     directory, whose files are not compared; None when none does."""
     files = [Path(script)] + [Path(codebase) / k for k in codebase_hashes(codebase, script) if not k.startswith("<")]
     for p in files:
-        if p.suffix not in (".py", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".txt"):
+        if p.suffix not in (".py", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".txt") or not is_regular(p):
             continue
         try:
             if re.search(r"step_\d+_scratch", p.read_text(errors="replace")):
@@ -144,9 +176,11 @@ def names_scratch(codebase: Path, script: Path) -> Optional[str]:
 def tree_signature(root) -> dict:
     """A digest of every file in the run directory, the engine's own top-level directories and bytecode excepted,
     including what the manifest walk does not list file by file: hidden files and directories, tracker and cache
-    directories, and directories over the walk's per-directory limit. {"digest", "files", "complete", "why"}; not
-    complete when a symlinked directory (other than a top-level `data`) is present, or the walk passed
-    `_SIG_MAX_FILES` entries or `_SIG_MAX_S` seconds."""
+    directories, and directories over the walk's per-directory limit. Left out as well: what a desktop or a version
+    tool writes on its own and no script reads (`_NOISE_FILES`, `._*` resource forks, `_NOISE_DIRS`), so a file
+    browser opening the directory does not make a finished run look changed. {"digest", "files", "complete",
+    "why"}; not complete when a symlinked directory (other than a top-level `data`) or a special file (a pipe, a
+    socket, a device) is present, or the walk passed `_SIG_MAX_FILES` entries or `_SIG_MAX_S` seconds."""
     root = Path(root)
     h = hashlib.sha256()
     n, t0, why = 0, time.time(), None
@@ -174,13 +208,18 @@ def tree_signature(root) -> dict:
                     h.update(f"L {rel} {target}\n".encode("utf-8", "surrogateescape"))
                     continue
                 if e.is_dir(follow_symlinks=False):
-                    if (rel_d == "" and e.name in _am.ENGINE_DIRS) or e.name == "__pycache__":
+                    if (rel_d == "" and e.name in _am.ENGINE_DIRS) or e.name == "__pycache__" \
+                            or e.name in _NOISE_DIRS:
                         continue
                     stack.append((Path(e.path), rel))
                     continue
-                if e.name.endswith(".pyc") or (rel_d == "" and e.name in _am.ENGINE_FILES):
+                if e.name.endswith(".pyc") or (rel_d == "" and e.name in _am.ENGINE_FILES) \
+                        or e.name in _NOISE_FILES or e.name.startswith("._"):
                     continue
                 s = e.stat(follow_symlinks=False)
+                if not stat.S_ISREG(s.st_mode):
+                    why = why or f"the special file {rel}"
+                    continue
                 h.update(f"F {rel} {s.st_size} {s.st_mtime_ns} {s.st_ctime_ns} {s.st_ino}\n"
                          .encode("utf-8", "surrogateescape"))
             except OSError:
@@ -275,7 +314,6 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
     out_path, err_path = out_dir / f"final_run_{k}.stdout", out_dir / f"final_run_{k}.stderr"
     out_path.touch()
     sha = script_sha256(script) or ""
-    others = codebase_hashes(Path(script).parent, script)
     started_ns = _am.attempt_start_ns(logs_dir)
     before = _am.snapshot_tree(root)
     timed_out = False
@@ -305,6 +343,9 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
     after = _am.snapshot_tree(root)
     skipped = tree_signature(root)
     changed_during = script_sha256(script) != sha
+    # What the run itself wrote under codebase/ is part of its result: the state to compare with later is the one
+    # it left, not the one it started from.
+    others = codebase_hashes(Path(script).parent, script)
     written, hashed = [], 0
     for f in _am.diff_snapshots(before, after, started_ns):
         entry = {"path": f["path"], "bytes": f["bytes"], "modified": f["modified"], "change": f["change"]}
@@ -353,13 +394,16 @@ def still_current(rec: Optional[dict], root, script_text: Optional[str] = None, 
     root = Path(root).resolve()
     script = Path(script) if script is not None else root / rec.get("script", "")
     if script_text is None:
-        if not script.is_file():
-            return False, "the script no longer exists"
+        if not is_regular(script):
+            return False, "the script no longer exists as a regular file"
         script_text = script.read_text(errors="surrogateescape")
     if sha256_text(script_text) != rec.get("script_sha256"):
         return False, "the script changed after the run"
     now_code = codebase_hashes(script.parent, script)
     then_code = rec.get("codebase_sha256") or {}
+    special = next((k for k, v in now_code.items() if str(v).startswith(SPECIAL)), None)
+    if strict and special:
+        return False, f"codebase/{special} cannot be compared ({now_code[special][len(SPECIAL):]})"
     if "<incomplete>" in now_code or "<incomplete>" in then_code:
         if strict:
             return False, "codebase/ holds too many files to compare"

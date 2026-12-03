@@ -8,10 +8,10 @@ Written only when the workflow layer is on (`workflow.layer_on`); a default run 
   calls' tokens), the time spent in tool calls (summed over calls; parallel calls overlap), and the time of the final
   runs the loop made itself.
 
-The router and the planner run before the run directory is known: their times are held in this process under the
-run's context (`PlanContext`, by identity or equality) and written when the deep-research run of that same context
-starts (`claim`), so they reach the file only when planning and execution run in one process, and never another
-run's file. A context that is never executed drops its entry when it is garbage-collected.
+The router and the planner run before the run directory is known: their times are held in this process under the run's
+context object (`PlanContext`, by identity: two equal contexts are two runs) and written when the deep-research run of
+that same object starts (`claim`), so they reach the file only when planning and execution run in one process, and
+never another run's file. A context that is never executed drops its entry when it is garbage-collected.
 
 Layout:
     {"updated": ..., "total_s": <sum of the phases>,
@@ -19,8 +19,9 @@ Layout:
                 "reused", "reused_script_s"}, "evaluators": ..., "replanning": ..., "review": ..., "other": ...},
      "steps": {"<N>": {"wall_s": <the step's whole run>, "phases": {...as above...},
                        "loops": [{"attempt", "wall_s", "model_s", "tool_s", "final_run_s", "compaction_s",
-                                  "compactions", "compactions_deferred", "compaction_tokens", "model_calls",
-                                  "tool_calls", "tokens", "stop", "final_run_state"}],
+                                  "compactions", "compactions_deferred", "compactions_failed", "history_dropped",
+                                  "compaction_tokens", "model_calls", "tool_calls", "tokens", "stop",
+                                  "final_run_state"}],
                        "executor_runs": [{"attempt", "s", "script_s", "reused"}]}},
      "review_rounds": [{"round", "s", "findings_step_inserted"}]}
 """
@@ -55,17 +56,11 @@ _PENDING: list = []              # [weak reference to the run's context, {phase:
 
 
 def _pending_for(ctx, create: bool) -> Optional[dict]:
-    """The pending phases of `ctx`'s run (same object, else an equal context); dead entries are dropped."""
+    """The pending phases of `ctx`'s run (the same context object); dead entries are dropped."""
     _PENDING[:] = [e for e in _PENDING if e[0]() is not None]
     for ref, phases in _PENDING:
         if ref() is ctx:
             return phases
-    for ref, phases in _PENDING:
-        try:
-            if ref() == ctx:
-                return phases
-        except Exception:  # noqa: BLE001
-            continue
     if not create:
         return None
     phases: dict = {}
@@ -223,8 +218,8 @@ def loop_done(ctx, work_dir, step: int, attempt: int, res: dict) -> None:
     try:
         entry = {"attempt": attempt}
         for k in ("wall_s", "model_s", "tool_s", "final_run_s", "compaction_s", "compactions",
-                  "compactions_deferred", "compaction_tokens", "model_calls", "tool_calls", "tokens", "stop",
-                  "final_run_state"):
+                  "compactions_deferred", "compactions_failed", "history_dropped", "compaction_tokens",
+                  "model_calls", "tool_calls", "tokens", "stop", "final_run_state"):
             entry[k] = res.get(k)
 
         def fn(rec):

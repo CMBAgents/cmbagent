@@ -261,3 +261,31 @@ def test_no_reminder_when_the_script_exists(tmp_path, monkeypatch):
                                                           AIMessage("done")]
     res, _, events = run(tmp_path, monkeypatch, replies, engineer_loop_max_tool_calls=10, system="S")
     assert not [e for e in events if e["kind"] == "reminder"] and res["final_run_ok"]
+
+
+def test_a_result_cut_at_compaction_says_where_its_full_output_is(tmp_path, monkeypatch):
+    replies = [turn(i, 30000, parallel=6) for i in range(8)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies)
+    assert res["compactions"] >= 1
+    cut = [str(m.content) for msgs in model.seen for m in msgs
+           if m.type == "tool" and "[cut at compaction" in str(m.content)]
+    assert cut
+    for text in cut:
+        where = text.rsplit("full output in ", 1)[1].rstrip("]")
+        assert Path(where).is_file() and "x" * 1000 in Path(where).read_text()
+
+
+def test_a_transient_summary_failure_is_retried_before_the_history_is_dropped(tmp_path, monkeypatch):
+    class Flaky(Provider):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            text = " ".join(" ".join(str(m.content) for m in messages).split())
+            if "will be replaced by your summary" in text and self.summaries == 0:
+                self.summaries += 1
+                raise RuntimeError("summary call timed out once")
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    replies = [turn(i, 12000, parallel=2) for i in range(14)] + [AIMessage("done"), AIMessage("done")]
+    res, model, events = run(tmp_path, monkeypatch, replies, model_cls=Flaky, window=40000, system="S",
+                             model_kw={"window": 40000})
+    assert res["stop"] == "done" and res["compactions_failed"] == 1 and res["compactions"] >= 1
+    assert res["history_dropped"] == 0 and not comps(events, "oldest turns dropped")
