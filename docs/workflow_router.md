@@ -66,21 +66,26 @@ or from a file counts like its own.
 
 | The reply | Read as |
 |---|---|
-| One block, `{"verdict": "ok", "findings": []}`, whose braces are the only ones of the reply and which ends it | `ok` |
+| One block, `{"verdict": "ok", "findings": []}`, which ends the reply, with no braces before it that read like an object | `ok` |
 | Every block holds at least one usable finding | `findings`: those of the last block |
 | Anything else | a failed attempt |
 
-- **What `ok` requires**, none of it depending on how a finding might be written. A reply read as `ok` holds one
-  pair of braces, those of its ok block, so nothing else in it can be a findings block in an unknown spelling:
-  - a second JSON object, whatever its keys (a finding outside a block, findings under another key, the earlier
-    findings with a status, the instruction's example), or a list around the block, fails the attempt;
-  - so does a fragment with a brace that is not valid JSON: typographic or escaped quotes, keys without quotes, a
-    block that was cut;
+- **What `ok` requires**, none of it depending on the keys a finding might be written with:
   - the ok block holds `verdict` and `findings`, each once, and no other key: another key could carry what the
     list should hold (a second list, a note, a count);
-  - nothing but a closing fence follows the block;
-  - the text before it does not state the verdict findings in another notation (`verdict: findings`,
-    `<verdict>findings</verdict>`).
+  - nothing but a closing fence follows the block, and no list stands around it;
+  - no braces before the block read like an object (next item).
+- **Braces before an ok block.** Braces are paired as written. They read like an object, and fail the attempt,
+  when a sign stands between them: a quote (straight or typographic, single or double), a colon or an equals
+  sign. A pair around such a pair reads like one too.
+  - Failed: a second JSON object whatever its keys (a finding outside a block, findings under another key, the
+    earlier findings with a status, the instruction's example), a Python dict, keys without quotes, typographic
+    or escaped quotes, `key = value` in braces, a format field with its format (`{x:.3f}`).
+  - Passed over: braces with no sign between them. A formula's arguments (`x^{p-1}`, `\frac{a}{b}`), a set of
+    numbers (`{0, 0.5, 1}`), a placeholder (`{x}`), `{}`.
+  - A brace without a partner fails the attempt when a sign stands on its open side (after an opening brace,
+    before a closing one) within 200 characters of it or further on its line: a block that was cut, the end of
+    one. Otherwise it is passed over.
 - **Keys** are compared without regard to case: `Verdict`, `FINDINGS` and an entry's `Title` are read.
 - **A key written twice:** the entries of every `findings` list of the block are read. Two different verdicts in
   one block fail the attempt.
@@ -99,10 +104,16 @@ or from a file counts like its own.
   - a block that states no verdict and holds no usable finding, or two different verdicts;
   - a quoted `verdict` or `findings` key outside every block (a block that was cut or is not valid JSON);
   - blocks that disagree, one saying `ok` and another holding findings;
-  - an `ok` block that is not the reply's one pair of braces, holds another key, or is followed by text;
+  - an `ok` block that holds another key, is followed by text, or comes after braces that read like an object;
   - more than 2000 opening braces that start no JSON object (the reply is not searched further).
-- **Limits:** problems listed in plain prose before an ok block, and a reply that ends at an ok object quoted in
-  a sentence, are read as `ok`. Neither can be told from an answer.
+- **Limits:** what the text before an ok block says in words is not read. Read as `ok`:
+  - problems listed in prose, in a table or in a notation without braces (lines of key and value, tags) before
+    an ok block. Parsing cannot decide this: an analysis that weighs a doubt and dismisses it reads the same,
+    and a pattern for one phrasing (`verdict: findings` on a line) misses the next one (a line break, a count,
+    another word) and fails a clean reply that matches it (`Verdict: findings: none`). The prompt asks for
+    every problem that changes a result as a finding in the block;
+  - a finding written in braces without any sign (`{title Inverted ratio}`);
+  - a reply that ends at an ok object quoted in a sentence, which cannot be told from an answer.
 
 One review makes up to three attempts and stops at the first reply that can be used:
 

@@ -239,9 +239,13 @@ def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDI
 
 
 _KEY = re.compile(r"""["'](verdict|findings)["']\s*:""", re.I)
-# The verdict "findings" stated in any notation (a line of key and value, a tag, a table cell): the two words with
-# no word between them.
-_STATED_FINDINGS = re.compile(r"\bverdict\b[^\w\n]{0,12}findings\b", re.I)
+# What makes braces read like an object: a quote (straight or typographic, single or double), a colon or an equals
+# sign between them. A formula, a set of numbers and a placeholder hold none of these.
+_OBJECT_SIGN = re.compile("[\"':=\u2018-\u201f\u00ab\u00bb\uff02\uff07\uff1a\uff1d]")
+_LAST_OBJECT_SIGN = re.compile("(?s).*" + _OBJECT_SIGN.pattern)
+_BRACE = re.compile("[{}]")
+# How far from a brace without a partner a sign still counts, in characters; further on its line it counts too.
+_LONE_BRACE_REACH = 200
 # A backspace, a form feed or a carriage return written as an escape before a letter: a command, a path or a pattern
 # whose backslash was not doubled, not a control character the reviewer meant.
 _ESCAPE_NOT_MEANT = re.compile(r"(?<!\\)(?:\\\\)*\\[bfr][A-Za-z]")
@@ -377,6 +381,61 @@ def _read_block(pairs: list) -> tuple:
     return None, [], 0, "its findings block states no verdict"
 
 
+_OBJECT_BRACES = ("it holds braces outside its ok block that read like another object or a fragment of one: a quote, "
+                  "a colon or an equals sign stands between them, or beside a brace that has no partner")
+
+
+def _object_braces(text: str, stop: int) -> bool:
+    """Whether a brace of `text[:stop]`, the text before an ok block, reads like part of an object.
+
+    Braces are paired as written: a closing brace with the nearest opening brace before it that is still open.
+    - A pair reads like an object when a sign (`_OBJECT_SIGN`) stands between its braces, at any depth: a pair
+      around such a pair is one too. A pair without a sign is a formula's argument, a set, a placeholder or `{}`,
+      and is passed over.
+    - A brace without a partner reads like the fragment of an object when a sign stands on its open side (after an
+      opening brace, before a closing one) within `_LONE_BRACE_REACH` characters of it, or further on its line."""
+    opened: list = []                   # [position, first sign after it or None] of each opening brace still open
+    sign, line_ends, seen, prev = -1, False, 0, 0
+    for m in _BRACE.finditer(text, 0, stop):
+        p = m.start()
+        if opened and opened[-1][1] is None:
+            inside = _OBJECT_SIGN.search(text, prev, p)
+            opened[-1][1] = inside.start() if inside else None
+        prev = p + 1
+        if text[p] == "{":
+            opened.append([p, None])
+        elif opened:
+            if opened.pop()[1] is not None:
+                return True
+        else:
+            # A closing brace without a partner. Every pair before it is without a sign, so the last sign of
+            # `text[:p]` is outside them: `sign`, with `line_ends` saying whether a line ends between the two.
+            last = _LAST_OBJECT_SIGN.match(text, seen, p) if p > seen else None
+            if last:
+                sign, line_ends, seen = last.end() - 1, False, last.end()
+            if sign >= 0 and not line_ends:
+                line_ends = text.find("\n", seen, p) >= 0
+            seen = p
+            if sign >= 0 and (p - sign <= _LONE_BRACE_REACH or not line_ends):
+                return True
+    if opened and opened[-1][1] is None:
+        inside = _OBJECT_SIGN.search(text, prev, stop)
+        opened[-1][1] = inside.start() if inside else None
+    # The opening braces left open, last first: `sign` is the first sign after the brace at hand.
+    sign, line_ends, seen = -1, False, 0
+    for p, first in reversed(opened):
+        if first is not None:
+            sign, line_ends, seen = first, False, first
+        if sign < 0:
+            continue
+        if not line_ends:
+            line_ends = text.find("\n", p + 1, seen) >= 0
+        seen = p + 1
+        if sign - p <= _LONE_BRACE_REACH or not line_ends:
+            return True
+    return False
+
+
 def read_reply(text: str) -> tuple:
     """(parsed, why): what a review's reply says. `parsed` is {"verdict": "ok" or "findings", "findings": [...],
     "malformed_entries": n}, or None for a reply that cannot be used, and `why` then says what is wrong with it.
@@ -392,14 +451,19 @@ def read_reply(text: str) -> tuple:
     - it holds more than `_MAX_FRAGMENTS` fragments.
     Otherwise the last block is the reply's, and its findings are read whatever else the reply holds.
 
-    The verdict "ok" needs more, and none of it depends on how a finding might be written. The braces of the ok
-    block are the only ones of the reply: no second object whatever its keys, no fragment of one, and no list
-    around the block. The block ends the reply, with nothing but a closing fence after it. And the text before
-    it does not state the verdict findings (`_STATED_FINDINGS`). Everything short of that is a failed attempt,
-    never "ok"."""
+    The verdict "ok" needs more, and none of it depends on which keys a finding might be written with. The block
+    ends the reply, with nothing but a closing fence after it. No braces before it read like an object
+    (`_object_braces`): no second object whatever its keys, in JSON or in any spelling with a quote, a colon or
+    an equals sign between its braces, and no fragment of one. And no list stands around the block. Everything
+    short of that is a failed attempt, never "ok".
+
+    What the text before an ok block says in words is not read: prose that lists a problem and then answers ok
+    cannot be told from an analysis that weighs a doubt and dismisses it, and a pattern for one phrasing (a line
+    `verdict: findings`) misses the next one and fails a clean reply that happens to match it. The prompt asks
+    for every such problem in the block."""
     text = text or ""
     objects = _Objects()
-    blocks, outside, others, fragments, kept, pos = [], [], 0, 0, 0, 0
+    blocks, outside, fragments, kept, pos = [], [], 0, 0, 0
     while True:
         i = text.find("{", pos)
         if i < 0:
@@ -417,8 +481,6 @@ def read_reply(text: str) -> tuple:
             outside.append(text[kept:i])
             blocks.append((_read_block(pairs), i, end))
             kept = end
-        else:
-            others += 1
         pos = end
     outside.append(text[kept:])
     if any(_KEY.search(part) for part in outside):
@@ -432,14 +494,12 @@ def read_reply(text: str) -> tuple:
         return None, "its findings blocks disagree: one says ok, another holds findings"
     (verdict, findings, malformed, _), start, end = blocks[-1]
     if verdict == "ok":
-        if len(blocks) > 1 or others or fragments or "}" in text[:start]:
-            return None, "it holds a brace outside its ok block: another JSON object, or a fragment of one"
+        if len(blocks) > 1 or _object_braces(text, start):
+            return None, _OBJECT_BRACES
         if text[:start].rstrip().endswith("["):
             return None, "its ok block stands in a list"
         if not re.fullmatch(r"\s*(```)?\s*", text[end:]):
             return None, "text follows its ok block"
-        if _STATED_FINDINGS.search(text, 0, start):
-            return None, "it states the verdict findings before its ok block"
     return {"verdict": verdict, "findings": findings, "malformed_entries": malformed}, ""
 
 

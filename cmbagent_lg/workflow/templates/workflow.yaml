@@ -121,7 +121,9 @@ review: |
       {max} findings, the most consequential first. A check that passed is not a finding.
 
     Reply with a short analysis (at most 300 words), then a JSON object in a ```json fenced block, exactly in this
-    form. The block ends the reply: write nothing after it, and no other JSON object and no braces before it.
+    form. The block ends the reply: write nothing after it. Every problem that the analysis says changes a
+    delivered result must be a finding in the block, and the analysis contains no other JSON object and no braces
+    around a quote, a colon or an equals sign.
 
     ```json
     {{"verdict": "ok" or "findings",
