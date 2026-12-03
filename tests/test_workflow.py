@@ -312,12 +312,27 @@ def test_a_review_step_runs_with_capped_budgets():
 # ── the default path is the one of before (review H1, H3, M6) ────────────
 
 
-def _rusty_fleet(path):
-    """A file as it is on the rusty-fleet branch, or None outside a clone that has it."""
+# The last commit before the workflow layer existed: the parent of the commit that added `cmbagent_lg/workflow/`.
+# A branch name would not do: once the layer is merged into that branch, the comparison is of the code with itself.
+BEFORE_THE_WORKFLOW_LAYER = "64073304bed865cd9c9480ef8f794414167596b5"
+
+
+def _git(*args):
     import subprocess
     root = Path(__file__).resolve().parent.parent
-    r = subprocess.run(["git", "-C", str(root), "show", f"rusty-fleet:{path}"], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else None
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+
+def _before_the_workflow_layer(path):
+    """A file as it was at `BEFORE_THE_WORKFLOW_LAYER`. Skips the test when the clone does not hold that commit (a
+    shallow clone, a source archive); a file missing from a commit that is there fails."""
+    if _git("cat-file", "-e", BEFORE_THE_WORKFLOW_LAYER + "^{commit}").returncode != 0:
+        pytest.skip(f"commit {BEFORE_THE_WORKFLOW_LAYER[:12]} (the last one before the workflow layer) is not in "
+                    "this clone: the default prompts cannot be compared with it; fetch the full history to run "
+                    "this test")
+    r = _git("show", f"{BEFORE_THE_WORKFLOW_LAYER}:{path}")
+    assert r.returncode == 0, f"{path} is not in commit {BEFORE_THE_WORKFLOW_LAYER[:12]}: {r.stderr.strip()}"
+    return r.stdout
 
 
 def test_default_context_is_off():
@@ -342,15 +357,15 @@ def test_default_context_makes_no_router_call_and_no_review(monkeypatch, tmp_pat
     assert budgets.step_context(c, plan, ENG) is c
 
 
-def test_default_planner_and_replanner_prompts_are_those_of_rusty_fleet():
+def test_default_planner_and_replanner_prompts_are_those_of_before_the_workflow_layer():
     import yaml
     from cmbagent_lg.deep_research.prompts import adaptive_replanner_instructions
     from cmbagent_lg.planning.prompts import planner_instructions
     from cmbagent_lg.prompt_utils import SafeDict
-    old_yaml = _rusty_fleet("cmbagent_lg/planning/templates/planner.yaml")
-    old_prompts = _rusty_fleet("cmbagent_lg/deep_research/prompts.py")
-    if old_yaml is None or old_prompts is None:
-        pytest.skip("rusty-fleet is not available in this clone")
+    old_yaml = _before_the_workflow_layer("cmbagent_lg/planning/templates/planner.yaml")
+    old_prompts = _before_the_workflow_layer("cmbagent_lg/deep_research/prompts.py")
+    # The pinned commit is the one meant: it has no workflow layer.
+    assert _git("ls-tree", "--name-only", BEFORE_THE_WORKFLOW_LAYER, "cmbagent_lg/workflow").stdout.strip() == ""
     c = PlanContext(main_task="Do X.", planner_append_instructions="Write a report.")
     old = yaml.safe_load(old_yaml)["instructions"].format_map(SafeDict(
         main_task=c.main_task, planner_append_instructions=c.planner_append_instructions,
@@ -359,7 +374,7 @@ def test_default_planner_and_replanner_prompts_are_those_of_rusty_fleet():
         recommendations="(none yet — this is the first plan)"))
     assert planner_instructions(c, "") == old
     ns = {}
-    exec(compile(old_prompts, "rusty_fleet_prompts", "exec"), ns)
+    exec(compile(old_prompts, "prompts_before_the_workflow_layer", "exec"), ns)
     assert adaptive_replanner_instructions(c) == ns["adaptive_replanner_instructions"](c)
     assert "numbers from memory" in " ".join(planner_instructions(ctx(), "").split())
 
