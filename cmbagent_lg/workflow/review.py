@@ -10,8 +10,9 @@ planned. At most `PlanContext.review_rounds` reviews, each of `review_samples` i
 sent together.
 
 A reply that is empty, cut at the output limit or without a findings block that can be used is a failed review,
-never "no finding". The verdict "ok" is read from a reply only when every findings block in it says ok with an empty
-list and the last one ends the reply (`read_reply` has the whole rule). One review makes up to three attempts, each
+never "no finding". The verdict "ok" is read from a reply only when its ok block holds the two keys of the form and
+nothing else, its braces are the only ones of the reply, and it ends the reply (`read_reply` has the whole rule,
+which does not depend on how a finding might be written). One review makes up to three attempts, each
 bounded by `PlanContext.review_call_timeout_s`: the review model; the same model once more with thinking off (the
 registry's `no_thinking` fields) and an instruction to reply with the findings block alone; then the fallback model
 (`review_fallback_model`, else the engineer's when it is another model). Inside an attempt, a request that met a
@@ -29,6 +30,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import json.scanner
 import math
 import os
 import re
@@ -236,33 +238,125 @@ def render(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDI
             + (f"\n{followup}\n" if followup else ""))
 
 
-_KEY = re.compile(r"""["'](verdict|findings)["']\s*:""")
-_DECODER = json.JSONDecoder(strict=False)       # a line break inside a string is read, not refused
-_OBJECT = re.compile(r'''\{(?=\s*["}])''')          # where a JSON object can start
-# Fragments that start like a JSON object and are not one, beyond which a reply is not searched further (the
-# search stays short on a reply made of braces).
+_KEY = re.compile(r"""["'](verdict|findings)["']\s*:""", re.I)
+# The verdict "findings" stated in any notation (a line of key and value, a tag, a table cell): the two words with
+# no word between them.
+_STATED_FINDINGS = re.compile(r"\bverdict\b[^\w\n]{0,12}findings\b", re.I)
+# A backspace, a form feed or a carriage return written as an escape before a letter: a command, a path or a pattern
+# whose backslash was not doubled, not a control character the reviewer meant.
+_ESCAPE_NOT_MEANT = re.compile(r"(?<!\\)(?:\\\\)*\\[bfr][A-Za-z]")
+_STRING_PART = re.compile(r'[^"\\]*')
+_ENTRY_KEYS = ("title", "class", "evidence", "affected_outputs", "action")
+# Opening braces that start no JSON object, beyond which a reply is not searched further (the search stays short on
+# a reply made of braces), and second readings (`_Objects`) that may fail before no other is tried.
 _MAX_FRAGMENTS = 2000
+_MAX_AS_WRITTEN = 20
 
 
-def _read_block(d: dict) -> tuple:
-    """(verdict, findings, malformed, why) of one JSON object that names `verdict` or `findings`.
+def _key(k) -> str:
+    """A key as it is compared: without the spaces around it, in lower case."""
+    return str(k).strip().lower()
 
-    - An entry of the list is a usable finding when it is an object with a title and evidence. An entry whose whole
-      `action` asks for nothing (`NO_ACTION`) is a check that passed and is left out. Any other entry is malformed.
+
+def _string_as_written(s: str, end: int, strict: bool = True) -> tuple:
+    """`json.decoder.scanstring` for the second reading of an object: the string whose opening quote is at
+    `end - 1`, as it is written. A backslash-quote is a quote; every other backslash stays in the text with the
+    character after it."""
+    out, begin = [], end - 1
+    while True:
+        m = _STRING_PART.match(s, end)
+        out.append(m.group())
+        end = m.end()
+        if s[end:end + 1] == '"':
+            return "".join(out), end + 1
+        pair = s[end:end + 2]                           # a backslash and the character after it
+        if len(pair) < 2:
+            raise json.JSONDecodeError("Unterminated string starting at", s, begin)
+        out.append('"' if pair == '\\"' else pair)
+        end += 2
+
+
+class _Objects:
+    """Reads the JSON object that starts at an opening brace, with the pairs of its outermost level in the order
+    written, so a repeated key is seen (a dict keeps the last value only).
+
+    An object is read as JSON, with line breaks allowed inside strings. It is read a second time with its strings
+    taken as written (`_string_as_written`) when a backslash in it starts no JSON escape, or starts one no reviewer
+    means (`_ESCAPE_NOT_MEANT`): a formula, a path or a pattern whose backslashes were not doubled then stays as
+    the reviewer wrote it, and so does every other backslash of that object."""
+
+    def __init__(self):
+        self._pairs: list = []
+        self._json = json.JSONDecoder(strict=False, object_pairs_hook=self._keep)
+        self._written = json.JSONDecoder(strict=False, object_pairs_hook=self._keep)
+        self._written.parse_string = _string_as_written
+        self._written.scan_once = json.scanner.py_make_scanner(self._written)
+        self._left = _MAX_AS_WRITTEN
+
+    def _keep(self, pairs: list) -> dict:
+        self._pairs = pairs             # the outermost object is the last one to be completed
+        return dict(pairs)
+
+    def at(self, text: str, i: int) -> tuple:
+        """(pairs, end) of the object that starts at `text[i]`; ValueError or RecursionError when there is none."""
+        try:
+            _, end = self._json.raw_decode(text, i)
+        except ValueError as e:
+            if "escape" not in str(e) or self._left <= 0:
+                raise
+            try:
+                _, end = self._written.raw_decode(text, i)
+            except (ValueError, RecursionError):
+                self._left -= 1
+                raise e from None
+            return self._pairs, end
+        pairs = self._pairs
+        if text.find("\\", i, end) >= 0 and _ESCAPE_NOT_MEANT.search(text, i, end):
+            try:
+                _, end = self._written.raw_decode(text, i)
+                pairs = self._pairs
+            except (ValueError, RecursionError):
+                pass
+        return pairs, end
+
+
+def _entry(x):
+    """An entry of a findings list, the keys of a finding in lower case (`Title` is `title`)."""
+    if not isinstance(x, dict):
+        return x
+    return {(_key(k) if _key(k) in _ENTRY_KEYS else k): v for k, v in x.items()}
+
+
+def _read_block(pairs: list) -> tuple:
+    """(verdict, findings, malformed, why) of one JSON object that names `verdict` or `findings`, from the pairs
+    of its outermost level. Keys are compared without regard to case.
+
+    - Its findings are the entries of every `findings` list it holds: with the key repeated, of all of them.
+    - An entry is a usable finding when it is an object with a title and evidence. An entry whose whole `action`
+      asks for nothing (`NO_ACTION`) is a check that passed and is left out. Any other entry is malformed.
     - With a usable finding the verdict is "findings", whatever the block calls itself; the malformed entries are
       counted and at most `MAX_FINDINGS` findings are kept.
-    - The verdict is "ok" only for the stated verdict "ok" with an empty list.
-    - Anything else is a block that cannot be used: verdict None, and `why` says what is wrong with it."""
-    stated = str(d.get("verdict") or "").strip().lower()
-    raw = d.get("findings")
-    if not isinstance(raw, list):
+    - The verdict is "ok" only for the two keys `verdict` and `findings`, each once and no other key beside them,
+      with the stated verdict "ok" and an empty list. Any other key could carry what the list should hold (a
+      second list, a note, a count), and none is asked for.
+    - Anything else is a block that cannot be used: verdict None, and `why` says what is wrong with it. So is a
+      block that states two different verdicts."""
+    keys = [_key(k) for k, _ in pairs]
+    verdicts = {str(v or "").strip().lower() for k, v in pairs if _key(k) == "verdict"}
+    if len(verdicts) > 1:
+        return None, [], 0, "its findings block states `verdict` more than once, with different values"
+    stated = "".join(verdicts)
+    lists = [v for k, v in pairs if _key(k) == "findings" and isinstance(v, list)]
+    if not lists:
         return None, [], 0, "its findings block holds no `findings` list"
+    raw = [_entry(x) for one in lists for x in one]
     usable, malformed = [], 0
     for x in raw:
         if isinstance(x, dict) and NO_ACTION.fullmatch(str(x.get("action") or "")):
             continue
         if isinstance(x, dict) and str(x.get("title") or "").strip() and str(x.get("evidence") or "").strip():
-            usable.append(x)
+            if x not in usable:
+                usable.append(x)
         else:
             malformed += 1
     if usable:
@@ -270,10 +364,14 @@ def _read_block(d: dict) -> tuple:
     if malformed:
         return None, [], malformed, (f"none of the {len(raw)} entries of its findings list is an object with a "
                                      "`title` and `evidence`")
-    if stated == "ok" and not raw:
-        return "ok", [], 0, ""
-    if stated == "ok":
+    if stated == "ok" and raw:
         return None, [], 0, "its verdict is ok but its findings list is not empty"
+    if stated == "ok" and len(keys) != len(set(keys)):
+        return None, [], 0, "its ok block holds a key more than once"
+    if stated == "ok" and set(keys) != {"verdict", "findings"}:
+        return None, [], 0, "its ok block holds a key besides `verdict` and `findings`"
+    if stated == "ok":
+        return "ok", [], 0, ""
     if stated == "findings":
         return None, [], 0, "its verdict is findings but its list holds no finding"
     return None, [], 0, "its findings block states no verdict"
@@ -283,55 +381,65 @@ def read_reply(text: str) -> tuple:
     """(parsed, why): what a review's reply says. `parsed` is {"verdict": "ok" or "findings", "findings": [...],
     "malformed_entries": n}, or None for a reply that cannot be used, and `why` then says what is wrong with it.
 
-    The findings blocks of a reply are all its JSON objects that name `verdict` or `findings`, fenced or not, in
-    order (an object inside another is part of it). The reply cannot be used when:
+    Every opening brace of the reply is tried as the start of a JSON object (`_Objects`); one that starts none is
+    a fragment, and an object inside another is part of it. The findings blocks are the objects that name
+    `verdict` or `findings`, in any case, fenced or not, in order. The reply cannot be used when:
     - it holds no findings block;
     - one of its blocks cannot be used (`_read_block`);
-    - a `verdict` or `findings` key stands outside every JSON object that parses (a block that was cut or is not
-      valid JSON);
+    - a quoted `verdict` or `findings` key stands outside every block (in a fragment, in another object, in the
+      text: a block that was cut or is not valid JSON);
     - its blocks disagree, one saying ok and another holding findings;
-    - its blocks say ok and anything but a closing fence follows the last one;
-    - it holds more than `_MAX_FRAGMENTS` fragments that start like a JSON object and are not one.
-    Otherwise the last block is the reply's. So "ok" is read only when every findings block of the reply says ok
-    with an empty list and the last one ends the reply; everything short of that is a failed attempt, never "ok"."""
+    - it holds more than `_MAX_FRAGMENTS` fragments.
+    Otherwise the last block is the reply's, and its findings are read whatever else the reply holds.
+
+    The verdict "ok" needs more, and none of it depends on how a finding might be written. The braces of the ok
+    block are the only ones of the reply: no second object whatever its keys, no fragment of one, and no list
+    around the block. The block ends the reply, with nothing but a closing fence after it. And the text before
+    it does not state the verdict findings (`_STATED_FINDINGS`). Everything short of that is a failed attempt,
+    never "ok"."""
     text = text or ""
-    blocks, outside, pos, fragments = [], [], 0, 0
+    objects = _Objects()
+    blocks, outside, others, fragments, kept, pos = [], [], 0, 0, 0, 0
     while True:
-        m = _OBJECT.search(text, pos)
-        if m is None:
+        i = text.find("{", pos)
+        if i < 0:
             break
-        i = m.start()
         try:
-            d, end = _DECODER.raw_decode(text, i)
+            pairs, end = objects.at(text, i)
         except (ValueError, RecursionError) as e:
             fragments += 1
             if fragments > _MAX_FRAGMENTS:
-                return None, (f"it holds more than {_MAX_FRAGMENTS} fragments that start like a JSON object and "
-                              "are not one")
+                return None, f"it holds more than {_MAX_FRAGMENTS} opening braces that start no JSON object"
             # What was read of the fragment is not searched again: an object inside it is part of it.
-            end = max(i + 1, getattr(e, "pos", 0) or 0)
-            outside.append(text[pos:end])
-            pos = end
+            pos = max(i + 1, getattr(e, "pos", 0) or 0)
             continue
-        if isinstance(d, dict) and ("verdict" in d or "findings" in d):
-            outside.append(text[pos:i])
-            blocks.append((_read_block(d), end))
+        if any(_key(k) in ("verdict", "findings") for k, _ in pairs):
+            outside.append(text[kept:i])
+            blocks.append((_read_block(pairs), i, end))
+            kept = end
         else:
-            outside.append(text[pos:end])
+            others += 1
         pos = end
-    outside.append(text[pos:])
-    if _KEY.search("\x00".join(outside)):
+    outside.append(text[kept:])
+    if any(_KEY.search(part) for part in outside):
         return None, "a `verdict` or `findings` key stands outside every JSON object that parses"
     if not blocks:
         return None, "it holds no JSON object with a `findings` list"
-    unusable = [why for (verdict, _, _, why), _ in blocks if verdict is None]
+    unusable = [why for (verdict, _, _, why), _, _ in blocks if verdict is None]
     if unusable:
         return None, unusable[-1]
-    if len({verdict for (verdict, _, _, _), _ in blocks}) > 1:
+    if len({verdict for (verdict, _, _, _), _, _ in blocks}) > 1:
         return None, "its findings blocks disagree: one says ok, another holds findings"
-    (verdict, findings, malformed, _), end = blocks[-1]
-    if verdict == "ok" and not re.fullmatch(r"\s*(```)?\s*", text[end:]):
-        return None, "text follows its ok block"
+    (verdict, findings, malformed, _), start, end = blocks[-1]
+    if verdict == "ok":
+        if len(blocks) > 1 or others or fragments or "}" in text[:start]:
+            return None, "it holds a brace outside its ok block: another JSON object, or a fragment of one"
+        if text[:start].rstrip().endswith("["):
+            return None, "its ok block stands in a list"
+        if not re.fullmatch(r"\s*(```)?\s*", text[end:]):
+            return None, "text follows its ok block"
+        if _STATED_FINDINGS.search(text, 0, start):
+            return None, "it states the verdict findings before its ok block"
     return {"verdict": verdict, "findings": findings, "malformed_entries": malformed}, ""
 
 

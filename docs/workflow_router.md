@@ -60,27 +60,49 @@ A reply is a failed review, not "no finding", when it is:
   gives no reason is not known to be cut;
 - without a findings block that can be used (below).
 
-**Reading a reply.** The findings blocks of a reply are all its JSON objects that name `verdict` or `findings`,
-fenced or not: an object the reviewer quotes from the instruction or from a file counts like its own.
+**Reading a reply.** Every opening brace of the reply is tried as the start of a JSON object. The findings blocks
+are the objects that name `verdict` or `findings`, fenced or not: an object the reviewer quotes from the instruction
+or from a file counts like its own.
 
 | The reply | Read as |
 |---|---|
-| Every block says `ok` with an empty `findings` list, and the last block ends the reply | `ok` |
+| One block, `{"verdict": "ok", "findings": []}`, whose braces are the only ones of the reply and which ends it | `ok` |
 | Every block holds at least one usable finding | `findings`: those of the last block |
 | Anything else | a failed attempt |
 
+- **What `ok` requires**, none of it depending on how a finding might be written. A reply read as `ok` holds one
+  pair of braces, those of its ok block, so nothing else in it can be a findings block in an unknown spelling:
+  - a second JSON object, whatever its keys (a finding outside a block, findings under another key, the earlier
+    findings with a status, the instruction's example), or a list around the block, fails the attempt;
+  - so does a fragment with a brace that is not valid JSON: typographic or escaped quotes, keys without quotes, a
+    block that was cut;
+  - the ok block holds `verdict` and `findings`, each once, and no other key: another key could carry what the
+    list should hold (a second list, a note, a count);
+  - nothing but a closing fence follows the block;
+  - the text before it does not state the verdict findings in another notation (`verdict: findings`,
+    `<verdict>findings</verdict>`).
+- **Keys** are compared without regard to case: `Verdict`, `FINDINGS` and an entry's `Title` are read.
+- **A key written twice:** the entries of every `findings` list of the block are read. Two different verdicts in
+  one block fail the attempt.
 - **Usable finding:** an object with a `title` and `evidence`. Other entries (text, an object without evidence) are
   malformed: the usable ones of the block are kept, and the record counts the others as `malformed_entries`.
 - **Entries that ask for nothing:** an entry whose whole `action` is "no action", "none" or "nothing to do" is a
   check that passed and is left out.
+- **Backslashes:** a block is read as JSON. It is read a second time, its strings taken as written, when a
+  backslash in it starts no JSON escape (a formula, a path or a pattern whose backslashes were not doubled), or
+  starts a backspace, a form feed or a carriage return before a letter. In that reading `\"` is a quote and every
+  other backslash stays in the text with the character after it. A block in which every backslash starts another
+  JSON escape is read as JSON says: a `\t` or `\n` before a letter cannot be told from a tab or a line break.
 - **Failed, never `ok`:**
   - a block with the verdict `findings` and no usable finding;
   - a block with the verdict `ok` and a list that is not empty, or with no `findings` list;
-  - a block that states no verdict and holds no usable finding;
-  - a `verdict` or `findings` key outside every object that parses (a block that was cut or is not valid JSON);
+  - a block that states no verdict and holds no usable finding, or two different verdicts;
+  - a quoted `verdict` or `findings` key outside every block (a block that was cut or is not valid JSON);
   - blocks that disagree, one saying `ok` and another holding findings;
-  - text after an `ok` block;
-  - more than 2000 fragments that start like a JSON object and are not one (the reply is not searched further).
+  - an `ok` block that is not the reply's one pair of braces, holds another key, or is followed by text;
+  - more than 2000 opening braces that start no JSON object (the reply is not searched further).
+- **Limits:** problems listed in plain prose before an ok block, and a reply that ends at an ok object quoted in
+  a sentence, are read as `ok`. Neither can be told from an answer.
 
 One review makes up to three attempts and stops at the first reply that can be used:
 

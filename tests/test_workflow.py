@@ -836,12 +836,16 @@ def test_a_reply_that_states_findings_or_cannot_be_read_is_never_ok(case):
     assert parsed is None and why and review.parse(NOT_OK[case]) is None
 
 
-def test_ok_needs_every_block_to_say_ok_and_the_last_one_to_end_the_reply():
+def test_ok_needs_one_block_whose_braces_are_the_only_ones_and_that_ends_the_reply():
     assert review.parse('{"verdict": "ok", "findings": []}') == OK
     assert review.parse(NO_FINDING) == OK and review.parse(NO_FINDING + "\n\n") == OK
-    assert review.parse('analysis {"q": 4}\n```json\n{"findings": [], "verdict": "OK"}\n```') == OK
-    # The instruction's example quoted before the reviewer's own ok block agrees with it.
-    assert review.parse('The form is {"verdict": "ok", "findings": []}.\n' + NO_FINDING) == OK
+    assert review.parse('analysis\n```json\n{"findings": [], "verdict": "OK"}\n```') == OK
+    assert review.parse('```JSON\n{"Verdict": "ok", "FINDINGS": []}') == OK         # keys in any case
+    # Another object before the ok block, whatever it holds, is one object too many: the instruction's example,
+    # an object quoted from a file, a format field.
+    for before in ('The form is {"verdict": "ok", "findings": []}.', 'analysis {"q": 4}', "it prints f'{x}'",
+                   "an object was closed twice }"):
+        assert "a brace outside its ok block" in review.read_reply(before + "\n" + NO_FINDING)[1], before
     assert review.read_reply(NO_FINDING + "\nNothing else.") == (None, "text follows its ok block")
     assert "disagree" in review.read_reply(NO_FINDING + "\n" + FINDING)[1]
     assert "outside every JSON object" in review.read_reply(OK_THEN_UNPARSABLE)[1]
@@ -852,11 +856,13 @@ def test_ok_needs_every_block_to_say_ok_and_the_last_one_to_end_the_reply():
 def test_a_reply_made_of_fragments_is_given_up_on_quickly():
     import time
     t0 = time.time()
-    for text in ('{"a": ' * 40_000, '{"a": "x {b} ' * 20_000):
-        assert "fragments" in review.read_reply(text + NO_FINDING)[1]
-    assert review.parse("{" * 200_000 + NO_FINDING) == OK                 # a brace alone does not start an object
-    assert "fragments" in review.read_reply('{"a" 1} ' * (review._MAX_FRAGMENTS + 1) + NO_FINDING)[1]
-    assert review.parse('{"a" 1} d = {"k": [1, 2]} f"{x}" ' * 500 + NO_FINDING) == OK      # quoted code is not in the way
+    for text in ('{"a": ' * 40_000, '{"a": "x {b} ' * 20_000, "{" * 200_000, '{"a": "\\q ' * 3000 + "z" * 500_000,
+                 '{"a" 1} ' * (review._MAX_FRAGMENTS + 1)):
+        assert "opening braces that start no JSON object" in review.read_reply(text + NO_FINDING)[1]
+    # Below the bound, quoted code is not in the way of findings; an "ok" after it is not read.
+    code = '{"a" 1} d = {"k": [1, 2]} f"{x}" ' * 500
+    assert review.parse(code + FINDING)["findings"][0]["title"] == "exponent sign"
+    assert "a brace outside its ok block" in review.read_reply(code + NO_FINDING)[1]
     assert time.time() - t0 < 20
 
 
@@ -931,9 +937,168 @@ def test_malformed_entries_are_recorded_with_the_findings_that_are_kept(tmp_path
     assert [f["title"] for f in rec["findings_sent"]] == ["exponent sign"] and out["review_inserted"]
 
 
+# ── "ok" does not depend on how a finding is written ─────────────────────
+
+
+F1 = {"title": "Inverted ratio", "evidence": "calc.py:12 `r = a / b`; task: 'r is b over a'",
+      "action": "swap and rerun"}
+F2 = {"title": "Sum over half the range", "evidence": "sum.py:40 `for i in range(n//2)`",
+      "action": "sum over the full range"}
+OK_BLOCK = '{"verdict": "ok", "findings": []}'
+BLOCK = {"verdict": "findings", "findings": [F1]}
+J1 = json.dumps(F1)
+
+
+def _keys_as(fmt):
+    text = json.dumps(BLOCK)
+    for k in BLOCK:
+        text = text.replace(f'"{k}":', fmt.format(k=k))
+    return text
+
+
+# A findings block written so that its keys are not `"verdict":` and `"findings":`.
+OTHER_SPELLINGS = {
+    "capitalised keys": json.dumps({"Verdict": "findings", "Findings": [F1]}),
+    "upper-case keys": json.dumps({"VERDICT": "findings", "FINDINGS": [F1]}),
+    "keys with a space": json.dumps({"verdict ": "findings", "findings ": [F1]}),
+    "typographic quotes": json.dumps(BLOCK).replace('"', "\u201c"),
+    "keys without quotes": '{verdict: "findings", findings: [' + J1 + "]}",
+    "escaped quotes": json.dumps(json.dumps(BLOCK))[1:-1],
+    "a JSON string of the block": json.dumps(json.dumps(BLOCK)),
+    "single quotes": repr(BLOCK),
+    "a key at the edge of a fragment": '{"result": "findings": [' + J1 + "]}",
+    "a doubled quote before the key": '{""verdict": "findings"}',
+    "keys in backticks": _keys_as("`{k}`:"),
+    "keys in bold": _keys_as("**{k}**:"),
+    "an equals sign": _keys_as('"{k}" ='),
+    "a fullwidth colon": _keys_as('"{k}"\uff1a'),
+    "character entities": json.dumps(BLOCK).replace('"', "&quot;"),
+    "other key names": json.dumps({"verdicts": "findings", "finding": [F1]}),
+    "lines of key and value": "verdict: findings\nfindings:\n  - title: Inverted ratio\n    evidence: calc.py:12",
+    "tags": "<verdict>findings</verdict><findings><finding><title>Inverted ratio</title></finding></findings>",
+    "a table": "| verdict | findings |\n| title | Inverted ratio |",
+    "a block that was cut": json.dumps(BLOCK)[:70],
+    "a cut block without quotes": '{verdict: "findings", findings: [{title: "Inverted ratio", evidence: "calc.py:1',
+    "the end of a block": '"title": "Inverted ratio"}]}',
+}
+# What a reply may hold besides its ok block, in JSON that is no findings block.
+OTHER_OBJECTS = {
+    "bare finding objects": J1 + "\n" + json.dumps(F2),
+    "a list of finding objects": json.dumps([F1, F2]),
+    "findings under another key": json.dumps({"issues": [F1]}),
+    "the earlier findings with their status": json.dumps({"previous": [dict(F1, status="not fixed")]}),
+    "a findings block in a string": json.dumps({"draft": json.dumps(BLOCK)}),
+    "a findings block in another object": json.dumps({"answer": BLOCK}),
+    "an analysis as an object": json.dumps({"analysis": "all definitions match"}),
+    "an empty object": "d = {}",
+}
+
+
+@pytest.mark.parametrize("case", sorted(OTHER_SPELLINGS) + sorted(OTHER_OBJECTS))
+@pytest.mark.parametrize("ok", [OK_BLOCK, "```json\n" + OK_BLOCK + "\n```"], ids=["bare", "fenced"])
+@pytest.mark.parametrize("between", ["\n", "\n\nOn reflection the final answer is:\n\n"], ids=["newline", "prose"])
+def test_an_ok_block_after_findings_written_any_other_way_is_not_ok(case, ok, between):
+    first = {**OTHER_SPELLINGS, **OTHER_OBJECTS}[case]
+    parsed, why = review.read_reply(first + between + ok)
+    assert parsed is None and why, case
+    assert (review.parse(first) or {}).get("verdict") != "ok"               # nor is it ok alone
+    assert (review.parse(ok + between + first) or {}).get("verdict") != "ok"    # nor after the ok block
+
+
+def test_a_findings_block_is_read_whatever_the_case_of_its_keys():
+    entry = {"Title": "Inverted ratio", "EVIDENCE": "calc.py:12", "Action": "swap and rerun", "Line": 12}
+    for block in ({"Verdict": "findings", "Findings": [F1]}, {"VERDICT": "FINDINGS", "FINDINGS": [F1]},
+                  {"findings ": [F1]}):
+        assert review.parse(json.dumps(block)) == {"verdict": "findings", "findings": [F1], "malformed_entries": 0}
+    assert review.parse(json.dumps({"Verdict": "findings", "Findings": [entry]}))["findings"] == [
+        {"title": "Inverted ratio", "evidence": "calc.py:12", "action": "swap and rerun", "Line": 12}]
+    # A quoted key in any case outside a block is a block that was not read.
+    assert "outside every JSON object" in review.read_reply('I set "Verdict": "findings".\n' + json.dumps(BLOCK))[1]
+
+
+def test_a_key_written_twice_never_hides_a_finding():
+    def reads(text):
+        parsed, why = review.read_reply(text)
+        return (parsed["verdict"], parsed["findings"]) if parsed else why
+    # The findings of every list are read, wherever the empty one stands and whatever the block calls itself.
+    assert reads('{"verdict": "ok", "findings": [%s], "findings": []}' % J1) == ("findings", [F1])
+    assert reads('{"verdict": "ok", "findings": [], "findings": [%s]}' % J1) == ("findings", [F1])
+    assert reads('{"verdict": "ok", "findings": [], "Findings": [%s]}' % J1) == ("findings", [F1])
+    assert reads('{"verdict": "findings", "findings": [%s], "findings": [%s, %s]}' % (J1, J1, json.dumps(F2))) == (
+        "findings", [F1, F2])
+    # Two verdicts that differ are no verdict.
+    different = "its findings block states `verdict` more than once, with different values"
+    assert reads('{"verdict": "findings", "findings": [%s], "verdict": "ok", "findings": []}' % J1) == different
+    assert reads('{"verdict": "ok", "findings": [], "verdict": "findings", "findings": [%s]}' % J1) == different
+    assert reads('{"verdict": "findings", "verdict": "ok", "findings": []}') == different
+    assert reads('{"verdict": "findings", "Verdict": "findings", "findings": [%s]}' % J1) == ("findings", [F1])
+    # An ok block holds each of its two keys once.
+    twice = "its ok block holds a key more than once"
+    assert reads('{"verdict": "ok", "findings": [], "findings": []}') == twice
+    assert reads('{"verdict": "ok", "verdict": "ok", "findings": []}') == twice
+    assert reads('{"verdict": "ok", "findings": [], "findings": null}') == twice
+
+
+@pytest.mark.parametrize("extra", [
+    {"issues": [F1]}, {"checks": [{"title": "recompute r", "evidence": "calc.py:12"}]}, {"draft": BLOCK},
+    {"notes": "the ratio at calc.py:12 is inverted; table.csv is wrong"}, {"note": json.dumps(BLOCK)},
+    {"open_findings": 2}, {"passed": False}, {"confidence": 0.95, "summary": "all seven checks pass"}, {"notes": ""}],
+    ids=["issues", "checks", "draft", "notes", "escaped_block", "count", "flag", "harmless", "empty"])
+def test_an_ok_block_holds_no_key_besides_its_two(extra):
+    block = json.dumps({"verdict": "ok", "findings": [], **extra})
+    assert review.read_reply(block) == (None, "its ok block holds a key besides `verdict` and `findings`")
+    assert review.parse("analysis\n```json\n" + block + "\n```") is None
+    # The same key beside a finding changes nothing.
+    assert review.parse(json.dumps({**BLOCK, **extra}))["findings"] == [F1]
+
+
+def test_an_ok_block_in_a_list_or_after_a_stated_verdict_of_findings_is_not_ok():
+    assert review.read_reply("[" + OK_BLOCK + "]")[1] == "its ok block stands in a list"
+    assert review.read_reply("```json\n[\n" + OK_BLOCK)[1] == "its ok block stands in a list"
+    assert review.parse("[" + json.dumps(BLOCK) + "]")["findings"] == [F1]
+    stated = "it states the verdict findings before its ok block"
+    for before in ("Verdict: findings", "**Verdict** = `findings`", "verdict \u2192 FINDINGS"):
+        assert review.read_reply(before + "\n" + OK_BLOCK)[1] == stated, before
+    for before in ("Verdict: ok, no findings.", "The verdict is ok; the findings list is empty.", "Findings: none."):
+        assert review.parse(before + "\n" + OK_BLOCK) == OK, before
+
+
+def test_backslashes_that_are_not_json_escapes_stay_as_written():
+    def evidence(written):
+        reply = '```json\n{"verdict": "findings", "findings": [{"title": "t", "evidence": "%s"}]}\n```' % written
+        return review.parse(reply)["findings"][0]["evidence"]
+    # A formula, a path and a pattern whose backslashes were not doubled: read, and unaltered.
+    for written in (r"task: $\Omega x^2$; line 4 uses \sigma_k", r"C:\data\x", r"re.sub('\d+\.\s*', s)",
+                    r"$\rho \theta \nu$", r"\frac{a}{b} \beta", r"\Omega\\ \alpha", r"line 1\nline 2 uses \alpha",
+                    r"\u00e9 and \up", r"\alpha before a string that ends with a backslash \\"):
+        assert evidence(written) == written, written
+    assert evidence(r"a \"quoted\" name and \alpha") == r'a "quoted" name and \alpha'
+    # A block whose backslashes are all JSON escapes is read as JSON.
+    assert evidence(r"line 1\nline 2\tx \\alpha \"q\" \u00e9 a\r\n") == 'line 1\nline 2\tx \\alpha "q" \u00e9 a\r\n'
+    # Read that way a block is still a findings block, so it disagrees with an ok block after it.
+    block = '{"verdict": "findings", "findings": [{"title": "t", "evidence": "C:\\data\\x"}]}'
+    assert review.parse(block)["verdict"] == "findings"
+    assert "disagree" in review.read_reply(block + "\n" + OK_BLOCK)[1]
+    # A string that does not end, or a block that is wrong in another way too, is no block.
+    assert review.parse('{"verdict": "findings", "findings": [{"title": "t", "evidence": "\\alpha') is None
+    assert review.parse('{"verdict": "findings", "findings": [{"title": "t", "evidence": "\\alpha"},]}') is None
+    assert review.parse('{"verdict": "findings", "findings": [{"title": "t", "evidence": "\\') is None
+
+
+def test_findings_in_another_spelling_before_an_ok_block_fail_the_attempt(tmp_path, monkeypatch):
+    first = OTHER_SPELLINGS["typographic quotes"] + "\n\n```json\n" + OK_BLOCK + "\n```"
+    rev, out, rec = _review_node(tmp_path, monkeypatch, _reply(first), _reply(FINDING))
+    one = rec["reviews"][0]
+    assert [(a["kind"], a.get("failure")) for a in one["attempt_records"]] == [
+        ("configured", "no_findings_block"), ("thinking_off", None)]
+    assert "a brace outside its ok block" in one["attempt_records"][0]["detail"]
+    assert one["attempt_records"][0]["detail"] in " ".join(rev.prompts[1].split())
+    assert rec["verdict"] == "findings" and out["review_inserted"]
+
+
 def test_the_review_prompt_asks_for_the_block_last():
     from cmbagent_lg.workflow.router import WORKFLOW_YAML
-    assert "The block ends the reply" in WORKFLOW_YAML["review"]
+    assert "The block ends the reply" in WORKFLOW_YAML["review"] and "no braces before it" in WORKFLOW_YAML["review"]
     assert review.parse(WORKFLOW_YAML["review_retry"].format(why="x")) is None   # the note alone is not a verdict
 
 
