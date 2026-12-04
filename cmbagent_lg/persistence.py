@@ -75,12 +75,15 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          the reason. Additive — never changes `status`,
       "review_partial_steps":            present ONLY when it is not empty: the steps
                         [<int>, ...]     whose independent review answered "ok" without
-                                         having seen everything: lines of the code were
-                                         left out of its prompt, or the reviewer named
-                                         parts it needed and was not shown. The step
-                                         outcome carries `review_partial`,
-                                         `review_partial_code`, `review_omitted_code`,
-                                         `review_not_seen` and `review_partial_note`.
+                                         having seen everything: source files or part of
+                                         the task text were left out of its prompt, or
+                                         the reviewer named parts it needed and was not
+                                         shown. The step outcome carries
+                                         `review_partial`, `review_partial_code`,
+                                         `review_omitted_code`, `review_task_cut`,
+                                         `review_not_seen`, `review_partial_note` and,
+                                         when texts under `not_seen` read like findings,
+                                         `review_finding_candidates`.
                                          Additive — never changes `status`,
       "updated_at":       <ISO-8601 UTC timestamp>
     }

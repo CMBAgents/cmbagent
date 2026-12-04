@@ -186,7 +186,7 @@ def test_review_prompt_holds_task_code_transcript_outputs_and_deliverables(tmp_p
     assert "Compute the quantity Q" in text and "Report q in q.json." in text
     assert "1| x = 2" in text and "old" not in text.split("##### CODE")[1].split("#####")[0]
     assert "python codebase/step_1.py" in text and "I will compute q." in text
-    assert "data/metrics.json" in text and "=== q.json ===" in text and "x squared" in text
+    assert "=== q.json (the same content: data/metrics.json) ===" in text and "x squared" in text
     assert "At most 6 findings" in " ".join(text.split())
 
 
@@ -1586,7 +1586,7 @@ def _evidence_dir(tmp_path, script=None):
               "output": "a line of output\n" * 150} for i in range(40)]
     (wd / "logs" / "step_1_loop_attempt_1.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
     (wd / "logs" / "step_1_loop_attempt_1_report.md").write_text("ACCOUNT: q computed as the sum. " * 100)
-    (wd / "task_given.md").write_text("# The task as given\n\n" + LONG_TASK + "\n")
+    (wd / "task_given.md").write_text(LONG_TASK + "\n")
     (wd / "answer.schema.json").write_text(json.dumps(json.loads(FORM), indent=4))     # another indentation
     (wd / "answer.json").write_text(json.dumps({f"value_{i}": i * 1.5 for i in range(60)}, indent=1))
     return wd
@@ -1608,13 +1608,18 @@ def test_at_the_small_budget_the_whole_script_is_shown_and_the_task_copies_are_n
     assert all(f"{i + 1:>3}| {line}" in code for i, line in enumerate(script.splitlines()))
     assert shown["code_whole"] and shown["omitted_code"] == [] and "whole_code_needs_chars" not in shown
     assert "CODE: whole. Every line of the 1 script(s) is shown." in text
-    # The caller's copies of the task and of its form are not delivered files; the answer is.
-    assert "=== task_given.md ===" not in text and "=== answer.schema.json ===" not in text
-    assert "=== answer.json ===" in text and '"value_59": 88.5' in text
-    assert sorted(shown["not_delivered"]["task_copies"]) == ["answer.schema.json", "task_given.md"]
-    assert shown["not_delivered"]["inputs"] == [] and shown["not_delivered"]["excluded"] == []
-    assert "their content is the task text shown under TASK" in text
-    assert [f["path"] for f in b["delivered"]] == ["answer.json"]
+    # The caller's copies of the task and of its form are not shown a second time: each is listed with a note that
+    # says its content stands in the task text. The answer is shown.
+    delivered = text.split("##### DELIVERED FILES #####")[1]
+    assert "=== answer.json ===" in delivered and '"value_59": 88.5' in delivered
+    assert "=== task_given.md ===\n[This file is the task text shown under TASK" in delivered
+    assert "=== answer.schema.json ===\n[All of this file (" in delivered and "adds nothing to it" in delivered
+    assert text.count("Reference passage 7. ") == 1 and text.count('"value_59": {') == 1
+    assert sorted(shown["task_copies"]) == ["answer.schema.json", "task_given.md"] and shown["repeats_task"] == []
+    assert shown["not_delivered"] == {"inputs": [], "excluded": []}
+    assert "- Files that add nothing to the task text shown under TASK, each listed with a note" in text
+    assert [f["path"] for f in b["delivered"]][0] == "answer.json"
+    assert sorted(f["path"] for f in b["delivered"][1:]) == ["answer.schema.json", "task_given.md"]
     # The task is whole; the transcript gave up the space, and the prompt says so; the account and the end of the
     # final run's output are kept.
     assert LONG_TASK in text and "- TASK: whole." in text and "- TRANSCRIPT: cut." in text
@@ -1622,25 +1627,31 @@ def test_at_the_small_budget_the_whole_script_is_shown_and_the_task_copies_are_n
     # The record has the budget and the size of every part, shown and omitted.
     assert shown["budget_chars"] == 100_000 and shown["chars"] == len(text) <= 100_000
     parts = shown["parts"]
-    assert set(parts) == {"instructions", "task", "code", "other_scripts", "transcript", "run_logs", "outputs",
+    assert set(parts) == {"instructions", "task", "code", "earlier_versions", "transcript", "run_logs", "outputs",
                           "reports", "delivered", "inputs"}
     assert all(isinstance(p["shown"], int) and isinstance(p["omitted"], int) for p in parts.values())
     assert parts["task"] == {"shown": len(LONG_TASK), "omitted": 0, "chars": len(LONG_TASK)}
     assert parts["code"]["omitted"] == 0 and parts["code"]["files"][0]["lines"] == 400
     assert parts["transcript"]["omitted"] > 50_000 and parts["transcript"]["cut"] is True
-    assert parts["delivered"]["files"] == [{"path": "answer.json", "chars": parts["delivered"]["shown"],
-                                            "shown": parts["delivered"]["shown"]}]
+    answer = len((wd / "answer.json").read_text())
+    assert parts["delivered"]["files"][0] == {"path": "answer.json", "chars": answer, "shown": answer}
+    assert parts["delivered"]["omitted"] == 0 and len(parts["delivered"]["files"]) == 3
+    assert shown["task_cut"] is False and shown["task_omitted_chars"] == 0
     # Through the node: a full review, and the round's record holds the same sizes.
     rev = _Scripted(_reply(NO_FINDING))
     _models(monkeypatch, rev=rev)
     out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
         review_model="rev", engineer_model="rev")))
-    assert out == {"review_rounds_done": 2} and KEY_LINE in rev.prompts[0] and len(rev.prompts[0]) <= 100_000
+    assert out == {"review_rounds_done": 2} and KEY_LINE in rev.prompts[0]
+    assert len(rev.prompts[0]) <= 100_000 - review.RETRY_ROOM
     rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
     assert rec["verdict"] == "ok" and rec["review_partial"] is False and rec["partial_code"] is False
-    assert rec["omitted_code"] == [] and rec["not_seen"] == [] and list(rec["delivered"]) == ["answer.json"]
+    assert rec["omitted_code"] == [] and rec["not_seen"] == [] and rec["task_cut"] is False
+    assert list(rec["delivered"])[0] == "answer.json" and len(rec["delivered"]) == 3
+    assert rec["delivered"]["task_given.md"].startswith("[This file is the task text shown under TASK")
     one = rec["reviews"][0]
     assert one["partial_code"] is False and one["partial"] is False and "not_seen" not in one
+    assert one["task_cut"] is False and one["prompt"]["reserved_chars"] == review.RETRY_ROOM
     assert one["prompt"]["budget"] == "small" and one["prompt"]["budget_chars"] == 100_000
     assert one["prompt"]["context_tokens"] == 65536 and one["prompt"]["parts"]["code"]["omitted"] == 0
     assert one["prompt"]["chars"] == one["prompt_chars"]
@@ -1652,7 +1663,7 @@ def test_the_order_in_which_the_parts_give_up_space(tmp_path):
     whole = review.build(b, 400_000)[1]["parts"]
     assert all(whole[name]["omitted"] == 0 for name in ("task", "code", "delivered", "reports", "transcript"))
     sizes = {}
-    for budget in (240_000, 100_000, 60_000, 30_000, 20_000):
+    for budget in (240_000, 100_000, 60_000, 30_000, 22_000):
         text, shown = review.build(b, budget)
         assert len(text) <= budget and shown["code_whole"], budget
         sizes[budget] = {name: p["omitted"] for name, p in shown["parts"].items()}
@@ -1677,8 +1688,9 @@ def test_a_script_larger_than_the_budget_is_cut_where_a_function_begins_and_an_o
     wd = _evidence_dir(tmp_path, script)
     c = _long_ctx(review_model="rev", engineer_model="rev", review_prompt_chars_small=20_000)
     b = review.collect(wd, c)
-    text, shown = review.build(b, 20_000)
-    assert len(text) <= 20_000 and shown["code_whole"] is False and KEY_LINE not in text
+    text, shown = review.build(b, 20_000, reserve=review.RETRY_ROOM)       # as the node builds it
+    assert len(text) <= 20_000 - review.RETRY_ROOM and shown["code_whole"] is False and KEY_LINE not in text
+    assert review.build(b, shown["whole_code_needs_chars"], reserve=review.RETRY_ROOM)[1]["code_whole"] is True
     (first, last), = shown["omitted_code"][0]["lines"]
     assert shown["omitted_code"] == [{"path": "codebase/step_1.py", "lines": [[first, last]], "of_lines": 3604}]
     assert first < 1809 < last and shown["whole_code_needs_chars"] > len(script)
@@ -1767,36 +1779,51 @@ def test_the_fallback_models_larger_budget_is_named_and_used(tmp_path, registry,
     rec = review.review_once(_evidence_dir(tmp_path / "two", script), c)
     assert rec["verdict"] == "ok" and rec["verdict_model"] == "fb-large" and rec["attempts"] == 3
     assert rec["partial_code"] is False and rec["partial"] is False and "omitted_code" not in rec
-    assert rec["prompt"]["code_whole"] is False and rec["prompt"]["budget_chars"] == 20_000
+    # The review's record describes the prompt of the attempt that gave the verdict, and each attempt its own.
+    assert rec["prompt"]["budget"] == "large" and rec["prompt"]["code_whole"] is True
+    assert rec["prompt_chars"] == len(calls[2]["prompt"]) <= 240_000 and KEY_LINE in calls[2]["prompt"]
     fb = rec["attempt_records"][2]
-    assert fb["prompt"]["budget"] == "large" and fb["prompt"]["code_whole"] is True
-    assert fb["prompt_chars"] == len(calls[2]["prompt"]) <= 240_000 and KEY_LINE in calls[2]["prompt"]
-    assert "prompt" not in rec["attempt_records"][0] and KEY_LINE not in calls[0]["prompt"]
+    assert fb["prompt"] == rec["prompt"] and fb["prompt_chars"] == rec["prompt_chars"]
+    for i in (0, 1):
+        first = rec["attempt_records"][i]
+        assert first["prompt"]["budget_chars"] == 20_000 and first["prompt"]["code_whole"] is False
+        assert first["prompt_chars"] == len(calls[0]["prompt"]) and KEY_LINE not in calls[i]["prompt"]
+    assert len(calls[1]["prompt"]) <= 20_000                   # the second attempt's note fits in the budget
 
 
-def test_scripts_a_step_uses_are_code_and_scripts_no_step_ran_give_way(tmp_path):
+def test_every_source_file_is_code_and_a_use_that_is_found_only_moves_it_forward(tmp_path):
     wd = _run_dir(tmp_path)
     (wd / "codebase" / "step_1.py").write_text("from tools import square\nimport json\nprint(square(2))\n")
     (wd / "codebase" / "tools.py").write_text("from deeper import power\n\ndef square(x):\n    return power(x, 2)\n")
     (wd / "codebase" / "deeper.py").write_text("def power(x, p):\n    return x ** p\n")
     (wd / "codebase" / "step_2.py").write_text("import subprocess\nsubprocess.run(['python', 'codebase/called.py'])\n")
     (wd / "codebase" / "called.py").write_text("print('called by a step')\n")
-    (wd / "codebase" / "scratch.py").write_text("# an exploration no step ran\n" + "value = 1\n" * 3000)
+    (wd / "codebase" / "unnamed.py").write_text("# a file no import names\n" + "value = 1\n" * 3000)
     (wd / "copy_of_step_1.py").write_text((wd / "codebase" / "step_1.py").read_text())
     b = review.collect(wd, ctx())
     assert [c["path"] for c in b["code"]][:2] == ["codebase/step_1.py", "codebase/step_2.py"]
-    assert [c["role"] for c in b["code"]] == ["step", "step", "used", "used", "used", "other"]
+    assert [c["role"] for c in b["code"]] == ["step", "step", "used", "used", "used", "code"]
     roles = {c["path"]: c["role"] for c in b["code"]}
     assert roles == {"codebase/step_1.py": "step", "codebase/step_2.py": "step", "codebase/tools.py": "used",
-                     "codebase/deeper.py": "used", "codebase/called.py": "used", "codebase/scratch.py": "other"}
+                     "codebase/deeper.py": "used", "codebase/called.py": "used", "codebase/unnamed.py": "code"}
+    # A second file with the same content is shown once, and the title names it.
+    assert b["code"][0]["also"] == ["copy_of_step_1.py"]
     text, shown = review.build(b, 100_000)
-    assert "scripts in the run directory that no step ran, shown whole" in text and shown["code_whole"]
-    assert len(shown["parts"]["code"]["files"]) == 5 and shown["parts"]["other_scripts"]["omitted"] == 0
-    # Short of room, the script no step ran is left out whole and named; the steps' code stays whole.
-    text, shown = review.build(b, 20_000)
-    assert shown["code_whole"] and "return x ** p" in text and "called by a step" in text
-    assert "an exploration no step ran" not in text and shown["parts"]["other_scripts"]["shown"] == 0
-    assert "Scripts that no step ran, not shown: codebase/scratch.py." in text
+    assert "=== codebase/step_1.py (the same content: copy_of_step_1.py) ===" in text
+    assert shown["code_whole"] and "# a file no import names" in text and "3001| value = 1" in text
+    assert len(shown["parts"]["code"]["files"]) == 6 and shown["parts"]["code"]["omitted"] == 0
+    assert "CODE: whole. Every line of the 6 script(s) is shown." in text
+    # Short of room, the file no import names is the first code to be cut. It is still code: the prompt and the
+    # record say which of its lines are missing, and the code is not whole.
+    text, shown = review.build(b, 22_000)
+    assert "return x ** p" in text and "called by a step" in text and len(text) <= 22_000
+    assert shown["code_whole"] is False and [o["path"] for o in shown["omitted_code"]] == ["codebase/unnamed.py"]
+    (first, last), = shown["omitted_code"][0]["lines"]
+    assert shown["omitted_code"][0]["of_lines"] == 3001 and 1 <= first < last <= 3001
+    code = text.split("##### CODE")[1].split("##### TRANSCRIPT")[0]
+    assert all((f"{i:>4}| value = 1" in code) != (first <= i <= last) for i in range(2, 3002))
+    assert f"- CODE: NOT WHOLE. Not shown: codebase/unnamed.py lines {first}-{last} of 3001." in text
+    assert review.build(b, shown["whole_code_needs_chars"])[1]["code_whole"] is True
     # Without any step script every script is code to review.
     for p in (wd / "codebase").glob("step_*.py"):
         p.unlink()
@@ -1817,7 +1844,7 @@ def test_review_exclude_files_and_the_checks_of_the_settings(tmp_path, monkeypat
     for hidden in ("Notes the caller left", '{"q": null}', "put here by the caller"):
         assert hidden not in text
     assert "- Left out by the caller's setting, not shown: " in text and "notes_from_the_caller.md" in text
-    assert "=== q.json ===" in text and "=== data/metrics.json ===" in text
+    assert "=== q.json (the same content: data/metrics.json) ===" in text
     # Without the setting the same files are shown, as before.
     plain = review.build(review.collect(wd, ctx()))[0]
     assert "Notes the caller left" in plain and '{"q": null}' in plain and "put here by the caller" in plain
@@ -1866,7 +1893,8 @@ def test_a_file_that_was_there_before_the_first_step_is_an_input_not_a_deliverab
     b = review.collect(wd, ctx())
     text, shown = review.build(b)
     delivered = text.split("##### DELIVERED FILES #####")[1].split("#####")[0]
-    assert "=== q.json ===" in delivered and "form.json" not in delivered and "table.csv" not in delivered
+    assert "=== q.json (the same content: data/metrics.json) ===" in delivered
+    assert "form.json" not in delivered and "table.csv" not in delivered
     inputs = text.split("##### INPUT FILES (in the run directory before the work began; not deliverables) #####")[1]
     assert "=== form.json ===" in inputs and "=== data/table.csv ===" in inputs
     assert shown["not_delivered"]["inputs"] == ["form.json", "data/table.csv"]
@@ -1888,29 +1916,44 @@ def test_the_inputs_are_the_first_to_give_up_space(tmp_path):
     review.record_files_before(wd)
     (wd / "answer.json").write_text('{"q": 4}')
     b = review.collect(wd, _long_ctx())
-    assert [f["path"] for f in b["inputs"]] == ["form.json"]
+    # The caller's copies of the task were there too: inputs, each a note in the place of its content.
+    assert sorted(f["path"] for f in b["inputs"]) == ["answer.schema.json", "form.json", "task_given.md"]
     assert sorted(b["task_copies"]) == ["answer.schema.json", "task_given.md"]
+    assert [f["path"] for f in b["delivered"]] == ["answer.json"]
     roomy, tight = review.build(b, 400_000), review.build(b, 100_000)
     assert "=== form.json ===" in roomy[0] and roomy[1]["parts"]["inputs"]["omitted"] == 0
+    assert roomy[0].count("Reference passage 7. ") == 1
     assert "=== form.json ===" not in tight[0] and tight[1]["parts"]["inputs"]["shown"] == 0
     assert "INPUT FILES (in the run directory before the work began and unchanged since; not deliverables): " \
-           "Not shown: form.json." in tight[0]
+           "Not shown: " in tight[0]
     assert tight[1]["code_whole"] and tight[1]["parts"]["task"]["omitted"] == 0
 
 
 def test_what_counts_as_a_copy_of_the_task_text():
     task = "Compute Q.\n\n" + "A definition of the quantities of the task, clause by clause. " * 10
     norm = review._norm(task)
-    assert review.in_task_text(task, norm, norm)                                  # the task itself
-    assert review.in_task_text("# Task\n\n" + task.replace(". ", ".\n"), norm, norm)  # under a title, wrapped anew
-    assert review.in_task_text(task[40:400], norm, norm)                          # a long passage of it
-    assert not review.in_task_text("Compute Q.", norm, norm)                      # a few words of it
-    assert not review.in_task_text(task + "\nQ = 4.25, computed in step 1.\n" * 4, norm, norm)   # with results
-    assert not review.in_task_text('{"q": 4}', norm, norm) and not review.in_task_text("", norm, norm)
+    assert review.in_task_text(task, norm)                                        # the task itself
+    assert review.in_task_text(task.replace(". ", ".\n"), norm)                   # wrapped anew
+    assert review.in_task_text(task[40:400], norm)                                # a long passage of it
+    assert not review.in_task_text("Compute Q.", norm)                            # a few words of it
+    # A file that holds anything besides the task is not a copy, however little it adds: a title, a value, a line.
+    assert not review.in_task_text("# Task\n\n" + task, norm)
+    assert not review.in_task_text(task + "\nQ = 4.25\n", norm)
+    assert not review.in_task_text(task + "\nQ = 4.25, computed in step 1.\n" * 4, norm)
+    assert not review.in_task_text('{"q": 4}', norm) and not review.in_task_text("", norm)
     # A delivered file made of the task's own lines in another order is not a copy: the choice is the result.
     lines = [f"candidate {i}: the option described in clause {i} of the task" for i in range(12)]
-    listed = review._norm("\n".join(lines))
-    assert not review.in_task_text("\n".join(lines[::3] * 3), listed, listed)
+    assert not review.in_task_text("\n".join(lines[::3] * 3), review._norm("\n".join(lines)))
+    # How each is shown: a copy as a note, a file that repeats the task as what it adds, any other file as it is.
+    kind, shown = review.as_shown(task, norm, norm)
+    assert kind == "copy" and shown.startswith("[This file is the task text shown under TASK") and "clause" not in shown
+    kind, shown = review.as_shown(task[40:400], norm, norm)
+    assert kind == "copy" and "identical to a passage of the task" in shown and shown.endswith("\n" + task[40:400])
+    kind, shown = review.as_shown("# Task\n\n" + task.replace(". ", ".\n") + "\nQ = 4.25\n", norm, norm)
+    assert kind == "adds" and shown.startswith("# Task\n[... here the file repeats the task text shown under TASK (")
+    assert shown.endswith("...]\nQ = 4.25\n") and "clause by clause" not in shown
+    assert review.as_shown('{"q": 4}', norm, norm) == ("", '{"q": 4}')
+    assert review.as_shown("Compute Q. And more.", norm, norm) == ("", "Compute Q. And more.")
 
 
 def test_the_record_before_the_first_step_is_written_only_when_a_review_is_on(tmp_path, monkeypatch):
@@ -2024,14 +2067,29 @@ def test_an_ok_that_names_parts_it_was_not_shown_is_recorded_as_partial(tmp_path
     assert status["review_partial_steps"] == [1]
 
 
-def test_one_full_review_among_the_samples_makes_the_round_full(tmp_path, monkeypatch):
+def test_a_review_that_names_a_part_makes_the_round_partial_whatever_the_other_samples_say(tmp_path, monkeypatch):
     replies = iter([{"verdict": "ok", "findings": [], "partial_code": False, "partial": True, "not_seen": SEEN},
                     {"verdict": "ok", "findings": [], "partial_code": False, "partial": False}])
     monkeypatch.setattr(review, "review_once", lambda *a, **k: next(replies))
-    out = review.independent_review(_state(_run_dir(tmp_path), [ENG]), SimpleNamespace(context=ctx(review_samples=2)))
+    wd = _run_dir(tmp_path / "named")
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=ctx(review_samples=2)))
+    assert out["review_rounds_done"] == 2 and out["review_partial"] is True
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["review_partial"] is True and rec["not_seen"] == SEEN and rec["partial_code"] is False
+    assert rec["review_partial_note"] == "the reviewer named 2 part(s) it needed and was not shown"
+    # One review that was shown all of the code and all of the task, among samples that were not, is a full review
+    # of the round when no sample named a part.
+    cut = {"verdict": "ok", "findings": [], "partial": True, "partial_code": True, "task_cut": True,
+           "omitted_code": [{"path": "codebase/step_1.py", "lines": [[3, 9]], "of_lines": 12}],
+           "task_omitted_chars": 10, "task_chars": 100}
+    replies = iter([cut, {"verdict": "ok", "findings": [], "partial_code": False, "task_cut": False,
+                          "partial": False}])
+    wd = _run_dir(tmp_path / "full")
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=ctx(review_samples=2)))
     assert out == {"review_rounds_done": 2}
-    rec = json.loads((tmp_path / "logs" / "review_round_1.json").read_text())
-    assert rec["review_partial"] is False and rec["not_seen"] == SEEN and rec["review_partial_note"] == ""
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["review_partial"] is False and rec["partial_code"] is False and rec["task_cut"] is False
+    assert rec["review_partial_note"] == "" and rec["omitted_code"] == []
 
 
 def test_the_review_instructions_say_what_is_shown_and_ask_for_what_was_not_seen(tmp_path):
@@ -2047,3 +2105,553 @@ def test_the_review_instructions_say_what_is_shown_and_ask_for_what_was_not_seen
     assert text.index("##### WHAT THIS PROMPT SHOWS #####") < text.index("##### TASK #####") < text.index(
         "##### CODE (line numbers added) #####")
     assert text.count("##### WHAT THIS PROMPT SHOWS #####") == 1
+
+
+# ── code whole means every source file, in full ───────────────────────────
+
+
+def _reached(tmp_path, how):
+    """The run directory of `_evidence_dir` with the computation (400 lines, the key line at 234) in a file that the
+    step's script reaches in the way `how` names. Returns (run directory, path of that file)."""
+    wd = _evidence_dir(tmp_path, script="placeholder\n")
+    code = wd / "codebase"
+    if how == "package":                    # the package's __init__ imports the module
+        (code / "mypkg").mkdir()
+        (code / "mypkg" / "__init__.py").write_text("from .core import part_0\n")
+        where, step = code / "mypkg" / "core.py", "from mypkg import part_0\nprint(part_0([1.0]))\n"
+    elif how == "built_name":               # the module's name is put together when the script runs
+        where = code / "helpers_core.py"
+        step = "import importlib\nname = 'helpers' + '_core'\nprint(importlib.import_module(name).part_0([1.0]))\n"
+    elif how == "shell_file":               # the step runs a shell file, which runs a script outside codebase/
+        (wd / "run_all.sh").write_text("python analysis/compute_q.py\n")
+        (wd / "analysis").mkdir()
+        where, step = wd / "analysis" / "compute_q.py", "import subprocess\nsubprocess.run(['bash', 'run_all.sh'])\n"
+    else:                                   # six directories below the run directory
+        (code / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
+        where, step = code / "a" / "b" / "c" / "d" / "e" / "core.py", "from a.b.c.d.e import core\nprint(core)\n"
+    where.write_text(_script(key_at=234))
+    (code / "step_1.py").write_text(step)
+    return wd, str(where.relative_to(wd))
+
+
+def _lines_missing(prompt, script, path):
+    """The 1-based numbers of the lines of `script` that the code section of `prompt` does not hold."""
+    code = prompt.split("##### CODE (line numbers added) #####")[1].split("##### TRANSCRIPT")[0]
+    section = code.split(f"=== {path}", 1)[1].split("\n=== ")[0] if f"=== {path}" in code else ""
+    lines = script.splitlines()
+    w = len(str(len(lines)))
+    return [i + 1 for i, line in enumerate(lines) if f"{i + 1:>{w}}| {line}" not in section]
+
+
+@pytest.mark.parametrize("how", ["package", "built_name", "shell_file", "six_directories_down"])
+def test_a_file_a_step_reaches_without_an_import_of_it_is_code_of_the_review(tmp_path, monkeypatch, how):
+    wd, where = _reached(tmp_path, how)
+    script = (wd / where).read_text()
+    b = review.collect(wd, _long_ctx())
+    roles = {c["path"]: c["role"] for c in b["code"]}
+    assert roles["codebase/step_1.py"] == "step" and roles[where] in ("used", "code") and "code_not_read" not in b
+    text, shown = review.build(b, 100_000)
+    assert "234| " + KEY_LINE in text and _lines_missing(text, script, where) == []
+    assert shown["code_whole"] is True and shown["omitted_code"] == []
+    # Through the node: every line was in the prompt, and the ok is the ok of a full review.
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev")))
+    assert out == {"review_rounds_done": 2} and "234| " + KEY_LINE in rev.prompts[0]
+    # In a budget that cannot hold the file, the lines that are missing are those the record lists, the code is
+    # not whole, and the ok is the ok of a partial review: never a full one on code that was not shown.
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev", review_prompt_chars_small=20_000)))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    missing = _lines_missing(rev.prompts[0], script, where)
+    assert missing and out["review_partial"] is True and rec["partial_code"] is True
+    (omitted,) = rec["omitted_code"]
+    assert omitted["path"] == where and omitted["of_lines"] == 400
+    assert missing == [i for a, z in omitted["lines"] for i in range(a, z + 1)]
+    assert rec["reviews"][0]["prompt"]["code_whole"] is False and f"{where} lines " in rec["review_partial_note"]
+    assert f"- CODE: NOT WHOLE. Not shown: {where} lines " in rev.prompts[0]
+    assert out["step_outcomes"][-1]["review_omitted_code"] == [omitted]
+
+
+def test_what_is_never_code_and_what_happens_above_the_number_of_files_a_review_reads(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    (wd / "codebase" / "lib").mkdir()
+    for i in range(8):
+        (wd / "codebase" / "lib" / f"module_{i}.py").write_text(f"value_{i} = {i}\n")
+    # Not code of the review: the loop's scratch directory, a copy of a script that failed, installed packages,
+    # the engine's own records.
+    (wd / "codebase" / "step_1_scratch").mkdir()
+    (wd / "codebase" / "step_1_scratch" / "probe.py").write_text("probe = 1\n")
+    (wd / "env" / "lib").mkdir(parents=True)
+    (wd / "env" / "pyvenv.cfg").write_text("home = /usr\n")
+    (wd / "env" / "lib" / "installed.py").write_text("installed = 1\n")
+    (wd / "logs" / "kept.py").write_text("record = 1\n")
+    # Code: a directory of the work's own whose name only ends like the loop's.
+    (wd / "codebase" / "own_scratch").mkdir()
+    (wd / "codebase" / "own_scratch" / "helper.py").write_text("helper = 1\n")
+    b = review.collect(wd, ctx())
+    assert sorted(c["path"] for c in b["code"]) == sorted(
+        [f"codebase/lib/module_{i}.py" for i in range(8)] + ["codebase/own_scratch/helper.py", "codebase/step_1.py"])
+    assert "code_not_read" not in b and "env/ (installed packages, not read)" in b["other"]
+    assert review.build(b)[1]["code_whole"] is True
+    # A source file that is a link, and a linked directory under codebase/, are code that was not read: links are
+    # not followed, and the code is then not whole. A linked directory elsewhere is named among the other files.
+    (wd / "elsewhere").mkdir()
+    (wd / "elsewhere" / "shared.txt").write_text("not code\n")
+    os.symlink(wd / "codebase" / "lib" / "module_0.py", wd / "codebase" / "linked.py")
+    os.symlink(wd / "elsewhere", wd / "codebase" / "linked_lib")
+    os.symlink(wd / "elsewhere", wd / "linked_data")
+    b = review.collect(wd, ctx())
+    assert b["code_not_read"] == {"files": 2, "paths": ["codebase/linked_lib/", "codebase/linked.py"],
+                                  "why": "a review does not follow symbolic links"}
+    assert "linked_data/ (a link to a directory, not read)" in b["other"] and len(b["code"]) == 10
+    text, shown = review.build(b)
+    assert shown["code_whole"] is False and "- CODE: NOT WHOLE. Not shown: 2 more source file(s) of the run " \
+        "directory were not read (a review does not follow symbolic links)." in text
+    for link in ("codebase/linked.py", "codebase/linked_lib", "linked_data"):
+        os.unlink(wd / link)
+    # More source files than a review reads: the step's script is read first, the files that were not read are
+    # counted and named, and the code is not whole whatever the budget.
+    monkeypatch.setattr(review, "_CODE_MAX_FILES", 4)
+    b = review.collect(wd, ctx())
+    assert len(b["code"]) == 4 and b["code"][0]["path"] == "codebase/step_1.py"
+    assert b["code_not_read"]["files"] == 6 and len(b["code_not_read"]["paths"]) == 6
+    assert b["code_not_read"]["why"] == "the run directory holds more than 4 source files"
+    assert all(path.startswith(("codebase/lib/module_", "codebase/own_")) for path in b["code_not_read"]["paths"])
+    text, shown = review.build(b, 400_000)
+    assert shown["code_whole"] is False and shown["code_not_read"]["files"] == 6
+    assert shown["omitted_code"] == [] and "whole_code_needs_chars" not in shown
+    assert "- CODE: NOT WHOLE. Not shown: 6 more source file(s) of the run directory were not read (the run " \
+           "directory holds more than 4 source files)." in text
+    code = text.split("##### CODE (line numbers added) #####\n")[1]
+    assert code.startswith("[NOT ALL OF THE CODE IS SHOWN.") and "6 more source file(s) of the run directory were " \
+        "not read (the run directory holds more than 4 source files): codebase/" in code
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=ctx(
+        review_model="rev", engineer_model="rev")))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert out["review_partial"] is True and rec["partial_code"] is True and rec["code_not_read"]["files"] == 6
+    assert "6 more source file(s) of the run directory were not read" in rec["review_partial_note"]
+    assert rec["reviews"][0]["whole_code"]["needs_chars"] is None
+    assert "read in part or not at all" in rec["reviews"][0]["whole_code"]["note"]
+
+
+def test_a_script_longer_than_the_read_limit_is_recorded_as_read_in_part(tmp_path, monkeypatch):
+    script = _script(n_functions=3000, key_at=22509)
+    size, n = len(script.encode()), len(script.splitlines())
+    assert size > review._CODE_READ_BYTES and n == 27004
+    wd = _evidence_dir(tmp_path, script)
+    b = review.collect(wd, _long_ctx())
+    (c,) = b["code"]
+    read = len(c["text"].splitlines())
+    # The sizes are those of the file: its bytes, its lines, the bytes that were read, the lines that were not.
+    assert c["bytes"] == size and c["lines"] == n and c["read_bytes"] == len(c["text"]) <= review._CODE_READ_BYTES
+    assert c["text"] == script[:c["read_bytes"]] and c["text"].endswith("\n") and c["unread"] == [read + 1, n]
+    assert read < 22509
+    for budget in (100_000, 240_000, 1_500_000):
+        text, shown = review.build(b, budget)
+        assert len(text) <= budget and shown["code_whole"] is False and KEY_LINE not in text
+        assert "whole_code_needs_chars" not in shown
+        (row,) = shown["parts"]["code"]["files"]
+        assert row["lines"] == n and row["unread_bytes"] == size - c["read_bytes"]
+        (omitted,) = shown["omitted_code"]
+        assert omitted["of_lines"] == n and omitted["unread_bytes"] == size - c["read_bytes"]
+        assert omitted["lines"][-1][1] == n and omitted["lines"] == row["omitted_lines"]
+        # Every line that is not in the prompt is in a range the record lists, the lines that were not read too.
+        listed = {i for a, z in omitted["lines"] for i in range(a, z + 1)}
+        assert set(_lines_missing(text, script, "codebase/step_1.py")) == listed and {read + 1, 22509, n} <= listed
+        assert f"...[lines {read + 1}-{n} of this file were not read: it holds {size} bytes and a review reads " \
+               f"the first {c['read_bytes']}]..." in text
+        assert "- CODE: NOT WHOLE. Not shown: codebase/step_1.py lines " in text and f"-{n} of {n}." in text
+    # With room for all that was read, the only lines missing are those that were not read.
+    assert shown["omitted_code"][0]["lines"] == [[read + 1, n]]
+    # An "ok" on it is partial at any budget a context may set, and the record says no budget shows every line.
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    monkeypatch.setattr("cmbagent_lg.self_debug.loop_engineer.context_window", lambda c, model=None: 500_000)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev", review_prompt_chars_large=1_500_000)))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    one = rec["reviews"][0]
+    assert one["prompt"]["budget_chars"] == 1_500_000 and one["prompt"]["task_cut"] is False
+    assert out["review_partial"] is True and rec["partial_code"] is True and one["partial_code"] is True
+    assert rec["omitted_code"] == [{"path": "codebase/step_1.py", "lines": [[read + 1, n]], "of_lines": n,
+                                    "unread_bytes": size - c["read_bytes"]}]
+    assert one["whole_code"]["needs_chars"] is None and one["whole_code"]["with"] == []
+
+
+# ── an earlier version of a step's script, and the task before the code ───
+
+
+FIXED_LINE = "    q = total ** -2         # the exponent as the task defines it"
+
+
+def _two_versions(tmp_path):
+    """The run directory of a round after a fix: step 1's script, and step 2's, written from it with the key line
+    and one line in every fourth function changed."""
+    wd = _evidence_dir(tmp_path)
+    old = (wd / "codebase" / "step_1.py").read_text()
+    new = old.replace(KEY_LINE, FIXED_LINE)
+    for i in range(0, 44, 4):
+        new = new.replace(f"        total += v + {i}\n", f"        total += 2 * v + {i}\n")
+    (wd / "codebase" / "step_2.py").write_text(new)
+    (wd / "codebase" / "step_2.log").write_text("exit code 0\n" + "a printed value 2.0\n" * 400 + "FINAL q = 0.25\n")
+    return wd, old, new
+
+
+def test_an_earlier_version_of_a_steps_script_is_shown_as_a_diff_against_its_replacement(tmp_path):
+    wd, old, new = _two_versions(tmp_path)
+    b = review.collect(wd, _long_ctx())
+    assert [(c["path"], c["role"]) for c in b["code"]] == [("codebase/step_2.py", "step"),
+                                                         ("codebase/step_1.py", "earlier")]
+    assert b["code"][1]["replaced_by"] == "codebase/step_2.py"
+    text, shown = review.build(b, 240_000)
+    code = text.split("##### CODE (line numbers added) #####")[1].split("##### TRANSCRIPT")[0]
+    # The newest script is whole; the earlier one is the diff that turns it into the newest, not a second script.
+    assert _lines_missing(text, new, "codebase/step_2.py") == [] and "234| " + FIXED_LINE in code
+    assert "=== codebase/step_1.py (400 lines), replaced by codebase/step_2.py ===\n--- codebase/step_1.py\n" \
+           "+++ codebase/step_2.py\n@@ " in code
+    assert "\n-" + KEY_LINE + "\n+" + FIXED_LINE + "\n" in code and "234| " + KEY_LINE not in code
+    assert code.count("def part_7(values):") == 1 and "=== codebase/step_1.py ===" not in code
+    diff = b["code"][1]["diff"]
+    assert len(diff) < len(old) / 2 and diff in code
+    assert shown["code_whole"] is True and shown["omitted_code"] == []
+    assert shown["parts"]["earlier_versions"]["files"] == [
+        {"path": "codebase/step_1.py", "role": "earlier", "replaced_by": "codebase/step_2.py", "lines": 400,
+         "chars": len(diff), "shown": len(diff), "omitted_lines": []}]
+    assert [r["path"] for r in shown["parts"]["code"]["files"]] == ["codebase/step_2.py"]
+    assert "- CODE: whole. Every line of the 1 script(s) is shown. 1 earlier version(s) of a step's script are " \
+           "shown as the diff that turns each into the script that replaced it." in text
+    # The script of a step that is another script, not a version of the same one, stays code, whole.
+    (wd / "codebase" / "step_3.py").write_text("import json\n\nprint(json.dumps({'another': 'script'}))\n")
+    roles = {c["path"]: c["role"] for c in review.collect(wd, _long_ctx())["code"]}
+    assert roles == {"codebase/step_2.py": "step", "codebase/step_3.py": "step", "codebase/step_1.py": "earlier"}
+    (wd / "codebase" / "step_2.py").write_text("import json\n\nprint(json.dumps({'rewritten': 'from scratch'}))\n")
+    roles = {c["path"]: c["role"] for c in review.collect(wd, _long_ctx())["code"]}
+    assert set(roles.values()) == {"step"} and len(roles) == 3
+
+
+def test_the_earlier_version_gives_way_before_the_task_and_the_task_before_the_code(tmp_path, monkeypatch):
+    wd, old, new = _two_versions(tmp_path)
+    b = review.collect(wd, _long_ctx())
+    seen = {"all": 0, "no_earlier": 0, "task_cut": 0}
+    for budget in range(110_000, 40_000, -250):
+        text, shown = review.build(b, budget)
+        earlier = shown["parts"]["earlier_versions"]["files"][0]
+        task = shown["parts"]["task"]
+        # The newest script is whole at every one of these budgets, and the record of the task adds up.
+        assert shown["parts"]["code"]["omitted"] == 0 and len(text) <= budget
+        assert task["shown"] + task["omitted"] == task["chars"] == len(LONG_TASK)
+        assert shown["task_cut"] is bool(task["omitted"]) and shown["task_omitted_chars"] == task["omitted"]
+        if shown["task_cut"]:
+            # The task is cut only once the earlier version, which is history, has given up its space.
+            assert earlier["shown"] == 0 and shown["parts"]["transcript"]["shown"] == 0
+            seen["task_cut"] += 1
+        elif not earlier["shown"]:
+            seen["no_earlier"] += 1
+        else:
+            seen["all"] += 1
+        # An earlier version that is not shown is code that is not shown: listed, and the code is not whole. The
+        # budget the record names shows it again.
+        assert shown["code_whole"] is bool(earlier["shown"])
+        if not earlier["shown"] and seen["no_earlier"] + seen["task_cut"] == 1:
+            assert review.build(b, shown["whole_code_needs_chars"])[1]["code_whole"] is True
+        assert shown["omitted_code"] == ([] if earlier["shown"] else [
+            {"path": "codebase/step_1.py", "lines": [[1, 400]], "of_lines": 400, "replaced_by": "codebase/step_2.py"}])
+    assert all(seen.values()), seen
+    # Through the node, in a budget that cuts the task: the ok is never recorded as a full review, the record has
+    # the number of characters of the task that were not shown, and the reviewer was told.
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev", review_prompt_chars_small=60_000)))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    one = rec["reviews"][0]
+    task = one["prompt"]["parts"]["task"]
+    assert rec["verdict"] == "ok" and rec["review_partial"] is True and out["review_partial"] is True
+    assert rec["task_cut"] is True and rec["task_omitted_chars"] == task["omitted"] > 0
+    assert rec["task_chars"] == len(LONG_TASK) and one["task_cut"] is True and one["partial"] is True
+    assert rec["partial_code"] is True and rec["omitted_code"][0]["replaced_by"] == "codebase/step_2.py"
+    assert _lines_missing(rev.prompts[0], new, "codebase/step_2.py") == []
+    assert f"- TASK: cut. {task['omitted']} of its {len(LONG_TASK)} characters are not shown" in rev.prompts[0]
+    assert "name the cut under `not_seen`" in rev.prompts[0]
+    assert "codebase/step_1.py (an earlier version of codebase/step_2.py), all 400 lines" in rev.prompts[0]
+    last = out["step_outcomes"][-1]
+    assert last["review_partial"] is True and last["review_task_cut"] is True
+    assert f"{task['omitted']} of the {len(LONG_TASK)} characters of the task text were not shown to the reviewer" \
+        in last["review_partial_note"]
+
+
+def test_an_ok_on_a_cut_task_is_the_ok_of_a_partial_review_even_with_all_of_the_code(tmp_path, monkeypatch):
+    wd = _evidence_dir(tmp_path)
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev", review_prompt_chars_small=60_000)))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert "234| " + KEY_LINE in rev.prompts[0] and LONG_TASK not in rev.prompts[0]
+    assert rec["partial_code"] is False and rec["omitted_code"] == [] and rec["task_cut"] is True
+    assert rec["review_partial"] is True and out["review_partial"] is True and "whole_code" not in rec
+    assert rec["review_partial_note"] == (f"{rec['task_omitted_chars']} of the {len(LONG_TASK)} characters of the "
+                                          "task text were not shown to the reviewer")
+    last = out["step_outcomes"][-1]
+    assert last["review_task_cut"] is True and last["review_partial_code"] is False
+    assert json.loads((wd / "logs" / "analysis_status.json").read_text())["review_partial_steps"] == [1]
+
+
+# ── delivered files: what repeats the task, what is the same twice, what has room ──
+
+
+TASK_5K = ("Compute the quantity Q defined below at x = 0.5 and write it to result.md.\n\n" + "\n\n".join(
+    f"Clause {i}: Q_{i} is the sum of a_{i} and b_{i} in units of u_{i}, for every i up to {i * 7}." * 3
+    for i in range(20)))
+SHORT_FORM = json.dumps({"q": "<number>", "unit": "<text>", "method": "<text, at most 200 words>",
+                         **{f"v{i}": "<number>" for i in range(30)}}, indent=2)
+
+
+def test_a_file_that_repeats_the_task_and_adds_an_answer_is_delivered(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    answer = "Final answer: Q = 3.2e5 u_0"
+    (wd / "result.md").write_text("# Result\n\n" + TASK_5K + "\n\n" + answer + "\n")
+    results = "## Results\n" + "Q_k = 1.0 +- 0.1; " * 30          # a tenth of the file it is in
+    (wd / "result_tenth.md").write_text(TASK_5K + "\n\n" + results)
+    assert 0.09 < len(results) / (len(TASK_5K) + len(results)) < 0.11 and len(answer) < 0.01 * len(TASK_5K)
+    c = ctx(main_task=TASK_5K, review_model="rev", engineer_model="rev")
+    top = review.split_delivered(wd, c)
+    assert top["task_copies"] == [] and sorted(top["repeats_task"]) == ["result.md", "result_tenth.md"]
+    assert set(top["delivered"]) == {"result.md", "result_tenth.md", "q.json", "data/metrics.json"}
+    shown_as = top["delivered"]["result.md"]
+    assert shown_as.startswith("# Result\n[... here the file repeats the task text shown under TASK (")
+    assert shown_as.endswith("...]\n" + answer + "\n") and "Clause 3:" not in shown_as
+    text, shown = review.build(review.collect(wd, c))
+    delivered = text.split("##### DELIVERED FILES #####")[1]
+    assert answer in delivered and results in delivered and "=== result.md ===\n# Result\n[... here " in delivered
+    assert text.count("Clause 3: Q_3 is the sum") == 3                  # the task once, with its three repeats
+    assert "- DELIVERED FILES: whole (" in text and shown["repeats_task"] == top["repeats_task"]
+    assert "- Files that repeat the task text and add to it, shown without the repeated text: " in text
+    # Through the node: the answer was in the prompt and is in the round's record of the delivered files.
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=c))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert out == {"review_rounds_done": 2} and answer in rev.prompts[0] and results in rev.prompts[0]
+    assert answer in rec["delivered"]["result.md"] and results in rec["delivered"]["result_tenth.md"]
+
+
+def test_a_file_that_adds_nothing_to_the_task_text_is_listed_with_a_note(tmp_path):
+    task = TASK_5K + "\n\nFill in this form and save it as answer.json:\n\n" + SHORT_FORM + "\n"
+    wd = _run_dir(tmp_path)
+    (wd / "answer_unfilled.json").write_text(SHORT_FORM)                 # the deliverable, left as the task's form
+    (wd / "quote_only.md").write_text(TASK_5K[300:1300])                 # one passage of the task
+    (wd / "long_quote.md").write_text(TASK_5K[100:3100])
+    (wd / "task_copy.md").write_text(task.replace("\n", "\r\n"))
+    filled = json.dumps({**json.loads(SHORT_FORM), "q": 3.2e5, "unit": "u_0"}, indent=2)
+    (wd / "answer.json").write_text(filled)                              # the form, filled in
+    report = "## Task\n" + TASK_5K[:1500] + "\n## Answer\nQ = 3.2e5\n"
+    (wd / "report.md").write_text(report)                                # quotes a passage and adds an answer
+    c = ctx(main_task=task)
+    top = review.split_delivered(wd, c)
+    copies = ["answer_unfilled.json", "long_quote.md", "quote_only.md", "task_copy.md"]
+    assert sorted(top["task_copies"]) == copies and top["repeats_task"] == []
+    # They stay among the delivered files, after the others, each as a note.
+    assert sorted(list(top["delivered"])[-4:]) == copies
+    assert top["delivered"]["answer.json"] == filled and top["delivered"]["report.md"] == report
+    unfilled = top["delivered"]["answer_unfilled.json"]
+    assert unfilled.startswith(f"[All of this file ({len(SHORT_FORM)} characters) stands word for word in the task "
+                               "text shown under TASK, whitespace apart: it is identical to a passage of the task "
+                               "and adds nothing to it. Its content:]\n")
+    assert unfilled.endswith(SHORT_FORM) and top["delivered"]["quote_only.md"].endswith(TASK_5K[300:1300])
+    assert top["delivered"]["task_copy.md"].startswith("[This file is the task text shown under TASK")
+    long_note = top["delivered"]["long_quote.md"]
+    assert len(long_note) < 600 and "It is not shown a second time. It begins \"" in long_note
+    text, shown = review.build(review.collect(wd, c))
+    delivered = text.split("##### DELIVERED FILES #####")[1]
+    assert "=== answer_unfilled.json ===\n[All of this file (" in delivered and '"q": 320000.0' in delivered
+    assert sorted(shown["task_copies"]) == copies and "- DELIVERED FILES: whole (" in text
+    assert "- Files that add nothing to the task text shown under TASK, each listed with a note" in text
+
+
+def test_delivered_files_with_the_same_content_are_shown_once_under_both_names(tmp_path):
+    wd = _run_dir(tmp_path)
+    answer = json.dumps({f"value_{i}": i * 1.5 for i in range(40)}, indent=1)
+    (wd / "answer.json").write_text(answer)
+    (wd / "data" / "answer.json").write_text(answer)
+    b = review.collect(wd, ctx())
+    assert {f["path"]: f.get("also") for f in b["delivered"]} == {"answer.json": ["data/answer.json"],
+                                                                 "q.json": ["data/metrics.json"]}
+    text, shown = review.build(b)
+    assert text.count('"value_39": 58.5') == 1
+    assert "=== answer.json (the same content: data/answer.json) ===\n" + answer in text
+    rows = {r["path"]: r for r in shown["parts"]["delivered"]["files"]}
+    assert rows["answer.json"] == {"path": "answer.json", "chars": len(answer), "shown": len(answer),
+                                   "also": ["data/answer.json"]}
+    # The round's record of the delivered files keeps every path.
+    assert set(review.split_delivered(wd, ctx())["delivered"]) == {"answer.json", "data/answer.json", "q.json",
+                                                                 "data/metrics.json"}
+    # The files of the round before, in a review that follows a fix, are shown once too.
+    before = {"answer.json": "BEFORE " + answer, "data/answer.json": "BEFORE " + answer}
+    text, shown = review.build(b, previous={"findings": [F1], "delivered": before})
+    assert text.count("BEFORE {") == 1 and text.count("=== answer.json (the same content: data/answer.json) ===") == 2
+    assert shown["parts"]["previous_round"]["files"][0]["also"] == ["data/answer.json"]
+
+
+def test_a_delivered_file_is_shown_whole_when_the_budget_has_room(tmp_path):
+    wd = _evidence_dir(tmp_path)
+    answer = json.dumps({f"value_{i}": i * 1.5 for i in range(450)}, indent=1)
+    assert 8000 < len(answer) < 12_000
+    (wd / "answer.json").write_text(answer)
+    b = review.collect(wd, _long_ctx())
+    before = {"findings": [F1], "delivered": {"answer.json": answer.replace("1.5", "2.5")}}
+    text, shown = review.build(b, 400_000, previous=before)
+    row = shown["parts"]["delivered"]["files"][0]
+    assert answer in text and row == {"path": "answer.json", "chars": len(answer), "shown": len(answer)}
+    assert before["delivered"]["answer.json"] in text and "- DELIVERED FILES: whole (" in text
+    assert shown["parts"]["previous_round"]["files"][0]["shown"] == len(answer)
+    # When other parts have given up space there is none to hand out: the file keeps its 8,000 characters.
+    text, shown = review.build(b, 100_000)
+    assert shown["parts"]["transcript"]["cut"] is True and answer not in text
+    assert shown["parts"]["delivered"]["files"][0] == {"path": "answer.json", "chars": len(answer), "shown": 7960}
+    assert f"- DELIVERED FILES: cut where marked: answer.json (7960 of {len(answer)} characters)." in text
+
+
+# ── what a run directory holds never makes a review impossible ────────────
+
+
+def test_one_unreadable_file_does_not_lose_the_record_of_the_files_before(tmp_path):
+    wd = tmp_path
+    (wd / "form.json").write_text('{"q": "a number, to be filled in by the work"}')
+    (wd / "locked.json").write_text("{}")
+    os.chmod(wd / "locked.json", 0)
+    try:
+        if os.access(wd / "locked.json", os.R_OK):
+            pytest.skip("this user reads a file without permissions")
+        review.record_files_before(wd)
+        files = json.loads((wd / "logs" / review.FILES_BEFORE).read_text())["files"]
+        assert set(files) == {"form.json", "locked.json"} and len(files["form.json"]["sha256"]) == 64
+        assert files["locked.json"] == {"unreadable": "PermissionError"}
+        top = review.split_delivered(wd, ctx())
+        assert list(top["inputs"]) == ["form.json"]                     # the record of the others is kept
+        assert top["delivered"] == {"locked.json": "[this file could not be read: PermissionError]"}
+        text, shown = review.build(review.collect(wd, ctx()))
+        assert shown["not_delivered"]["inputs"] == ["form.json"] and "=== locked.json ===" in text
+    finally:
+        os.chmod(wd / "locked.json", 0o644)
+
+
+def test_a_transcript_row_whose_arguments_are_not_an_object_does_not_end_the_review(tmp_path, monkeypatch):
+    wd = _run_dir(tmp_path)
+    rows = [{"kind": "tool", "tool": "shell", "args": "ls -l", "output": "q.json"},
+            {"kind": "tool", "tool": "shell", "args": ["python", "x.py"], "output": 4},
+            {"kind": "tool", "tool": "shell", "args": None},
+            {"kind": "tool"}, {"kind": "model", "text": 12}, {"kind": "model", "text": None}, "a text", [1, 2],
+            {"kind": "tool", "tool": "shell", "args": {"command": "python codebase/step_1.py"}, "output": "4"}]
+    (wd / "logs" / "step_1_loop_attempt_1.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    assert review._loop_rows(wd)[1:] == [
+        ("tool", "shell", "", "ls -l", "q.json"), ("tool", "shell", "", '["python", "x.py"]', "4"),
+        ("tool", "shell", "", "{}", ""), ("tool", None, "", "{}", ""), ("model", "12"),
+        ("tool", "shell", "", "python codebase/step_1.py", "4")]
+    text = review.render(review.collect(wd, ctx()))
+    assert "TOOL shell \n--- ran ---\nls -l\n--- printed ---\nq.json" in text
+    rev = _Scripted(_reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=ctx(
+        review_model="rev", engineer_model="rev")))
+    assert out == {"review_rounds_done": 2} and len(rev.prompts) == 1
+    assert json.loads((wd / "logs" / "review_round_1.json").read_text())["verdict"] == "ok"
+
+
+# ── a problem written under `not_seen` ────────────────────────────────────
+
+
+PROBLEM = "Inverted ratio at calc.py:12: r = a / b where the task says b over a"
+
+
+def test_a_text_under_not_seen_that_reads_like_a_finding_is_recorded_as_a_candidate(tmp_path, monkeypatch):
+    block = {"verdict": "ok", "findings": [], "not_seen": [SEEN[0], PROBLEM]}
+    assert review.parse(json.dumps(block)) == {**OK, "not_seen": [SEEN[0], PROBLEM], "finding_candidates": [PROBLEM]}
+    assert review.parse(json.dumps({**block, "not_seen": [J1]})) == {**OK, "not_seen": [J1],
+                                                                   "finding_candidates": [J1]}
+    # A text that names a part and nothing else is no candidate.
+    assert "finding_candidates" not in review.parse(json.dumps({**block, "not_seen": SEEN}))
+    for part in ("codebase/step_1.py lines 208-317", "the cut part of the task", "the transcript before the final "
+                 "run", "data/table.csv", "step_1.py:204-288 (compute_by and the start of main)",
+                 "the 4742 characters cut from the form in the task"):
+        assert review.finding_candidates([part]) == [], part
+    for problem in (PROBLEM, "the factor should be 2 pi at line 40", "q is wrong in answer.json",
+                    "units mismatch between a and b in step_1.py", "sum.py:40 sums half the range instead of all",
+                    "{title: Inverted ratio, evidence: calc.py line 12}"):
+        assert review.finding_candidates([problem]) == [problem], problem
+    # Beside findings the check step is inserted anyway: nothing is labelled.
+    assert "finding_candidates" not in review.parse(json.dumps({**BLOCK, "not_seen": [PROBLEM]}))
+    # Through the node: the ok is not a clean one. The round is partial and the record holds the text.
+    reply = "analysis\n```json\n" + json.dumps(block) + "\n```"
+    rev, out, rec = _review_node(tmp_path, monkeypatch, _reply(reply))
+    assert rec["verdict"] == "ok" and rec["review_partial"] is True and out["review_partial"] is True
+    assert rec["not_seen"] == [SEEN[0], PROBLEM] and rec["finding_candidates"] == [PROBLEM]
+    assert rec["reviews"][0]["finding_candidates"] == [PROBLEM] and rec["reviews"][0]["partial"] is True
+    last = out["step_outcomes"][-1]
+    assert last["review_partial"] is True and last["review_finding_candidates"] == [PROBLEM]
+    assert last["review_partial_note"] == ("the reviewer named 2 part(s) it needed and was not shown; 1 of these "
+                                           "texts read like a finding, which no step has checked")
+    status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    assert status["review_partial_steps"] == [1]
+    # A later full review takes the candidates off the outcome with the other flags.
+    _models(monkeypatch, rev=_Scripted(_reply(NO_FINDING)))
+    state = {**_state(tmp_path, [ENG, RES]), "step_outcomes": out["step_outcomes"], "review_partial": True}
+    again = review.independent_review(state, SimpleNamespace(context=ctx(review_model="rev", engineer_model="rev")))
+    assert again["review_partial"] is False and again["step_outcomes"] == [{"step_number": 1, "fulfilled": True}]
+
+
+# ── the budget holds at its smallest value ────────────────────────────────
+
+
+def test_the_prompt_stays_within_the_smallest_budget_a_context_may_set(tmp_path, monkeypatch):
+    from cmbagent_lg.workflow.router import WORKFLOW_YAML
+    low = review.MIN_PROMPT_CHARS
+    assert low == 20_000 and PlanContext(main_task="t", review_prompt_chars_small=low).review_prompt_chars_small == low
+    with pytest.raises(ValueError, match="review_prompt_chars"):
+        PlanContext(main_task="t", review_prompt_chars_small=low - 1)
+    wd = _evidence_dir(tmp_path)
+    (wd / "out").mkdir()
+    for i in range(80):                                                  # files that are named, not shown
+        (wd / "out" / (f"file_{i:03d}_" + "n" * 190 + ".bin")).write_bytes(b"\0")
+    (wd / "codebase" / "lib").mkdir()
+    for i in range(30):
+        (wd / "codebase" / "lib" / (f"module_{i:02d}_" + "m" * 60 + ".py")).write_text(_script(n_functions=6 + i))
+    previous = {"findings": [{"title": f"finding {i}", "class": "definition", "evidence": "e" * 6000,
+                              "affected_outputs": "q.json", "action": "a" * 6000} for i in range(6)],
+                "delivered": {"answer.json": "x" * 20_000}}
+    b = review.collect(wd, _long_ctx())
+    for budget in (low, 24_000, 30_000, 60_000, 100_000, 240_000):
+        for prev in (None, previous):
+            text, shown = review.build(b, budget, previous=prev, reserve=review.RETRY_ROOM)
+            assert len(text) <= budget - review.RETRY_ROOM and shown["chars"] == len(text), (budget, bool(prev))
+            assert shown["budget_chars"] == budget and shown["reserved_chars"] == review.RETRY_ROOM
+            other = text.split("##### OTHER FILES (not shown) #####\n")[1].split("\n\n#####")[0]
+            assert len(other) <= review._OTHER_MAX and other.endswith(" more")
+    # The findings of the round before are bounded: whole up to a size each when there is room, cut and counted
+    # when there is not, and the prompt says so.
+    text, shown = review.build(b, 240_000, previous=previous)
+    info = shown["parts"]["previous_round"]
+    whole = review.format_findings(previous["findings"])
+    assert info["findings"] == 6 and all(len(x) > 12_000 for x in whole)
+    assert info["findings_omitted"] == sum(len(x) - (review._FINDING_MAX - 40) for x in whole)
+    assert all(f"Finding {i}: finding {i - 1}." in text for i in range(1, 7))
+    assert "- THE PREVIOUS REVIEW ROUND: its findings are cut where marked (" in text
+    text, shown = review.build(b, low, previous=previous, reserve=review.RETRY_ROOM)
+    assert shown["parts"]["previous_round"]["findings_omitted"] > 60_000 and "THE PREVIOUS REVIEW ROUND" in text
+    short = review.build(b, 240_000, previous={"findings": [F1], "delivered": {}})[0]
+    assert "- THE PREVIOUS REVIEW ROUND: its findings are whole; " in short
+    # The note of a second attempt fits in the room every prompt keeps for it, whatever the first reply was.
+    assert len(WORKFLOW_YAML["review_retry"].format(why="")) < review.RETRY_ROOM - 300
+    rev = _Scripted(_reply('{"verdict": "ok", "findings": [], "notes": "' + "n" * 5000 + '"}'), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    out = review.independent_review(_state(wd, [ENG]), SimpleNamespace(context=_long_ctx(
+        review_model="rev", engineer_model="rev", review_prompt_chars_small=low)))
+    assert len(rev.prompts) == 2 and "##### YOUR PREVIOUS REPLY COULD NOT BE USED #####" in rev.prompts[1]
+    assert len(rev.prompts[0]) <= low - review.RETRY_ROOM and len(rev.prompts[1]) <= low
+    assert out["review_rounds_done"] == 2

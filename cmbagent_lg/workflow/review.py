@@ -21,17 +21,23 @@ review gave a verdict is recorded as "no_verdict": the run continues, and the re
 state carry `review_unavailable`.
 
 The prompt has a budget in characters (`prompt_budget`: `PlanContext.review_prompt_chars_small`, or `_large` for
-a model with a large context window), and the reviewer must see the code it reviews. So the script of every step,
-and the scripts those use, are placed first and whole, and the other parts give up space before a line of code does
-(`build` has the order): the files the caller put in the run directory, the transcripts and logs, then the long
-passages of the task. Code is cut only when it alone does not fit, where a function or a block begins, and the
-prompt lists the line ranges that are missing. A file at the top of the run directory is not read as delivered when
-the caller names it (`review_exclude_files`), when its content is the task text, or when it was there before the
-first step ran and has not changed since (`split_delivered`). The prompt tells the reviewer which parts are whole
-and which are cut or absent, and the findings block has a `not_seen` list for what it needed and was not shown. An
-"ok" from a review whose prompt left out lines of the code, or that names such parts, is the ok of a partial
-review: the round's record, the reviewed step's outcome, the status record and the graph state say so
-(`review_partial`).
+a model with a large context window), and the reviewer must see the code it reviews. The code is every Python and
+shell source file of the run directory (`collect`): the newest script of every step first, then the files those
+import or name, then every other one. Reading imports finds some of the files a step uses and not all (a package,
+a name built at run time, a shell file), so it only moves a file forward. The other parts give up space before a
+line of that code does (`build` has the order): the files the caller put in the run directory, the transcripts and
+logs, the earlier versions of steps' scripts (history, shown as diffs against the scripts that replaced them), then
+the long passages of the task. Code is cut only when it alone does not fit, where a function or a block begins, and
+the prompt lists the line ranges that are missing. A file at the top of the run directory is not read as delivered
+when the caller names it (`review_exclude_files`) or when it was there before the first step ran and has not
+changed since; a file that adds nothing to the task text is listed with a note, and one that repeats the task and
+adds to it is shown as what it adds (`split_delivered`). The prompt tells the reviewer which parts are whole and
+which are cut or absent, and the findings block has a `not_seen` list for what it needed and was not shown.
+
+A review is a full one only when its prompt held every line of every source file and all of the task text, and the
+reviewer named nothing under `not_seen`. Anything less is a partial review, and an "ok" from it is recorded as
+that: the round's record, the reviewed step's outcome, the status record and the graph state say so
+(`review_partial`), with the lines, the files and the characters that were not shown.
 
 Ported from the benchmark's opencode+review harness (its review_phase.py), where a reviewer
 of the agent's own model found the dominant cause in 4 of 6 wrong answers and raised no finding on 14 correct ones.
@@ -41,7 +47,9 @@ every part.
 
 from __future__ import annotations
 
+import bisect
 import contextvars
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -67,11 +75,35 @@ NO_ACTION = re.compile(r"\s*(no (further )?action|none|nothing to (do|change))"
 # for code and logs). A review model whose context window is at least `LARGE_WINDOW_TOKENS` gets the large one.
 BUDGET = {"small": 100_000, "large": 240_000}
 LARGE_WINDOW_TOKENS = 150_000
+# The smallest budget a context may set. The parts whose size does not follow the budget are bounded (the
+# instructions, the list of the parts, the names of the files that are not shown, the text of the section of a
+# previous round), so a prompt of this size holds them, the floors of the other parts and the opening of the code
+# section (`build`).
 MIN_PROMPT_CHARS = 20_000
+# Kept free in every prompt for the note the second attempt of the same model is sent with it (`review_retry`).
+RETRY_ROOM = 1000
 _ENGINE_DIRS = {"codebase", "logs", "planning", "chats", "__pycache__", ".git"}
 _TEXT_OUT = (".log", ".txt", ".out", ".csv", ".md", ".json")
+# Source files: every one of them in the run directory is code of the review (`collect`).
+_CODE_EXT = (".py", ".sh", ".bash")
+# The copy the executor keeps of a script that failed or was sent back: superseded, never code of the review.
 _SKIP_CODE = re.compile(r"_(failure|bounced)_\d+\.py$")
 _STEP_SCRIPT = re.compile(r"codebase/step_(\d+)\.py")
+# The directories the loop engineer keeps its probes and its tool outputs in: never code of the review.
+_LOOP_DIR = re.compile(r"step_\d+_(scratch|loop_outputs)")
+# Directories of installed packages (and any directory that holds `pyvenv.cfg`): libraries, not code of the run.
+_INSTALLED_DIRS = {"site-packages", "dist-packages", "node_modules"}
+# At most this many source files are read, each up to `_CODE_READ_BYTES` and all of them up to `_CODE_READ_TOTAL`;
+# the walk of the run directory looks at no more than `_WALK_MAX` files. A review that met one of these bounds has
+# not been shown all of the code, and says so.
+_CODE_MAX_FILES = 300
+_CODE_READ_BYTES = 400_000
+_CODE_READ_TOTAL = 20_000_000
+_WALK_MAX = 50_000
+# An earlier step's script is an earlier version of a later step's when their unified diff takes at most this share
+# of the characters of the earlier script; scripts longer than `_DIFF_MAX_LINES` are not compared.
+_EARLIER_SHARE = 0.5
+_DIFF_MAX_LINES = 5000
 _IMPORT = re.compile(r"^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+([^\n#]+)|import[ \t]+([^\n#]+))", re.M)
 _DEFINITION = re.compile(r"(?:async[ \t]+def|def|class)[ \t]+(\w+)")
 # A line of the outermost level that continues the statement before it.
@@ -79,11 +111,15 @@ _CONTINUES = re.compile(r"(else|elif|except|finally)\b")
 # The loop transcript is shown with long commands and long outputs clipped to these sizes (ran, printed), the first
 # pair that fits.
 _LEVELS = ((1500, 3000), (1000, 2000), (600, 1200), (300, 600))
-# What the list of the parts (`_notice`) and the section titles may take of a prompt.
+# What the list of the parts (`_notice`), the section titles and the names of the files that are not shown may take
+# of a prompt.
 _NOTICE_MAX = 3000
 _FRAME = 700
+_OTHER_MAX = 1500
 # A file is shown with at least this many characters, or not at all.
 _FILE_MIN = 300
+# The files whose omitted lines the opening of the code section lists one by one; the others are counted and named.
+_CUT_LISTED = 12
 _TASK_EXTRA = "\n\n----- INSTRUCTIONS GIVEN WITH THE TASK -----\n"
 # A passage of the task (the text between two blank lines) longer than this is a long one: when the task has to give
 # up space, the long passages are shortened to their beginning before any passage is left out.
@@ -91,10 +127,13 @@ _PASSAGE_MIN = 1200
 # The record of what was in the run directory before the first step ran (`record_files_before`).
 FILES_BEFORE = "files_before_first_step.json"
 _FILES_BEFORE_MAX = 2000
-# A file is a copy of the task text when it holds at least this many characters besides whitespace and all of them
-# stand in the task text, or when the task text makes up this share of it.
+# A file adds nothing to the task text when it holds at least this many characters besides whitespace and all of them
+# stand in the task text; such a file is shown with its content when that is at most `_COPY_SHOW_MAX` characters.
 _COPY_MIN_CHARS = 200
-_COPY_SHARE = 0.9
+_COPY_SHOW_MAX = 2000
+# A finding of the previous round is shown in at most this many characters.
+_FINDING_MAX = 3000
+_BIG = 10 ** 9
 
 
 def _read(p: Path, limit: Optional[int] = None) -> str:
@@ -113,21 +152,40 @@ def _clip(s: str, n: int) -> str:
     return s[:h] + f"\n...[{len(s) - n} characters omitted]...\n" + s[-(n - h):]
 
 
-def _cut(s: str, n: int, head: float = 2 / 3) -> str:
-    """`s` in at most `n` characters: whole, or its beginning and its end around a line that counts what is left
-    out (`head`: the share of the beginning). "" when `n` has no room for that line and some text."""
+def _cut_counted(s: str, n: int, head: float = 2 / 3) -> tuple:
+    """(text, omitted): `s` in at most `n` characters, and how many of its characters are not shown. Whole, or its
+    beginning and its end around a line that counts what is left out (`head`: the share of the beginning). ""
+    when `n` has no room for that line and some text."""
     if len(s) <= n:
-        return s
+        return s, 0
     keep = n - 40
     if keep < 40:
-        return ""
+        return "", len(s)
     h = int(keep * head)
-    return s[:h] + f"\n...[{len(s) - keep} characters omitted]...\n" + s[len(s) - (keep - h):]
+    return s[:h] + f"\n...[{len(s) - keep} characters omitted]...\n" + s[len(s) - (keep - h):], len(s) - keep
 
 
-def number_lines(text: str) -> str:
+def _cut(s: str, n: int, head: float = 2 / 3) -> str:
+    """`s` in at most `n` characters (`_cut_counted`)."""
+    return _cut_counted(s, n, head)[0]
+
+
+def _some(names: list, most: int, chars: int) -> str:
+    """The first of `names`, at most `most` and within `chars` characters, then how many more there are."""
+    out, used = [], 0
+    for x in names[:most]:
+        if used + len(x) + 2 > chars - 30:
+            break
+        out.append(x)
+        used += len(x) + 2
+    more = len(names) - len(out)
+    return "; ".join(out) + ((f"; and {more} more" if out else f"{more} (their names take too much room)")
+                             if more else "")
+
+
+def number_lines(text: str, width: Optional[int] = None) -> str:
     lines = text.splitlines()
-    w = len(str(len(lines)))
+    w = width or len(str(len(lines)))
     return "\n".join(f"{i + 1:>{w}}| {line}" for i, line in enumerate(lines))
 
 
@@ -145,7 +203,8 @@ def _latest_loops(logs: Path) -> list:
 
 def _loop_rows(work_dir) -> list:
     """The loop transcripts as rows, read once: ("name", file name), ("model", text) or ("tool", tool, path, what
-    was run, what was printed)."""
+    was run, what was printed). A row whose arguments are not an object (a text, a list) is shown with them as they
+    are: what a transcript holds never makes a review impossible."""
     logs = Path(work_dir) / "logs"
     rows: list = []
     for p in _latest_loops(logs) if logs.is_dir() else []:
@@ -157,12 +216,15 @@ def _loop_rows(work_dir) -> list:
                 continue
             if not isinstance(r, dict):
                 continue
-            if r.get("kind") == "model" and (r.get("text") or "").strip():
-                rows.append(("model", r["text"].strip()))
+            if r.get("kind") == "model" and str(r.get("text") or "").strip():
+                rows.append(("model", str(r["text"]).strip()))
             elif r.get("kind") == "tool":
                 a = r.get("args") or {}
-                ran = a.get("command") or a.get("content") or json.dumps(a)
-                rows.append(("tool", r.get("tool"), a.get("path", ""), str(ran), str(r.get("output", ""))))
+                if isinstance(a, dict):
+                    ran, path = a.get("command") or a.get("content") or json.dumps(a, default=str), a.get("path", "")
+                else:
+                    ran, path = (a if isinstance(a, str) else json.dumps(a, default=str)), ""
+                rows.append(("tool", r.get("tool"), path, str(ran), str(r.get("output", ""))))
     return rows
 
 
@@ -225,13 +287,13 @@ def _top_files(work_dir) -> list:
 def delivered_files(work_dir) -> dict:
     """{relative path: text} of the small text files at the top of the run directory and in `data/` (where callers
     such as a paper pipeline put every output), at most `_DELIVERED_MAX_FILES`, newest first within `data/`. Which
-    of them a review counts as delivered is `split_delivered`'s to say."""
+    of them a review counts as delivered, and how it shows them, is `split_delivered`'s to say."""
     return {rel: _read(p, limit) for rel, p, limit in _top_files(work_dir)[:_DELIVERED_MAX_FILES]}
 
 
 def _norm(text: str) -> str:
     """A text as it is compared with another: without its whitespace."""
-    return "".join(str(text).split())
+    return "".join(re.findall(r"\S+", str(text)))
 
 
 def task_text(ctx) -> str:
@@ -240,18 +302,63 @@ def task_text(ctx) -> str:
     return ctx.main_task + (_TASK_EXTRA + extra if extra else "")
 
 
-def in_task_text(text: str, task_norm: str, main_norm: str = "") -> bool:
-    """Whether a file is a copy of the task text, which the prompt shows already. `task_norm` and `main_norm` are
-    the task as shown and the task alone, without whitespace (`_norm`). It is one when, whitespace apart:
-    - all of it stands in the task text, in one piece (a form or a list of instructions the task quotes, or the
-      task itself), and it is not a few words (`_COPY_MIN_CHARS`);
-    - or the task stands in it and makes up nearly all of it (`_COPY_SHARE`: the task under a title).
-    A file that holds anything else, however much of the task it repeats, is not one: a delivered value among
-    repeated text is still a delivered value."""
+def in_task_text(text: str, task_norm: str) -> bool:
+    """Whether a file adds nothing to the task text, which the prompt shows already: whitespace apart, all of its
+    content stands in the task text (`task_norm`: the task as shown, `_norm`) in one piece, and it is not a few
+    words (`_COPY_MIN_CHARS`). The task itself, a form or a list of instructions the task quotes. A file that holds
+    anything else, a title, a value or a line, is not one, however much of the task it repeats."""
     n = _norm(text)
-    if len(n) >= _COPY_MIN_CHARS and n in task_norm:
-        return True
-    return len(main_norm) >= _COPY_MIN_CHARS and len(main_norm) >= _COPY_SHARE * len(n) and main_norm in n
+    return len(n) >= _COPY_MIN_CHARS and n in task_norm
+
+
+def _locate(text: str, needle_norm: str) -> Optional[tuple]:
+    """(start, end) of the first place in `text` where `needle_norm` (a text without whitespace) stands, whitespace
+    apart; None when it does not."""
+    starts, offsets, pieces, n = [], [], [], 0
+    for m in re.finditer(r"\S+", text):
+        starts.append(m.start())
+        offsets.append(n)
+        pieces.append(m.group())
+        n += len(m.group())
+    k = "".join(pieces).find(needle_norm) if needle_norm else -1
+    if k < 0:
+        return None
+
+    def at(pos):                        # the place in `text` of character `pos` of the text without whitespace
+        i = bisect.bisect_right(offsets, pos) - 1
+        return starts[i] + pos - offsets[i]
+
+    return at(k), at(k + len(needle_norm) - 1) + 1
+
+
+def as_shown(text: str, task_norm: str, main_norm: str = "") -> tuple:
+    """(kind, text): how a prompt shows a file of the run directory, by how its content stands to the task text
+    (`task_norm`: the task as shown, `main_norm`: the task alone; whitespace is ignored in every comparison).
+    - "copy": the file adds nothing to the task text (`in_task_text`). Shown as a note that says so, with the
+      content when it is short (`_COPY_SHOW_MAX`) and else with its first and last words. The file stays listed
+      with the others: a deliverable left exactly as the form the task quotes is then seen to be that.
+    - "adds": the whole task stands in the file beside something else (a title, an answer under the repeated
+      task). Shown as that something else, with one line in the place of the task text.
+    - "": any other file, shown as it is."""
+    n = _norm(text)
+    if in_task_text(text, task_norm):
+        if n in (task_norm, main_norm):
+            return "copy", (f"[This file is the task text shown under TASK ({len(text)} characters, whitespace apart): "
+                            "it adds nothing to it and is not shown a second time.]")
+        note = (f"[All of this file ({len(text)} characters) stands word for word in the task text shown under TASK, "
+                "whitespace apart: it is identical to a passage of the task and adds nothing to it.")
+        if len(text) <= _COPY_SHOW_MAX:
+            return "copy", note + " Its content:]\n" + text
+        flat = " ".join(text.split())
+        return "copy", note + f' It is not shown a second time. It begins "{flat[:120]}" and ends "{flat[-80:]}".]'
+    for needle in (task_norm, main_norm):
+        if _COPY_MIN_CHARS <= len(needle) < len(n):
+            at = _locate(text, needle)
+            if at:
+                mark = (f"[... here the file repeats the task text shown under TASK ({at[1] - at[0]} characters), "
+                        "which is not shown a second time; the rest of the file is shown ...]")
+                return "adds", "\n".join(x for x in (text[:at[0]].rstrip(), mark, text[at[1]:].lstrip()) if x)
+    return "", text
 
 
 def _excluded(rel: str, patterns) -> bool:
@@ -280,9 +387,10 @@ def _signature(p: Path, limit: int = 60_000) -> dict:
 def record_files_before(work_dir) -> None:
     """Before the first step of a run: write `logs/files_before_first_step.json`, the files at the top of the run
     directory and in `data/` with their signatures (`_signature`). A file that is still as recorded when the work
-    is reviewed was put there by the caller: an input, not a deliverable. Written once and never overwritten: a
-    run started again in the same directory finds the files of the first one there, and those are not inputs.
-    Never raises."""
+    is reviewed was put there by the caller: an input, not a deliverable. A file that cannot be read is recorded
+    without a digest (it is then never an input) and the others keep their record. Written once and never
+    overwritten: a run started again in the same directory finds the files of the first one there, and those are
+    not inputs. Never raises."""
     try:
         wd = Path(work_dir)
         dest = wd / "logs" / FILES_BEFORE
@@ -291,8 +399,11 @@ def record_files_before(work_dir) -> None:
         files: dict = {}
         for base in (wd, wd / "data"):
             for p in sorted(base.iterdir()) if base.is_dir() else []:
-                if p.is_file() and not p.is_symlink() and len(files) < _FILES_BEFORE_MAX:
-                    files[str(p.relative_to(wd))] = _signature(p)
+                try:
+                    if p.is_file() and not p.is_symlink() and len(files) < _FILES_BEFORE_MAX:
+                        files[str(p.relative_to(wd))] = _signature(p)
+                except OSError as e:
+                    files[str(p.relative_to(wd))] = {"unreadable": type(e).__name__}
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps({"files": files}, indent=1))
     except Exception as e:  # noqa: BLE001 - without the record the content of a file still tells a copy of the task
@@ -312,111 +423,264 @@ def _files_before(work_dir) -> dict:
 def split_delivered(work_dir, ctx) -> dict:
     """The small text files at the top of the run directory and in `data/` (`_top_files`), sorted into:
     - "excluded": [paths] the caller's `review_exclude_files` names; never shown;
-    - "task_copies": [paths] whose content is the task text (`in_task_text`); never shown a second time;
     - "inputs": {path: text} that were in the run directory before the first step ran and have not changed since
       (`record_files_before`; none without that record); shown last, when there is room;
-    - "delivered": {path: text}, the rest, at most `_DELIVERED_MAX_FILES`: what the work delivered."""
+    - "delivered": {path: text}, the rest, at most `_DELIVERED_MAX_FILES`: what the work delivered.
+    The text of a file is its content as a prompt shows it (`as_shown`): a file that adds nothing to the task text
+    is a note, and a file that repeats the task and adds to it is what it adds. These are named in "task_copies"
+    and "repeats_task" ([paths]); among the delivered files the task copies come last. A file that cannot be read
+    is shown as a line that says so."""
     wd = Path(work_dir)
     patterns = _exclude_patterns(ctx)
     task_norm, main_norm = _norm(task_text(ctx)), _norm(ctx.main_task)
     before = _files_before(wd)
-    out: dict = {"excluded": [], "task_copies": [], "inputs": {}, "delivered": {}}
+    out: dict = {"excluded": [], "task_copies": [], "repeats_task": [], "inputs": {}, "delivered": {}}
+    copies: dict = {}
     for rel, p, limit in _top_files(wd):
         if _excluded(rel, patterns):
             out["excluded"].append(rel)
             continue
-        text = _read(p, limit)
-        if in_task_text(text, task_norm, main_norm):
-            out["task_copies"].append(rel)
-            continue
+        try:
+            with open(p, "rb") as fh:
+                kind, text = as_shown(fh.read(limit).decode("utf-8", "replace"), task_norm, main_norm)
+        except OSError as e:
+            kind, text = "", f"[this file could not be read: {type(e).__name__}]"
         was = before.get(rel)
         try:
             unchanged = isinstance(was, dict) and bool(was.get("sha256")) and _signature(p) == was
         except OSError:
             unchanged = False
+        if not unchanged and len(out["delivered"]) + len(copies) >= _DELIVERED_MAX_FILES:
+            continue
+        if kind:
+            out["task_copies" if kind == "copy" else "repeats_task"].append(rel)
         if unchanged:
             out["inputs"][rel] = text
-        elif len(out["delivered"]) < _DELIVERED_MAX_FILES:
+        elif kind == "copy":
+            copies[rel] = text
+        else:
             out["delivered"][rel] = text
+    out["delivered"].update(copies)
+    return out
+
+
+def _once(files: dict) -> list:
+    """[{"path", "text", "label"?, "also"?}] of {path: text}: files with the same text are shown once, under the
+    first path, with a title that names the others (`also`)."""
+    out, first = [], {}
+    for path, text in files.items():
+        text = str(text)
+        if text in first and text.strip():
+            first[text].setdefault("also", []).append(path)
+        else:
+            first[text] = {"path": path, "text": text}
+            out.append(first[text])
+    for f in out:
+        if f.get("also"):
+            f["label"] = f"{f['path']} (the same content: {_some(f['also'], 6, 300)})"
     return out
 
 
 # ── what a review reads ──────────────────────────────────────────────────
 
 
+def _read_code(p: Path, limit: int = _CODE_READ_BYTES) -> dict:
+    """What a review reads of a source file: {"text", "lines", "bytes", "read_bytes", "unread"}. A file of at most
+    `limit` bytes is read whole. Of a longer one the lines that end within `limit` are read (when its first line
+    is longer than that, the beginning of that line), and the rest is counted: `lines` is the number of lines of
+    the whole file and `unread` is [first, last] of the lines that were not read, None for a file read whole."""
+    size = p.stat().st_size
+    with open(p, "rb") as fh:
+        data = fh.read(limit + 1)
+        if len(data) <= limit:
+            text = data.decode("utf-8", "replace")
+            return {"text": text, "lines": len(text.splitlines()), "bytes": len(data), "read_bytes": len(data),
+                    "unread": None}
+        end = data.rfind(b"\n", 0, limit)
+        kept = data[:end + 1] if end >= 0 else data[:limit]
+        text = kept.decode("utf-8", "replace")
+        read_lines = len(text.splitlines())
+        # The lines of the rest, counted without holding it: its line ends, and one more for a last line without one.
+        fh.seek(len(kept))
+        rest, last = 0, b"\n"
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            rest += chunk.count(b"\n")
+            last = chunk[-1:]
+        rest += 0 if last == b"\n" else 1
+        # A first line cut inside it is shown in part and counted as not read.
+        first = read_lines + 1 if end >= 0 else max(read_lines, 1)
+        lines = read_lines + rest if end >= 0 else max(read_lines, 1) - 1 + rest
+        return {"text": text, "lines": lines, "bytes": max(size, len(kept)), "read_bytes": len(kept),
+                "unread": [first, max(lines, first)]}
+
+
+def _diff_against(old: dict, new: dict) -> Optional[str]:
+    """The unified diff that turns the script `old` into `new` when it is short enough for `old` to count as an
+    earlier version of `new` (`_EARLIER_SHARE`); None otherwise, and for scripts that were read in part or are too
+    long to compare."""
+    a, b = old["text"].splitlines(), new["text"].splitlines()
+    if old.get("unread") or new.get("unread") or not a or max(len(a), len(b)) > _DIFF_MAX_LINES:
+        return None
+    if difflib.SequenceMatcher(None, a, b, autojunk=False).quick_ratio() < 0.5:
+        return None
+    text = "\n".join(difflib.unified_diff(a, b, fromfile=old["path"], tofile=new["path"], lineterm="", n=3))
+    return text if text and len(text) <= _EARLIER_SHARE * len(number_lines(old["text"])) else None
+
+
 def _order_code(code: list) -> list:
-    """The scripts of a run directory in the order a review places them, each with its `role`:
+    """The source files of a run directory in the order a review places them, each with its `role`:
     - "step": `codebase/step_N.py`, the script of step N as the executor ran it or took it over, in step order;
-    - "used": another script that a step's script, or one it uses, imports or names;
-    - "other": every other script, newest first.
-    Without any step script every script is a "script", newest first. Of two scripts with the same content the
-    first in this order is kept."""
+    - "used": a file that a step's script, or one it uses, imports or names (a module, a package directory, a
+      file name in a command);
+    - "code": every other source file, newest first. It is code of the review like the others: what a step runs
+      through a package, a name it builds or a shell file is not found by reading imports, so finding a use only
+      moves a file forward and never takes one out;
+    - "earlier": the script of a step that a later step's script replaced (`_diff_against`), with `replaced_by`
+      and `diff`. It is history, shown as that diff, after the others.
+    Without any step script every file is a "script", newest first. Of two files with the same content the first
+    in this order is kept and names the other (`also`)."""
     for c in code:
         m = _STEP_SCRIPT.fullmatch(Path(c["path"]).as_posix())
-        c["role"], c["step"] = ("step", int(m.group(1))) if m else ("other", None)
+        c["role"], c["step"] = ("step", int(m.group(1))) if m else ("code", None)
     ordered = sorted((c for c in code if c["role"] == "step"), key=lambda c: c["step"])
     ordered += sorted((c for c in code if c["role"] != "step"), key=lambda c: -c["mtime"])
-    seen, kept = set(), []
+    seen, kept = {}, []
     for c in ordered:
-        h = hashlib.sha256(c["text"].encode()).hexdigest()
-        if h not in seen:
-            seen.add(h)
+        h = c["path"] if c.get("unread") else hashlib.sha256(c["text"].encode()).hexdigest()
+        if h in seen:
+            seen[h].setdefault("also", []).append(c["path"])
+        else:
+            seen[h] = c
             kept.append(c)
     steps = [c for c in kept if c["role"] == "step"]
     if not steps:
         for c in kept:
             c["role"] = "script"
         return kept
-    queue = list(steps)
+    for i, c in enumerate(steps[:-1]):
+        best = None
+        for later in {id(x): x for x in (steps[i + 1], steps[-1])}.values():
+            diff = _diff_against(c, later)
+            if diff is not None and (best is None or len(diff) < len(best[0])):
+                best = (diff, later["path"])
+        if best:
+            c["role"], c["diff"], c["replaced_by"] = "earlier", best[0], best[1]
+    current = [c for c in steps if c["role"] == "step"]
+    queue = list(current)
     while queue:
         text = queue.pop()["text"]
         words = set(re.findall(r"[A-Za-z_]\w*", " ".join(" ".join(g for g in m.groups() if g)
                                                          for m in _IMPORT.finditer(text))))
         for c in kept:
-            if c["role"] == "other" and (Path(c["path"]).stem in words or Path(c["path"]).name in text):
+            p = Path(c["path"])
+            if c["role"] == "code" and (p.stem in words or p.name in text
+                                        or any(part in words for part in p.parts[:-1] if part != "codebase")):
                 c["role"] = "used"
                 queue.append(c)
-    return steps + [c for c in kept if c["role"] == "used"] + [c for c in kept if c["role"] == "other"]
+    return (current + [c for c in kept if c["role"] == "used"] + [c for c in kept if c["role"] == "code"]
+            + [c for c in steps if c["role"] == "earlier"])
 
 
 def collect(work_dir, ctx) -> dict:
-    """Everything the reviewer may read, from the run directory and the run context."""
+    """Everything the reviewer may read, from the run directory and the run context.
+
+    The code is every Python and shell source file of the run directory (`_CODE_EXT`), at any depth, except the
+    engine's records (`logs/`, `planning/`), the scratch directories of the loop (`_LOOP_DIR`),
+    the copies of scripts that failed or were sent back (`_SKIP_CODE`), hidden directories and installed packages
+    (`_INSTALLED_DIRS`, a directory with `pyvenv.cfg`). When there are more than `_CODE_MAX_FILES` of them, more
+    than `_CODE_READ_TOTAL` bytes, or more than `_WALK_MAX` files in the directory, the steps' scripts and the
+    files of `codebase/` are read first and `code_not_read` ({"files", "paths", "why"}) names the others. It
+    names too a source file that is a symbolic link or cannot be opened, and a linked directory under `codebase/`:
+    links are not followed. A review with `code_not_read` has not been shown all of the code. The other files
+    are taken from at most three directories down."""
     wd = Path(work_dir)
     extra = (getattr(ctx, "planner_append_instructions", "") or "").strip()
     top = split_delivered(wd, ctx)
-    at_top = set(top["delivered"]) | set(top["inputs"]) | set(top["task_copies"]) | set(top["excluded"])
+    at_top = set(top["delivered"]) | set(top["inputs"]) | set(top["excluded"])
     patterns = _exclude_patterns(ctx)
     b = {"task": task_text(ctx), "task_main": ctx.main_task, "task_extra": extra, "code": [], "outputs": [],
          "reports": [], "other": [], "work_dir": wd,
-         "delivered": [{"path": k, "text": v} for k, v in top["delivered"].items()],
-         "inputs": [{"path": k, "text": v} for k, v in top["inputs"].items()],
-         "task_copies": list(top["task_copies"]), "excluded": list(top["excluded"])}
-    code = []
+         "delivered": _once(top["delivered"]), "inputs": _once(top["inputs"]),
+         "task_copies": list(top["task_copies"]), "repeats_task": list(top["repeats_task"]),
+         "excluded": list(top["excluded"])}
+    found, left, reasons, looked = [], [], [], 0
     for root, dirs, files in os.walk(wd):
         rel_root = Path(root).relative_to(wd)
         top_dir = rel_root.parts[0] if rel_root.parts else ""
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__" and not d.endswith("_scratch")
-                         and not d.endswith("_loop_outputs") and len(rel_root.parts) < 3)
+        records = top_dir in ("logs", "planning")
+        keep = []
+        for d in sorted(dirs):
+            if d.startswith(".") or d == "__pycache__" or _LOOP_DIR.fullmatch(d):
+                continue
+            if (Path(root) / d).is_symlink():
+                # A linked directory is not followed. Under `codebase/` it may hold code a step uses.
+                if (top_dir or d) == "codebase":
+                    left.append(f"{rel_root / d}/")
+                else:
+                    b["other"].append(f"{rel_root / d}/ (a link to a directory, not read)")
+                continue
+            if d in _INSTALLED_DIRS or (Path(root) / d / "pyvenv.cfg").is_file():
+                b["other"].append(f"{rel_root / d}/ (installed packages, not read)")
+                continue
+            keep.append(d)
+        dirs[:] = keep
         for f in sorted(files):
             p = Path(root) / f
             rel = str(p.relative_to(wd))
-            if not p.is_file() or p.is_symlink():
+            if p.is_symlink():
+                if f.endswith(_CODE_EXT) and not records:
+                    left.append(rel)                    # a linked source file: code, and not read
                 continue
-            size = p.stat().st_size
-            if f.endswith(".py"):
-                if top_dir in ("logs", "planning") or _SKIP_CODE.search(f):
-                    continue
-                code.append({"path": rel, "text": _read(p, 400_000), "mtime": p.stat().st_mtime})
+            if not p.is_file():
+                continue
+            looked += 1
+            if looked > _WALK_MAX:
+                reasons.append(f"the run directory holds more than {_WALK_MAX} files and was not read to its end")
+                break
+            st = p.stat()
+            if f.endswith(_CODE_EXT):
+                if not records and not _SKIP_CODE.search(f):
+                    found.append((rel, p, st.st_mtime))
+            elif len(rel_root.parts) > 3:
+                continue
             elif top_dir == "reports" or (top_dir == "logs" and f.endswith("_report.md")):
-                b["reports"].append({"path": rel, "text": _read(p, 60_000), "mtime": p.stat().st_mtime})
+                b["reports"].append({"path": rel, "text": _read(p, 60_000), "mtime": st.st_mtime})
             elif top_dir in _ENGINE_DIRS or rel in at_top:
                 continue
             elif _excluded(rel, patterns):
                 b["excluded"].append(rel)
-            elif f.endswith(_TEXT_OUT) and size <= 20_000:
-                b["outputs"].append({"path": rel, "text": _read(p, 20_000), "mtime": p.stat().st_mtime})
+            elif f.endswith(_TEXT_OUT) and st.st_size <= 20_000:
+                b["outputs"].append({"path": rel, "text": _read(p, 20_000), "mtime": st.st_mtime})
             else:
-                b["other"].append(f"{rel} ({size} bytes)")
+                b["other"].append(f"{rel} ({st.st_size} bytes)")
+        if reasons:
+            break
+    if left:
+        reasons.insert(0, "a review does not follow symbolic links")
+    # The steps' scripts first, then the files of `codebase/`, the nearest and the newest first.
+    found.sort(key=lambda x: (not _STEP_SCRIPT.fullmatch(Path(x[0]).as_posix()),
+                              Path(x[0]).parts[0] != "codebase", len(Path(x[0]).parts), -x[2], x[0]))
+    code, total = [], 0
+    for rel, p, mtime in found:
+        if len(code) >= _CODE_MAX_FILES or total >= _CODE_READ_TOTAL:
+            why = (f"the run directory holds more than {_CODE_MAX_FILES} source files"
+                   if len(code) >= _CODE_MAX_FILES else f"it holds more than {_CODE_READ_TOTAL} bytes of source files")
+            reasons += [] if why in reasons else [why]
+            left.append(rel)
+            continue
+        try:
+            c = _read_code(p)
+        except OSError as e:
+            reasons += [] if "a file could not be opened" in reasons else ["a file could not be opened"]
+            left.append(f"{rel} ({type(e).__name__})")
+            continue
+        total += c["read_bytes"]
+        code.append({"path": rel, "mtime": mtime, **c})
+    if left or reasons:
+        b["code_not_read"] = {"files": len(left), "paths": left[:40], "why": "; ".join(reasons)}
     b["code"] = _order_code(code)
     b["outputs"].sort(key=lambda o: -o["mtime"])
     b["reports"].sort(key=lambda r: -r["mtime"])
@@ -431,11 +695,15 @@ def _fit(files: list, allowance: int, cap: int, head: float = 2 / 3) -> tuple:
     file gets the same number of characters, the largest that fits and at most `cap`; a longer file is cut in its
     middle, with the cut marked (`_cut`). When even `_FILE_MIN` characters each do not fit, the last files are left
     out and a closing line names them. `rows` holds one {"path", "chars", "shown"} per file, `shown` 0 for a file
-    that is left out."""
-    rows = [{"path": f["path"], "chars": len(f["text"]), "shown": 0} for f in files]
+    that is left out, and `also` for a file that stands for others with the same content."""
+    rows = [{"path": f["path"], "chars": len(f["text"]), "shown": 0, **({"also": f["also"]} if f.get("also") else {})}
+            for f in files]
+
+    def title(f):
+        return f.get("label") or f["path"]
 
     def cost(c, k):
-        return sum(len(f["path"]) + 12 + min(len(f["text"]), c) for f in files[:k])
+        return sum(len(title(f)) + 12 + min(len(f["text"]), c) for f in files[:k])
 
     k, c, closing = len(files), cap, 0
     if cost(cap, k) > allowance:
@@ -452,14 +720,13 @@ def _fit(files: list, allowance: int, cap: int, head: float = 2 / 3) -> tuple:
         c = lo
     parts = []
     for f, row in zip(files[:k], rows):
-        body = _cut(f["text"], c, head)
-        row["shown"] = len(f["text"]) if len(f["text"]) <= c else max(c - 40, 0)
-        parts.append(f"=== {f['path']} ===\n{body}")
+        body, omitted = _cut_counted(f["text"], c, head)
+        row["shown"] = len(f["text"]) - omitted
+        parts.append(f"=== {title(f)} ===\n{body}")
     text = "\n\n".join(parts)
     if closing:
-        names = "; ".join(f["path"] for f in files[k:])
-        names = names if len(names) <= 190 else names[:187] + "..."
-        text += ("\n\n" if text else "") + f"[{len(files) - k} more file(s) not shown for space: {names}]"
+        text += ("\n\n" if text else "") + (f"[{len(files) - k} more file(s) not shown for space: "
+                                            f"{_some([f['path'] for f in files[k:]], 8, 200)}]")
     return text, rows
 
 
@@ -474,12 +741,14 @@ def _cut_passages(text: str, n: int) -> tuple:
     pieces = re.split(r"(\n[ \t]*\n\s*)", text)             # passages at the even places, their separators between
 
     def shortened(level):
-        out, lost = [], 0
+        """(the pieces, what each lost) with the long passages cut to `level` characters."""
+        out, lost = [], []
         for i, piece in enumerate(pieces):
+            lost.append(0)
             if i % 2 == 0 and len(piece) > level + 80:
                 end = piece.rfind("\n", level // 2, level)
                 end = level if end < 0 else end
-                lost += len(piece) - end
+                lost[-1] = len(piece) - end
                 piece = piece[:end] + f"\n[... {len(piece) - end} characters of this passage are not shown ...]"
             out.append(piece)
         return out, lost
@@ -491,7 +760,7 @@ def _cut_passages(text: str, n: int) -> tuple:
             mid = (lo + hi + 1) // 2
             lo, hi = (mid, hi) if sum(len(x) for x in shortened(mid)[0]) <= n else (lo, mid - 1)
         out, lost = shortened(lo)
-        return "".join(out), lost
+        return "".join(out), sum(lost)
     out, lost = shortened(_PASSAGE_MIN)
     room = n - 110
     first, used = 0, 0                                      # the passages kept from the start: out[:first]
@@ -503,27 +772,33 @@ def _cut_passages(text: str, n: int) -> tuple:
         used += len(out[last - 1])
         last -= 1
     if first == 0 and last == len(out):                     # one passage longer than the room: cut as plain text
-        return _cut(text, n), len(text) - max(n - 40, 0)
+        return _cut_counted(text, n)
     left_out = sum(len(x) for x in pieces[first:last])
-    lost = sum(len(a) - len(b) for a, b in zip(pieces[:first] + pieces[last:], out[:first] + out[last:]))
+    start, end = "".join(out[:first]), "".join(out[last:])
+    blanks = len(start) - len(start.rstrip()) + len(end) - len(end.lstrip())
     passages = sum(1 for i in range(first, last) if i % 2 == 0)
     mark = f"\n\n[... {left_out} characters of the task text are not shown here: {passages} passage(s) ...]\n\n"
-    return "".join(out[:first]).rstrip() + mark + "".join(out[last:]).lstrip(), lost + left_out
+    return start.rstrip() + mark + end.lstrip(), sum(lost[:first] + lost[last:]) + left_out + blanks
 
 
 def _cut_task(b: dict, n: int) -> tuple:
     """(text, info) of the TASK section in at most `n` characters. The instructions the caller gave with the task
-    are short and are kept (at most a quarter of the room); the task itself is cut by `_cut_passages`."""
+    are short and are kept (at most a quarter of the room); the task itself is cut by `_cut_passages`. `info`:
+    {"chars": the characters of the task text, "omitted": those that are not shown, "shown": the others}; the lines
+    that mark the cuts are counted in neither."""
     full = b["task"]
     if len(full) <= n:
         return full, {"shown": len(full), "omitted": 0, "chars": len(full)}
     main, extra = b.get("task_main", full), b.get("task_extra", "")
-    tail = _TASK_EXTRA + _cut(extra, max(n // 4, 80)) if extra else ""
+    tail, lost_extra = "", 0
+    if extra:
+        cut, lost_extra = _cut_counted(extra, max(n // 4, 80))
+        tail = _TASK_EXTRA + cut
     text, lost = _cut_passages(main, max(n - len(tail), 0))
-    text += tail
+    text, lost = text + tail, lost + lost_extra
     if len(text) > n:
-        text = _cut(full, n)
-    return text, {"shown": len(text), "omitted": max(len(full) - len(text), lost), "chars": len(full)}
+        text, lost = _cut_counted(full, n)
+    return text, {"shown": len(full) - lost, "omitted": lost, "chars": len(full)}
 
 
 def _boundary(lines: list, k: int, level: int) -> bool:
@@ -540,15 +815,15 @@ def _boundary(lines: list, k: int, level: int) -> bool:
     return not before.strip() or bool(_DEFINITION.match(line)) or line.startswith("@")
 
 
-def _cut_code(text: str, n: int) -> tuple:
+def _cut_code(text: str, n: int, width: Optional[int] = None) -> tuple:
     """(numbered text, omitted): one script with its line numbers in at most `n` characters. Whole when it fits.
     Else its beginning (three fifths of the room) and its end are kept and one run of lines between them is left
     out, replaced by a line that names it; `omitted` is [[first, last]] of that run, 1-based ([] for a whole
     script, the whole script when `n` has no room for any of it). The run starts and ends where a function, a class
     or a block after a blank line begins, when such a place uses at least half of the room; else after a blank
-    line; else at any line."""
+    line; else at any line. `width`: the width of the line numbers, when the script goes on beyond `text`."""
     lines = text.splitlines()
-    w = len(str(len(lines)))
+    w = width or len(str(len(lines)))
     numbered = [f"{i + 1:>{w}}| {line}" for i, line in enumerate(lines)]
     upto = [0]                                              # upto[k]: the characters of the first k lines
     for x in numbered:
@@ -577,75 +852,177 @@ def _cut_code(text: str, n: int) -> tuple:
     return "\n".join(numbered[:h] + [mark] + numbered[t:]), [[h + 1, t]]
 
 
-def _render_code(files: list, allowance: int) -> tuple:
-    """(text, info) of the scripts a review must read (`_order_code`: the steps' scripts and what they use) in at
-    most `allowance` characters. The text opens with a line that says the scripts are whole, or with the list of
-    the line ranges that are not shown and the functions and classes that begin in them. When the scripts do not
-    fit, every script gets the same room and the shorter ones stay whole (`_cut_code` cuts the others).
-    `info`: {"shown", "omitted" (characters, with line numbers), "whole", "files": [{"path", "role", "lines",
-    "chars", "shown", "omitted_lines"}]}."""
-    if not files:
+def _not_read(not_read: dict) -> str:
+    """In words: how many source files a review did not read, and why."""
+    n = not_read.get("files")
+    return ((f"{n} more source file(s) of the run directory were not read" if n
+             else "source files of the run directory may not have been read") + f" ({not_read.get('why')})")
+
+
+def _render_code(files: list, allowance: int, not_read: Optional[dict] = None) -> tuple:
+    """(text, info) of the code of a review (`_order_code`: the steps' scripts, what they use, every other source
+    file) in at most `allowance` characters.
+
+    The text opens with a line that says every file is shown whole, or with the list of the line ranges that are
+    not shown and the functions and classes that begin in them. When the files do not all fit:
+    - the steps' scripts come first and share the room equally, the shorter ones staying whole (`_cut_code` cuts
+      the others);
+    - then the files a step uses, then the other source files, each whole when it fits in the room that is left;
+      the first that does not fit is cut to what the others leave, and the rest of those that do not fit are not
+      shown and are named.
+    A file that was read in part (`_read_code`) is shown as far as it was read, and the lines beyond are listed as
+    not shown. `not_read` (`collect`'s `code_not_read`) names the source files that were not read at all.
+
+    `info`: {"shown", "omitted" (characters, with line numbers), "whole" (every line of every source file is in
+    the text), "files": [{"path", "role", "lines", "chars", "shown", "omitted_lines", "also"?, "unread_bytes"?}]}."""
+    if not files and not not_read:
         return "(no code)", {"shown": 0, "omitted": 0, "whole": True, "files": []}
-    whole = [number_lines(c["text"]) for c in files]
-    rows = [{"path": c["path"], "role": c.get("role", "script"), "lines": len(c["text"].splitlines()),
-             "chars": len(x), "shown": len(x), "omitted_lines": []} for c, x in zip(files, whole)]
-
-    def assemble(bodies, opening):
-        return opening + "\n\n" + "\n\n".join(f"=== {c['path']} ===\n{x}" for c, x in zip(files, bodies))
-
-    listing = "; ".join(f"{r['path']} ({r['lines']} lines)" for r in rows)
-    text = assemble(whole, f"[Every script of this section is shown whole: {listing}]")
-    if len(text) <= allowance:
-        return text, {"shown": sum(r["chars"] for r in rows), "omitted": 0, "whole": True, "files": rows}
-    frame = sum(len(c["path"]) + 24 for c in files)
-    opening_room = 400 + 300 * len(files)
-    room = max(allowance - frame - opening_room, 0)
-    lo, hi = 0, max(r["chars"] for r in rows)
-    while lo < hi:                                          # the same room for every script, the largest that fits
-        mid = (lo + hi + 1) // 2
-        lo, hi = (mid, hi) if sum(min(r["chars"], mid) for r in rows) <= room else (lo, mid - 1)
-    bodies, cut_lines = [], []
-    for c, r in zip(files, rows):
-        body, omitted = _cut_code(c["text"], lo)
-        bodies.append(body or "(not shown)")
-        r["shown"], r["omitted_lines"] = len(body), omitted
-        if omitted:
-            src = c["text"].splitlines()
-            names = [m.group(1) for a, z in omitted for line in src[a - 1:z] for m in [_DEFINITION.match(line)] if m]
-            named = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
-            ranges = ", ".join(f"{a}-{z}" for a, z in omitted)
-            line = f"- {c['path']}: lines {ranges} of {r['lines']}"
-            cut_lines.append(line + (f" (functions and classes that begin in them: {named})" if names else ""))
-            cut_lines[-1] = cut_lines[-1] if len(cut_lines[-1]) <= 290 else cut_lines[-1][:286] + "...)"
-    shown_whole = "; ".join(f"{r['path']} ({r['lines']} lines)" for r in rows if not r["omitted_lines"])
-    opening = ("[NOT ALL OF THE CODE IS SHOWN. Lines that are not shown:\n" + "\n".join(cut_lines) + "\n"
-               + (f"Shown whole: {shown_whole[:200]}\n" if shown_whole else "")
-               + "You have not read these lines: name under `not_seen` every range a check of yours needed.]")
-    info = {"shown": sum(r["shown"] for r in rows), "omitted": sum(r["chars"] - r["shown"] for r in rows),
-            "whole": False, "files": rows}
-    return assemble(bodies, opening), info
-
-
-def _other_scripts(files: list, allowance: int) -> tuple:
-    """(text, info) of the scripts that no step ran: whole, with line numbers, as many as fit, the newest first;
-    the others are named. A script of this kind is never shown in part."""
-    rows, parts, used = [], [], 80
+    rows, widths, marks = [], [], []
     for c in files:
-        text = number_lines(c["text"])
-        cost = len(text) + len(c["path"]) + 12
+        lines = c.get("lines", len(c["text"].splitlines()))
+        w = len(str(max(lines, 1)))
+        unread = c.get("unread")
+        mark = ""
+        if unread:
+            mark = (f"{'':>{w}}| ...[lines {unread[0]}-{unread[1]} of this file were not read: it holds "
+                    f"{c.get('bytes')} bytes and a review reads the first {c.get('read_bytes')}]...")
+        row = {"path": c["path"], "role": c.get("role", "script"), "lines": lines,
+               "chars": len(number_lines(c["text"], w)), "shown": 0, "omitted_lines": []}
+        if c.get("also"):
+            row["also"] = list(c["also"])
+        if unread:
+            row["unread_bytes"] = max(int(c.get("bytes") or 0) - int(c.get("read_bytes") or 0), 0)
+        rows.append(row)
+        widths.append(w)
+        marks.append(mark)
+
+    def title(c):
+        return c["path"] + (f" (the same content: {_some(c['also'], 6, 300)})" if c.get("also") else "")
+
+    frames = [len(title(c)) + 12 + (len(m) + 1 if m else 0) for c, m in zip(files, marks)]
+
+    def render(limits):
+        """The text with file i in at most `limits[i]` characters (None: not shown)."""
+        bodies = []
+        for c, r, w, m, limit in zip(files, rows, widths, marks, limits):
+            unread = c.get("unread")
+            if limit is None:
+                body, omitted = "", ([[1, r["lines"]]] if r["lines"] else [])
+            else:
+                body, omitted = _cut_code(c["text"], limit, w)
+                if unread and not body:
+                    omitted = [[1, r["lines"]]]
+                elif unread and omitted and omitted[-1][1] >= unread[0] - 1:
+                    omitted = omitted[:-1] + [[omitted[-1][0], unread[1]]]
+                elif unread:
+                    omitted = omitted + [list(unread)]
+            r["shown"], r["omitted_lines"] = len(body), omitted
+            bodies.append(body + ("\n" + m if m and body else ""))
+        cut = [(c, r) for c, r in zip(files, rows) if r["omitted_lines"]]
+        if not cut and not not_read:
+            listing = _some([f"{r['path']} ({r['lines']} lines)" for r in rows], 40, 1200)
+            opening = f"[Every script of this section is shown whole: {listing}]"
+        else:
+            listed = []
+            for c, r in cut[:_CUT_LISTED]:
+                ranges = ", ".join(f"{a}-{z}" for a, z in r["omitted_lines"])
+                src = c["text"].splitlines()
+                names = [m.group(1) for a, z in r["omitted_lines"] for line in src[a - 1:z]
+                         for m in [_DEFINITION.match(line)] if m]
+                named = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+                line = f"- {r['path']}: lines {ranges} of {r['lines']}"
+                line += f" (functions and classes that begin in them: {named})" if names else ""
+                line += " (the file was read in part)" if c.get("unread") else ""
+                listed.append(line if len(line) <= 290 else line[:286] + "...)")
+            if len(cut) > _CUT_LISTED:
+                rest = [f"{r['path']} ({r['lines']} lines)" for _, r in cut[_CUT_LISTED:]]
+                listed.append(f"- and lines of {len(rest)} more file(s): {_some(rest, 12, 500)}")
+            if not_read:
+                listed.append(f"- {_not_read(not_read)}: {_some(list(not_read.get('paths') or []), 8, 400)}")
+            whole = [f"{r['path']} ({r['lines']} lines)" for r in rows if not r["omitted_lines"]]
+            opening = ("[NOT ALL OF THE CODE IS SHOWN. Lines that are not shown:\n" + "\n".join(listed) + "\n"
+                       + (f"Shown whole: {_some(whole, 12, 300)}\n" if whole else "")
+                       + "You have not read these lines: name under `not_seen` every range a check of yours needed.]")
+        shown = [f"=== {title(c)} ===\n{x}" for c, r, x in zip(files, rows, bodies) if x or not r["omitted_lines"]]
+        return opening + ("\n\n" if shown else "") + "\n\n".join(shown)
+
+    def info():
+        return {"shown": sum(r["shown"] for r in rows), "omitted": sum(r["chars"] - r["shown"] for r in rows),
+                "whole": not not_read and not any(r["omitted_lines"] for r in rows), "files": [dict(r) for r in rows]}
+
+    text = render([_BIG] * len(files))
+    if len(text) <= allowance:
+        return text, info()
+    opening_room = 500 + 300 * min(len(files), _CUT_LISTED) + (600 if len(files) > _CUT_LISTED else 0) \
+        + (700 if not_read else 0)
+    steps = [i for i, r in enumerate(rows) if r["role"] in ("step", "script")]
+    spare = 0
+    for _ in range(6):
+        room = max(allowance - opening_room - spare, 0)
+        limits: list = [None] * len(files)
+        first: list = []
+
+        def cost(lim):
+            return sum(min(rows[i]["chars"], lim) + frames[i] for i in steps)
+
+        if steps and cost(0) <= room:
+            lo, hi = 0, max(rows[i]["chars"] for i in steps)
+            while lo < hi:                              # the same room for every script, the largest that fits
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if cost(mid) <= room else (lo, mid - 1)
+            if lo >= 2 * _FILE_MIN or lo >= max(rows[i]["chars"] for i in steps):
+                first = steps
+                for i in first:
+                    limits[i] = lo
+                room -= cost(lo)
+            # else: so many scripts that an equal share shows nothing of any; they are taken one by one, below
+        waits = None                                    # the first file that does not fit whole
+        for i in range(len(files)):
+            if i in first:
+                continue
+            need = rows[i]["chars"] + frames[i]
+            if need <= room:
+                limits[i], room = rows[i]["chars"], room - need
+            elif waits is None:
+                waits = i
+        if waits is not None and room - frames[waits] >= 2 * _FILE_MIN:
+            limits[waits] = room - frames[waits]
+        text = render(limits)
+        if len(text) <= allowance:
+            return text, info()
+        spare += len(text) - allowance + 40
+    text = render([None] * len(files))
+    if len(text) > allowance:
+        text = ("[NOT ALL OF THE CODE IS SHOWN: this prompt has no room for the code, nor for the list of its "
+                f"{len(files)} file(s). Name the code under `not_seen`.]")
+    return text, info()
+
+
+def _earlier(files: list, allowance: int) -> tuple:
+    """(text, info) of the earlier versions of steps' scripts (`_order_code`'s "earlier"), each as the unified diff
+    that turns it into the script that replaced it: whole, as many as fit; the others are named. A diff is never
+    shown in part. `info`: {"shown", "omitted", "files": [{"path", "role", "replaced_by", "lines", "chars" (of the
+    diff), "shown", "omitted_lines"}]}; a version whose diff is not shown has all of its lines omitted."""
+    rows, parts, used = [], [], 420
+    for c in files:
+        cost = len(c["diff"]) + len(c["path"]) + len(c["replaced_by"]) + 60
         show = used + cost + 260 <= allowance
-        rows.append({"path": c["path"], "chars": len(text), "shown": len(text) if show else 0})
+        rows.append({"path": c["path"], "role": "earlier", "replaced_by": c["replaced_by"], "lines": c["lines"],
+                     "chars": len(c["diff"]), "shown": len(c["diff"]) if show else 0,
+                     "omitted_lines": [] if show else [[1, c["lines"]]]})
         if show:
-            parts.append(f"=== {c['path']} ===\n{text}")
+            parts.append(f"=== {c['path']} ({c['lines']} lines), replaced by {c['replaced_by']} ===\n{c['diff']}")
             used += cost
     out = ""
     if parts:
-        out = "\n\n--- scripts in the run directory that no step ran, shown whole ---\n\n" + "\n\n".join(parts)
+        out = ("\n\n--- earlier versions of scripts shown above, each as the unified diff that turns it into the "
+               "script that replaced it: a line with \"-\" stands in the earlier version only, a line with \"+\" in "
+               "its replacement only, and every line the diff does not show is the same in both ---\n\n"
+               + "\n\n".join(parts))
     hidden = [r for r in rows if not r["shown"]]
     if hidden and allowance >= 340:
-        names = "; ".join(f"{r['path']} ({r['chars']} characters)" for r in hidden)
-        names = names if len(names) <= 190 else names[:187] + "..."
-        out += f"\n\n[{len(hidden)} script(s) that no step ran are not shown for space: {names}]"
+        names = _some([f"{r['path']} (replaced by {r['replaced_by']})" for r in hidden], 6, 200)
+        out += f"\n\n[{len(hidden)} earlier version(s) of a step's script are not shown for space: {names}]"
     return out, {"shown": sum(r["shown"] for r in rows), "omitted": sum(r["chars"] - r["shown"] for r in rows),
                  "files": rows}
 
@@ -668,25 +1045,41 @@ def _loops(rows: list, allowance: int) -> tuple:
     return out, {"shown": keep, "omitted": full - keep, "level": len(_LEVELS) - 1, "cut": True}
 
 
-def _followup(previous: Optional[dict], allowance: int) -> tuple:
-    """(text, info) of the section of a review that follows a fix: the previous round's findings, whole, and the
-    delivered files as they were before the fix, fitted in what `allowance` leaves (`_fit`). ("", None) for a
-    first review."""
+def _followup(previous: Optional[dict], allowance: int, cap: int = 8000) -> tuple:
+    """(text, info) of the section of a review that follows a fix, in at most `allowance` characters (when that
+    holds the section's own text and a few lines): the previous round's findings, then the delivered files as they
+    were before the fix, fitted in what is left (`_fit`, files with the same content once). The findings are whole
+    up to `_FINDING_MAX` characters each; when they do not fit they all get the same room, each cut in its middle
+    with the cut marked. ("", None) for a first review. `info`: {"shown", "omitted", "files", "findings",
+    "findings_omitted" (characters)}."""
     if not previous or not previous.get("findings"):
         return "", None
-    findings = "\n".join(format_findings(previous["findings"]))
-    frame = len(WORKFLOW_YAML["review_followup"].format(findings=findings, before=""))
-    files = [{"path": p, "text": str(t)} for p, t in (previous.get("delivered") or {}).items()]
-    before, rows = _fit(files, max(allowance - frame - 40, 0), 8000)
+    form = WORKFLOW_YAML["review_followup"]
+    frame = len(form.format(findings="", before=""))
+    lines = format_findings(previous["findings"])
+    room = max(allowance - frame - 60, 0)
+    c = _FINDING_MAX
+    if sum(min(len(x), c) + 1 for x in lines) > room:
+        lo, hi = 0, _FINDING_MAX
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if sum(min(len(x), mid) + 1 for x in lines) <= room else (lo, mid - 1)
+        c = lo
+    cut = [_cut_counted(x, c) for x in lines]
+    lost = sum(n for _, n in cut)
+    findings = "\n".join(x or "[this finding is not shown for space]" for x, _ in cut)
+    files = _once({p: str(t) for p, t in (previous.get("delivered") or {}).items()})
+    before, rows = _fit(files, max(allowance - frame - len(findings) - 60, 0), cap)
     none = f"(not shown for space: {len(files)} file(s))" if files else "(no delivered file was recorded)"
-    text = WORKFLOW_YAML["review_followup"].format(findings=findings, before=before or none)
-    return text, {"shown": len(text), "omitted": sum(r["chars"] - r["shown"] for r in rows), "files": rows}
+    text = form.format(findings=findings, before=before or none)
+    return text, {"shown": len(text), "omitted": sum(r["chars"] - r["shown"] for r in rows) + lost, "files": rows,
+                  "findings": len(lines), "findings_omitted": lost}
 
 
 def render_followup(previous: Optional[dict]) -> str:
     """The section of a review that follows a fix: the previous round's findings and the delivered files as they were
     before the fix (`previous`: {"findings": [...], "delivered": {path: text}}). "" for a first review."""
-    return _followup(previous, 10 ** 9)[0]
+    return _followup(previous, _BIG)[0]
 
 
 def _state_of(rows: list, what: str) -> str:
@@ -699,7 +1092,7 @@ def _state_of(rows: list, what: str) -> str:
         return f"whole ({len(rows)} {what})."
 
     def some(names):
-        return "; ".join(names[:6]) + (f"; and {len(names) - 6} more" if len(names) > 6 else "")
+        return _some(names, 6, 500)
 
     return ((f"cut where marked: {some(cut)}. " if cut else "") + (f"Not shown: {some(hidden)}. " if hidden else "")
             + (f"The other {len(rows) - len(cut) - len(hidden)} whole." if len(rows) > len(cut) + len(hidden) else "")
@@ -709,24 +1102,28 @@ def _state_of(rows: list, what: str) -> str:
 def _notice(b: dict, info: dict, limit: int = _NOTICE_MAX) -> str:
     """The list of the parts of a prompt, for the reviewer: which are whole, which are cut and where, which files
     are not shown and why. At most `limit` characters."""
-    task, code, loops = info["task"], info["code"], info["transcript"]
+    task, code, loops, earlier = info["task"], info["code"], info["transcript"], info["earlier_versions"]["files"]
     lines = ["- TASK: whole." if not task["omitted"] else
-             f"- TASK: cut. {task['omitted']} of its {task['chars']} characters are not shown; "
-             "each cut is marked where it was made."]
+             f"- TASK: cut. {task['omitted']} of its {task['chars']} characters are not shown; each cut is marked "
+             "where it was made. A definition or a requirement may stand in what is not shown: name the cut under "
+             "`not_seen` when a check of yours needed it."]
     cut = [f"{r['path']} lines " + ", ".join(f"{a}-{z}" for a, z in r["omitted_lines"]) + f" of {r['lines']}"
            for r in code["files"] if r["omitted_lines"]]
-    if not code["files"]:
+    cut += [f"{r['path']} (an earlier version of {r['replaced_by']}), all {r['lines']} lines" for r in earlier
+            if r["omitted_lines"]]
+    not_read = b.get("code_not_read")
+    if not_read:
+        cut.append(_not_read(not_read))
+    as_diff = [r for r in earlier if not r["omitted_lines"]]
+    diffs = (f" {len(as_diff)} earlier version(s) of a step's script are shown as the diff that turns each into the "
+             "script that replaced it." if as_diff else "")
+    if not code["files"] and not earlier and not not_read:
         lines.append("- CODE: no script was found.")
     elif not cut:
-        lines.append(f"- CODE: whole. Every line of the {len(code['files'])} script(s) is shown.")
+        lines.append(f"- CODE: whole. Every line of the {len(code['files'])} script(s) is shown.{diffs}")
     else:
-        lines.append("- CODE: NOT WHOLE. Not shown: " + "; ".join(cut[:8])
-                     + (f"; and {len(cut) - 8} more" if len(cut) > 8 else "")
-                     + ". The CODE section lists these ranges again.")
-    hidden = [r["path"] for r in info["other_scripts"]["files"] if not r["shown"]]
-    if hidden:
-        lines.append("- Scripts that no step ran, not shown: " + "; ".join(hidden[:6])
-                     + (f"; and {len(hidden) - 6} more" if len(hidden) > 6 else "") + ".")
+        lines.append("- CODE: NOT WHOLE. Not shown: " + _some(cut, 8, 900)
+                     + f". The CODE section lists these ranges again.{diffs}")
     if not loops["shown"] and not loops["omitted"]:
         tr = "no transcript of the work was recorded."
     elif not loops["shown"]:
@@ -742,65 +1139,88 @@ def _notice(b: dict, info: dict, limit: int = _NOTICE_MAX) -> str:
     lines.append("- ENGINEERS' ACCOUNTS AND REPORTS: " + _state_of(info["reports"]["files"], "file(s)"))
     lines.append("- DELIVERED FILES: " + _state_of(info["delivered"]["files"], "file(s)"))
     if b.get("task_copies"):
-        lines.append("- Not among the delivered files, because their content is the task text shown under TASK: "
-                     + "; ".join(b["task_copies"][:8]) + ".")
+        lines.append("- Files that add nothing to the task text shown under TASK, each listed with a note in the "
+                     "place of a second copy of that text: " + _some(list(b["task_copies"]), 8, 400) + ".")
+    if b.get("repeats_task"):
+        lines.append("- Files that repeat the task text and add to it, shown without the repeated text: "
+                     + _some(list(b["repeats_task"]), 8, 400) + ".")
     if info["inputs"]["files"]:
         lines.append("- INPUT FILES (in the run directory before the work began and unchanged since; not "
                      "deliverables): " + _state_of(info["inputs"]["files"], "file(s)"))
     if b.get("excluded"):
-        lines.append("- Left out by the caller's setting, not shown: " + "; ".join(b["excluded"][:8])
-                     + (f"; and {len(b['excluded']) - 8} more" if len(b["excluded"]) > 8 else "") + ".")
+        lines.append("- Left out by the caller's setting, not shown: " + _some(list(b["excluded"]), 8, 400) + ".")
     if info.get("previous_round"):
-        lines.append("- THE PREVIOUS REVIEW ROUND, delivered files before the change: "
-                     + _state_of(info["previous_round"]["files"], "file(s)"))
+        prev = info["previous_round"]
+        lines.append("- THE PREVIOUS REVIEW ROUND: its findings are "
+                     + (f"cut where marked ({prev['findings_omitted']} characters are not shown)"
+                        if prev.get("findings_omitted") else "whole")
+                     + "; delivered files before the change: " + _state_of(prev["files"], "file(s)"))
     text = "\n".join(lines)
     return text if len(text) <= limit else text[:limit - 60] + "\n[... the list is longer than shown]"
 
 
 def build(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDINGS,
-          previous: Optional[dict] = None) -> tuple:
-    """(prompt, shown): the reviewer's prompt within `budget` characters, and the record of what it shows.
+          previous: Optional[dict] = None, reserve: int = 0) -> tuple:
+    """(prompt, shown): the reviewer's prompt within `budget` characters, of which `reserve` are kept free (for the
+    note of a second attempt), and the record of what it shows.
 
-    The scripts of the steps, and the scripts those use, are placed first and whole (`_order_code`). Every other
-    part starts at the size it would like and gives up space in this order, each down to a floor before the next
-    one is touched, and all of them down to a second, lower floor before a line of code is left out:
+    The code is placed first and whole: the newest script of every step, the files those use, every other source
+    file of the run directory (`_order_code`). Every other part starts at the size it would like and gives up
+    space in this order, each down to a floor before the next one is touched, and all of them down to a second,
+    lower floor before a line of that code is left out:
     1. the files that were in the run directory before the work began (to nothing);
-    2. the scripts that no step ran, the small output files and the loop transcripts (to nothing);
+    2. the small output files and the loop transcripts (to nothing);
     3. the output of the final run of each step's script (the floor keeps its end);
-    4. the task (`_cut_task`: its long passages first; the floor keeps the statement);
-    5. the section of the previous round, the delivered files, and the engineers' accounts and reports.
-    Only then is the code cut (`_render_code`), and the prompt says which lines are missing.
+    4. the earlier versions of steps' scripts, which are history and are shown as diffs (`_earlier`; to nothing);
+    5. the task (`_cut_task`: its long passages first; the floor keeps the statement);
+    6. the section of the previous round, the delivered files, and the engineers' accounts and reports.
+    Only then is the code cut (`_render_code`: the steps' scripts last), and the prompt says which lines are
+    missing. Room that is left when everything has its size goes to the delivered files, then to those of the
+    previous round, which are otherwise shown in at most 8,000 characters each.
 
     `shown`: {"budget_chars", "chars", "code_whole", "omitted_code": [{"path", "lines": [[first, last]],
-    "of_lines"}], "parts": {name: {"shown", "omitted", ...}}, "not_delivered": {"task_copies", "inputs",
-    "excluded"}}, and, when code was cut, "whole_code_needs_chars": a budget that shows all of it. `shown` and
-    `omitted` of a part are characters of the part as it would be shown whole."""
+    "of_lines", "replaced_by"?, "unread_bytes"?}], "code_not_read"?, "task_cut", "task_omitted_chars", "parts":
+    {name: {"shown", "omitted", ...}}, "task_copies", "repeats_task", "not_delivered": {"inputs", "excluded"}},
+    and, when code was left out that a larger budget would show, "whole_code_needs_chars": a budget that shows all
+    of it. `code_whole` is true only when every line of every source file of the run directory is in the prompt
+    (an earlier version of a step's script: its whole diff). `shown` and `omitted` of a part are characters of
+    the part as it would be shown whole."""
     head = WORKFLOW_YAML["review"].format(max=max_findings)
-    big = 10 ** 9
-    step_code = [c for c in b["code"] if c.get("role") != "other"]
-    spare_code = [c for c in b["code"] if c.get("role") == "other"]
+    room = max(budget - reserve, 0)
+    code = [c for c in b["code"] if c.get("role") != "earlier"]
+    earlier = [c for c in b["code"] if c.get("role") == "earlier"]
+    not_read = b.get("code_not_read")
     rows = _loop_rows(b["work_dir"])
     logs = _run_logs(b["work_dir"])
-    other = "; ".join(b["other"][:60]) or "none"
+    other = _some(list(b["other"]), 60, _OTHER_MAX) or "none"
     reports = b["reports"][:8]
+    follows = bool(previous and previous.get("findings"))
+    if follows:
+        # The record of the round before may hold files that add nothing to the task text: shown as now (`as_shown`).
+        norms = _norm(b["task"]), _norm(b.get("task_main", b["task"]))
+        previous = {**previous, "delivered": {path: as_shown(str(text), *norms)[1]
+                                              for path, text in (previous.get("delivered") or {}).items()}}
+    frame = len(WORKFLOW_YAML["review_followup"].format(findings="", before="")) if follows else 0
 
     def share(x):
-        return int(budget * x)
+        return int(room * x)
 
-    # name: (how it is rendered in a number of characters, the size it would like, its two floors)
+    # name: (how it is rendered in a number of characters, its two floors); every part would like all it can take.
     parts = {
-        "inputs": (lambda a: _fit(b.get("inputs") or [], min(a, share(0.15)), 8000), big, 0, 0),
-        "other_scripts": (lambda a: _other_scripts(spare_code, a), big, 0, 0),
-        "outputs": (lambda a: _fit(b["outputs"], min(a, share(0.2)), 3000), big, 0, 0),
-        "transcript": (lambda a: _loops(rows, a), big, 0, 0),
-        "run_logs": (lambda a: _fit(logs, min(a, share(0.2)), 6000, head=1 / 4), big, share(0.04), share(0.015)),
-        "task": (lambda a: _cut_task(b, a), big, share(0.2), share(0.08)),
-        "previous_round": (lambda a: _followup(previous, min(a, share(0.25))), big, share(0.08), share(0.04)),
-        "delivered": (lambda a: _fit(b["delivered"], min(a, share(0.3)), 8000), big, share(0.08), share(0.03)),
-        "reports": (lambda a: _fit(reports, min(a, share(0.15)), 6000), big, share(0.05), share(0.02)),
-        "code": (lambda a: _render_code(step_code, a), big, 0, 0),
+        "inputs": (lambda a: _fit(b.get("inputs") or [], min(a, share(0.15)), 8000), 0, 0),
+        "outputs": (lambda a: _fit(b["outputs"], min(a, share(0.2)), 3000), 0, 0),
+        "transcript": (lambda a: _loops(rows, a), 0, 0),
+        "run_logs": (lambda a: _fit(logs, min(a, share(0.2)), 6000, head=1 / 4), share(0.04), share(0.015)),
+        "earlier_versions": (lambda a: _earlier(earlier, a), 0, 0),
+        "task": (lambda a: _cut_task(b, a), share(0.2), share(0.08)),
+        "previous_round": (lambda a: _followup(previous, min(a, share(0.25))),
+                           max(share(0.08), frame + 900) if follows else 0,
+                           max(share(0.04), frame + 500) if follows else 0),
+        "delivered": (lambda a: _fit(b["delivered"], min(a, share(0.3)), 8000), share(0.08), share(0.03)),
+        "reports": (lambda a: _fit(reports, min(a, share(0.15)), 6000), share(0.05), share(0.02)),
+        "code": (lambda a: _render_code(code, a, not_read), 0, 0),
     }
-    liked = {name: fn(like) for name, (fn, like, _, _) in parts.items()}
+    liked = {name: fn(_BIG) for name, (fn, _, _) in parts.items()}
 
     def allocate(notice_room):
         """(texts, info, the budget that would hold all of the code) with `notice_room` characters kept for the
@@ -808,13 +1228,21 @@ def build(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDIN
         texts = {name: x[0] for name, x in liked.items()}
         info = {name: x[1] for name, x in liked.items()}
         fixed = len(head) + notice_room + _FRAME + len(other)
-        # The second floors of the other parts take at most 0.185 of a budget: this one holds them and the code.
-        enough = int((fixed + len(texts["code"])) / 0.8) + 1
+        # The second floors of the other parts take at most 0.185 of a budget (and the section of a previous
+        # round its own text): this one holds them and the code. With earlier versions, which give way before
+        # the task does, it also holds the task and the parts after it at the size they would like.
+        base = (len(head) + _NOTICE_MAX + _FRAME + len(other) + len(texts["code"])
+                + (frame + 500 if follows else 0))
+        enough = int(base / 0.8) + 1
+        if earlier:
+            wide = (len(b["task"]) + len(_followup(previous, _BIG)[0]) + len(_fit(b["delivered"], _BIG, 8000)[0])
+                    + len(_fit(reports, _BIG, 6000)[0]))
+            enough = max(enough, int((base + len(texts["earlier_versions"]) + wide) / 0.96) + 1)
 
         def over():
-            return fixed + sum(len(x) for x in texts.values()) - budget
+            return fixed + sum(len(x) for x in texts.values()) - room
 
-        for floor in (2, 3):
+        for floor in (1, 2):
             for name in parts:
                 if name == "code" or over() <= 0:
                     continue
@@ -824,12 +1252,29 @@ def build(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDIN
                     texts[name], info[name] = parts[name][0](target)
         if over() > 0:
             texts["code"], info["code"] = parts["code"][0](max(len(texts["code"]) - over(), 0))
+            for _ in range(3):
+                # A cut keeps room for the list of what it left out; what that list did not take goes back.
+                if info["code"]["whole"] or -over() < 200:
+                    break
+                wider = parts["code"][0](len(texts["code"]) - over())
+                if len(wider[0]) > len(texts["code"]) - over() or len(wider[0]) <= len(texts["code"]):
+                    break
+                texts["code"], info["code"] = wider
+        # Room that nothing asked for: the delivered files, then those of the previous round, beyond their cap.
+        if -over() > 400 and any(r["shown"] < r["chars"] for r in info["delivered"]):
+            wider = _fit(b["delivered"], len(texts["delivered"]) - over() - 200, _BIG)
+            if len(wider[0]) <= len(texts["delivered"]) - over():
+                texts["delivered"], info["delivered"] = wider
+        if follows and -over() > 400 and any(r["shown"] < r["chars"] for r in info["previous_round"]["files"]):
+            wider = _followup(previous, len(texts["previous_round"]) - over() - 200, _BIG)
+            if len(wider[0]) <= len(texts["previous_round"]) - over():
+                texts["previous_round"], info["previous_round"] = wider
         for name in ("inputs", "outputs", "run_logs", "delivered", "reports"):
             files = info[name]
             info[name] = {"shown": sum(r["shown"] for r in files),
                           "omitted": sum(r["chars"] - r["shown"] for r in files), "files": files}
         info["instructions"] = {"shown": len(head), "omitted": 0}
-        return texts, info, enough
+        return texts, info, enough + reserve
 
     texts, info, enough = allocate(_NOTICE_MAX)
     notice = _notice(b, info)
@@ -840,7 +1285,7 @@ def build(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDIN
         notice = _notice(b, info, len(notice) + 400)
     tr = "\n\n".join(x for x in (texts["transcript"], texts["run_logs"]) if x)
     prompt = (f"{head}\n\n##### WHAT THIS PROMPT SHOWS #####\n{notice}\n\n##### TASK #####\n{texts['task']}\n\n"
-              f"##### CODE (line numbers added) #####\n{texts['code']}{texts['other_scripts']}\n\n"
+              f"##### CODE (line numbers added) #####\n{texts['code']}{texts['earlier_versions']}\n\n"
               f"##### TRANSCRIPT: what was run and what was printed #####\n{tr or '(none)'}\n\n"
               f"##### SMALL OUTPUT FILES #####\n{texts['outputs'] or 'none'}\n\n"
               f"##### OTHER FILES (not shown) #####\n{other}\n\n"
@@ -851,14 +1296,21 @@ def build(b: dict, budget: int = BUDGET["small"], max_findings: int = MAX_FINDIN
               + (f"\n{texts['previous_round']}\n" if texts["previous_round"] else ""))
     if info["previous_round"] is None:
         del info["previous_round"]
-    shown = {"budget_chars": budget, "chars": len(prompt), "code_whole": info["code"]["whole"],
-             "omitted_code": [{"path": r["path"], "lines": r["omitted_lines"], "of_lines": r["lines"]}
-                              for r in info["code"]["files"] if r["omitted_lines"]],
+    omitted = [{"path": r["path"], "lines": r["omitted_lines"], "of_lines": r["lines"],
+                **{k: r[k] for k in ("replaced_by", "unread_bytes") if r.get(k)}}
+               for r in info["code"]["files"] + info["earlier_versions"]["files"] if r["omitted_lines"]]
+    shown = {"budget_chars": budget, "chars": len(prompt),
+             "code_whole": info["code"]["whole"] and not omitted and not not_read, "omitted_code": omitted,
+             "task_cut": bool(info["task"]["omitted"]), "task_omitted_chars": info["task"]["omitted"],
              "parts": info,
-             "not_delivered": {"task_copies": list(b.get("task_copies") or []),
-                               "inputs": [f["path"] for f in b.get("inputs") or []],
+             "task_copies": list(b.get("task_copies") or []), "repeats_task": list(b.get("repeats_task") or []),
+             "not_delivered": {"inputs": [f["path"] for f in b.get("inputs") or []],
                                "excluded": list(b.get("excluded") or [])}}
-    if not shown["code_whole"]:
+    if reserve:
+        shown["reserved_chars"] = reserve
+    if not_read:
+        shown["code_not_read"] = dict(not_read)
+    if not shown["code_whole"] and not not_read and not any(c.get("unread") for c in b["code"]):
         shown["whole_code_needs_chars"] = enough
     return prompt, shown
 
@@ -985,6 +1437,22 @@ def _not_seen(values: list, strict: bool):
     return out[:_NOT_SEEN_MAX]
 
 
+# What makes a text under `not_seen` read like a finding and not like the name of a part: an equals sign (an equation,
+# an assignment), or a word that states a fault. Braces that read like an object do too (`_object_braces`).
+_STATES_A_FAULT = re.compile(
+    r"=|\b(wrong(ly)?|incorrect(ly)?|inverted|swapped|mistake\w*|bug|should|instead of|contradict\w*|mismatch\w*|"
+    r"inconsisten\w*|double[- ]count\w*|applied twice|off by|overestimat\w*|underestimat\w*|violat\w*)\b", re.I)
+
+
+def finding_candidates(not_seen: list) -> list:
+    """The texts of an ok block's `not_seen` that say more than which part was not shown: they read like a
+    finding (`_STATES_A_FAULT`, or braces that read like an object). The list is for naming parts, and a problem
+    written there was given no title, no evidence and no check step: it is recorded as a candidate, and the ok
+    that carries it is never the ok of a full review. A text that only names a part holds none of these signs;
+    one that is taken for a candidate by mistake changes the record's wording, not the verdict."""
+    return [x for x in not_seen if _STATES_A_FAULT.search(x) or _object_braces(x, len(x))]
+
+
 def _read_block(pairs: list) -> tuple:
     """(verdict, findings, malformed, why, not_seen) of one JSON object that names `verdict` or `findings`, from
     the pairs of its outermost level. Keys are compared without regard to case.
@@ -1098,8 +1566,9 @@ def _object_braces(text: str, stop: int) -> bool:
 
 def read_reply(text: str) -> tuple:
     """(parsed, why): what a review's reply says. `parsed` is {"verdict": "ok" or "findings", "findings": [...],
-    "malformed_entries": n}, with "not_seen": [...] when the block names parts the reviewer was not shown, or None
-    for a reply that cannot be used, and `why` then says what is wrong with it.
+    "malformed_entries": n}, with "not_seen": [...] when the block names parts the reviewer was not shown and
+    "finding_candidates": [...] when texts of an ok block's `not_seen` read like findings (`finding_candidates`),
+    or None for a reply that cannot be used, and `why` then says what is wrong with it.
 
     Every opening brace of the reply is tried as the start of a JSON object (`_Objects`); one that starts none is
     a fragment, and an object inside another is part of it. The findings blocks are the objects that name
@@ -1161,8 +1630,10 @@ def read_reply(text: str) -> tuple:
             return None, "its ok block stands in a list"
         if not re.fullmatch(r"\s*(```)?\s*", text[end:]):
             return None, "text follows its ok block"
+    candidates = finding_candidates(unseen) if verdict == "ok" else []
     return {"verdict": verdict, "findings": findings, "malformed_entries": malformed,
-            **({"not_seen": unseen} if unseen else {})}, ""
+            **({"not_seen": unseen} if unseen else {}),
+            **({"finding_candidates": candidates} if candidates else {})}, ""
 
 
 def parse(text: str):
@@ -1295,13 +1766,14 @@ def prompt_budget(ctx, model_name: Optional[str]) -> dict:
 
 def _whole_code(bundle: dict, ctx, model_name: str, used: dict, previous: Optional[dict]) -> dict:
     """For a review whose prompt left out lines of the code: what would show all of it. {"needs_chars": a budget
-    that holds all of the code, "with": [{"budget_chars", "how", "model"?}], "note"}. `with` lists the fallback
+    that holds all of the code (None when no budget does: a file was read in part, or files were not read),
+    "with": [{"budget_chars", "how", "model"?}], "note"}. `with` lists the fallback
     model, when its budget is larger and shows every line, and the large budget likewise. Nothing is called: the
     record says what a caller can do. Never raises."""
     options: list = []
     try:
         def whole(chars):
-            return build(bundle, chars, previous=previous)[1]["code_whole"]
+            return build(bundle, chars, previous=previous, reserve=RETRY_ROOM)[1]["code_whole"]
 
         fb = fallback_model(ctx, model_name)
         size = prompt_budget(ctx, fb) if fb else None
@@ -1319,7 +1791,9 @@ def _whole_code(bundle: dict, ctx, model_name: str, used: dict, previous: Option
                          f"({o['budget_chars']} characters)" for o in options)
     else:
         note = ("no configured model or budget shows every line"
-                + (f": a prompt of about {needs} characters would" if needs else ""))
+                + (f": a prompt of about {needs} characters would" if needs else
+                   ": source files were read in part or not at all (their size or their number is above what a "
+                   "review reads)"))
     return {"needs_chars": needs, "with": options,
             "note": f"the prompt had {used['budget_chars']} characters; {note}"}
 
@@ -1453,14 +1927,20 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
     The record: `model` (the review model), `verdict` ("ok", "findings", or "no_verdict" when every attempt failed),
     `findings`, `malformed_entries` (entries of the findings block that were not findings, when there were any),
     `verdict_model` (the model whose reply gave the verdict, else None), `attempts` (how many), `attempt_records`
-    (one per attempt, see `_attempt`; the fallback's holds its own `prompt` when its budget is another),
-    `prompt_chars`, `prompt` (the budget and what the prompt shows of every part, see `build`), `seconds`, `reply`
-    (of the attempt that gave the verdict, else the last reply that was not empty), and `error` (every failure, in
-    order) when there is no verdict. With a verdict it also says how much the reviewer saw:
-    - `partial_code`: the prompt of the attempt that gave the verdict left out lines of the code; then
-      `omitted_code` ([{"path", "lines", "of_lines"}]) and `whole_code` (`_whole_code`: what would show all of it);
-    - `not_seen`: the parts the reviewer says it needed and was not shown, when it names any;
-    - `partial`: either of the two. A verdict "ok" with `partial` true is not the ok of a full review.
+    (one per attempt, see `_attempt`), `prompt_chars` and `prompt` (the budget and what the prompt shows of every
+    part, see `build`: those of the attempt that gave the verdict, else of the first; when the fallback model was
+    sent a prompt of its own, every attempt record holds the `prompt` it was sent), `seconds`, `reply` (of the
+    attempt that gave the verdict, else the last reply that was not empty), and `error` (every failure, in order)
+    when there is no verdict. Every prompt keeps `RETRY_ROOM` characters of its budget free, and the note of the
+    second attempt fits in them. With a verdict the record also says how much the reviewer saw:
+    - `partial_code`: the prompt of the attempt that gave the verdict did not hold every line of every source
+      file of the run directory; then `omitted_code` ([{"path", "lines", "of_lines"}]), `code_not_read` (when
+      source files were not read at all) and `whole_code` (`_whole_code`: what would show all of it);
+    - `task_cut`: that prompt left out part of the task text; then `task_omitted_chars` of `task_chars`. Which
+      passage of a task states a definition or a requirement cannot be told from its form, so any cut counts;
+    - `not_seen`: the parts the reviewer says it needed and was not shown, when it names any, and
+      `finding_candidates`: those of its texts that read like a finding (`finding_candidates`);
+    - `partial`: any of the three. A verdict "ok" with `partial` true is not the ok of a full review.
     Replies and exception texts are redacted. Never raises."""
     from cmbagent_lg.self_debug.loop_engineer import redact
 
@@ -1472,7 +1952,7 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
 
     def prompt_for(model):
         size = prompt_budget(ctx, model)
-        text, shown = build(bundle, size["chars"], previous=previous)
+        text, shown = build(bundle, size["chars"], previous=previous, reserve=RETRY_ROOM)
         return redact(text), {"budget": size["budget"], "context_tokens": size["context_tokens"], **shown}
 
     try:
@@ -1502,6 +1982,8 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
         why = _WHY[first["failure"]]
         if first["failure"] == "no_findings_block":
             why += f": {first.get('detail') or 'it holds no JSON object with a `findings` list'}."
+        # The note fits in the room every prompt keeps free for it.
+        why = _cut(why, RETRY_ROOM - len(WORKFLOW_YAML["review_retry"].format(why="")) - 2)
         note = WORKFLOW_YAML["review_retry"].format(why=why)
         _, parsed = attempt("thinking_off", model_name, prompt + "\n" + note, no_thinking=True)
     fb = fallback_model(ctx, model_name) if parsed is None else None
@@ -1521,14 +2003,28 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
                    verdict_model=rec["attempt_records"][-1]["model"])
         if parsed.get("malformed_entries"):
             rec["malformed_entries"] = parsed["malformed_entries"]
-        used = rec["attempt_records"][-1].get("prompt") or shown
+        last = rec["attempt_records"][-1]
+        if last.get("prompt"):
+            # The fallback answered on a prompt of its own: the review's record describes that one, and the
+            # attempts before it keep the description of theirs.
+            for a in rec["attempt_records"][:-1]:
+                a.update(prompt_chars=len(prompt), prompt=shown)
+            rec.update(prompt_chars=last["prompt_chars"], prompt=last["prompt"])
+        used = rec["prompt"]
         rec["partial_code"] = not used["code_whole"]
         if rec["partial_code"]:
             rec.update(omitted_code=used["omitted_code"],
                        whole_code=_whole_code(bundle, ctx, model_name, used, previous))
+            if used.get("code_not_read"):
+                rec["code_not_read"] = used["code_not_read"]
+        rec["task_cut"] = bool(used.get("task_cut"))
+        if rec["task_cut"]:
+            rec.update(task_omitted_chars=used["task_omitted_chars"], task_chars=used["parts"]["task"]["chars"])
         if parsed.get("not_seen"):
             rec["not_seen"] = parsed["not_seen"]
-        rec["partial"] = rec["partial_code"] or bool(parsed.get("not_seen"))
+        if parsed.get("finding_candidates"):
+            rec["finding_candidates"] = parsed["finding_candidates"]
+        rec["partial"] = rec["partial_code"] or rec["task_cut"] or bool(parsed.get("not_seen"))
     else:
         rec["error"] = "; ".join(
             f"{a['kind']} ({a['model']}): {a.get('failure')}" + (f" ({a['detail']})" if a.get("detail") else "")
@@ -1764,40 +2260,64 @@ def _clear_unavailable(state) -> tuple:
     return {"step_outcomes": outcomes, "review_unavailable": False}, cleared
 
 
-_PARTIAL_KEYS = ("review_partial", "review_partial_code", "review_omitted_code", "review_not_seen",
-                 "review_partial_note")
+_PARTIAL_KEYS = ("review_partial", "review_partial_code", "review_omitted_code", "review_task_cut",
+                 "review_not_seen", "review_finding_candidates", "review_partial_note")
 
 
 def _partial(answered: list) -> dict:
-    """How much the reviews that answered saw, for the round's record: `review_partial` (none of them was a full
-    review: each had lines of the code left out of its prompt, or named parts it was not shown), `partial_code`
-    (none of them was shown all of the code), `omitted_code` and `whole_code` (of the first, when `partial_code`),
-    `not_seen` (what any of them named) and `review_partial_note` (the reason in words, "" for a full review)."""
-    partial = bool(answered) and all(r.get("partial_code") or r.get("not_seen") for r in answered)
+    """How much the reviews that answered saw, for the round's record:
+    - `partial_code`: none of them was shown all of the code; then `omitted_code`, `code_not_read` and
+      `whole_code` of the first;
+    - `task_cut`: none of them was shown all of the task; then `task_omitted_chars` and `task_chars` of the first;
+    - `not_seen`: what any of them named, and `finding_candidates`: the texts among these that read like a
+      finding;
+    - `review_partial`: none of them was a full review (each had code or task left out of its prompt, or named a
+      part), or one of them named a part it was not shown: a second review that named none has not seen that part
+      either;
+    - `review_partial_note`: the reasons in words, "" for a full review."""
+    def full(r):
+        return not (r.get("partial_code") or r.get("task_cut") or r.get("not_seen"))
+
     partial_code = bool(answered) and all(r.get("partial_code") for r in answered)
+    task_cut = bool(answered) and all(r.get("task_cut") for r in answered)
     not_seen: list = []
+    candidates: list = []
     for r in answered:
         not_seen += [x for x in r.get("not_seen") or [] if x not in not_seen]
+        candidates += [x for x in r.get("finding_candidates") or [] if x not in candidates]
+    partial = bool(answered) and (not any(full(r) for r in answered) or bool(not_seen))
     out = {"review_partial": partial, "partial_code": partial_code,
-           "omitted_code": (answered[0].get("omitted_code") or []) if partial_code else [], "not_seen": not_seen}
+           "omitted_code": (answered[0].get("omitted_code") or []) if partial_code else [],
+           "task_cut": task_cut, "not_seen": not_seen, "finding_candidates": candidates}
     why = []
     if partial_code:
-        lines = "; ".join(f"{o.get('path')} lines " + ", ".join(f"{a}-{z}" for a, z in o.get("lines") or [])
-                          for o in out["omitted_code"])
+        lines = _some([str(o.get("path")) + (" lines " + ", ".join(f"{a}-{z}" for a, z in o.get("lines") or []))
+                       for o in out["omitted_code"]], 8, 900)
+        unread = answered[0].get("code_not_read")
+        if isinstance(unread, dict):
+            out["code_not_read"] = unread
+            lines += ("; " if lines else "") + _not_read(unread)
         why.append(f"lines of the code were not shown to the reviewer ({lines})")
         if isinstance(answered[0].get("whole_code"), dict):
             out["whole_code"] = answered[0]["whole_code"]
             why.append(str(out["whole_code"].get("note") or ""))
+    if task_cut:
+        out.update(task_omitted_chars=answered[0].get("task_omitted_chars"), task_chars=answered[0].get("task_chars"))
+        why.append(f"{out['task_omitted_chars']} of the {out['task_chars']} characters of the task text were not "
+                   "shown to the reviewer")
     if partial and not_seen:
         why.append(f"the reviewer named {len(not_seen)} part(s) it needed and was not shown")
+    if partial and candidates:
+        why.append(f"{len(candidates)} of these texts read like a finding, which no step has checked")
     out["review_partial_note"] = _redact("; ".join(x for x in why if x)) if partial else ""
     return out
 
 
 def _record_partial(state, cleared: dict, partial: dict) -> dict:
     """The state update after a verdict "ok", for how much the review saw. After a partial review the outcome of
-    the reviewed step gets `review_partial`, `review_partial_code`, `review_omitted_code`, `review_not_seen` and
-    `review_partial_note`, the state carries `review_partial`, and the run and status records are written again
+    the reviewed step gets `review_partial`, `review_partial_code`, `review_omitted_code`, `review_task_cut`,
+    `review_not_seen`, `review_finding_candidates` (when there are any) and `review_partial_note`, the state
+    carries `review_partial`, and the run and status records are written again
     (`logs/analysis_status.json` then lists the step under `review_partial_steps`). After a full review these keys
     are taken off every outcome that had them (a review made again after a resume). {} when there is nothing to
     set and nothing to take off, so a full review leaves the outcomes as they were."""
@@ -1811,8 +2331,10 @@ def _record_partial(state, cleared: dict, partial: dict) -> dict:
                 for o in base]
     if partial.get("review_partial") and outcomes and isinstance(outcomes[-1], dict):
         outcomes[-1].update(review_partial=True, review_partial_code=partial["partial_code"],
-                            review_omitted_code=partial["omitted_code"], review_not_seen=partial["not_seen"],
-                            review_partial_note=partial["review_partial_note"])
+                            review_omitted_code=partial["omitted_code"], review_task_cut=partial["task_cut"],
+                            review_not_seen=partial["not_seen"], review_partial_note=partial["review_partial_note"])
+        if partial["finding_candidates"]:
+            outcomes[-1]["review_finding_candidates"] = partial["finding_candidates"]
     try:
         _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []))
     except Exception:  # noqa: BLE001

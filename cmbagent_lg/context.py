@@ -586,16 +586,18 @@ class PlanContext:
     review_call_timeout_s: float | None = 600.0
     # The characters a review's prompt may hold: `_large` for a review model whose context window is at least
     # 150,000 tokens (its registry entry's `context_tokens`, else `engineer_loop_context_tokens`), `_small` for any
-    # other. Within it the newest script of every step is placed first and whole; the copies of inputs, the
-    # transcripts and logs, then the long passages of the task give up space before a line of code does. Each an
-    # integer >= 20,000, `_small` not above `_large`; anything else is refused when the context is built.
+    # other. Within it every Python and shell source file of the run directory is code and is placed first and
+    # whole; the copies of inputs, the transcripts and logs, the earlier versions of steps' scripts, then the long
+    # passages of the task give up space before a line of code does. A review whose prompt left out code or part
+    # of the task is recorded as partial. Each an integer >= 20,000, `_small` not above `_large`; anything else is
+    # refused when the context is built.
     review_prompt_chars_small: int = 100_000
     review_prompt_chars_large: int = 240_000
     # Files a review never shows as delivered or output files: names or globs (`fnmatch`), each compared with a
     # file's path relative to the run directory and with its name. For what a caller puts in the run directory
-    # itself (a copy of the task, a form to fill in, instructions). Without it, a file whose content is in the task
-    # text, or that was in the run directory before the first step ran and has not changed since, is not counted
-    # as delivered either.
+    # itself (a copy of the task, a form to fill in, instructions). Without it, a file that was in the run
+    # directory before the first step ran and has not changed since is not counted as delivered either, and a
+    # file whose whole content stands in the task text is listed with a note in the place of its content.
     review_exclude_files: List[str] = field(default_factory=list)
 
     def __post_init__(self):

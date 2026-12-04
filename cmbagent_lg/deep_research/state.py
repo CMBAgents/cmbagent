@@ -46,7 +46,8 @@ class DeepResearchState(TypedDict, total=False):
 
     # The independent review (`workflow/review.py`): reviews done, whether the last one inserted a step, whether
     # a round ended without a verdict from any model (the work then went on unreviewed), and whether the review
-    # that answered "ok" had not seen everything (lines of the code left out of its prompt, or parts it named).
+    # that answered "ok" had not seen everything (code or part of the task left out of its prompt, or parts it
+    # named).
     review_rounds_done: int
     review_inserted: bool
     review_unavailable: bool

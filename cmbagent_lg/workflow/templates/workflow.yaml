@@ -87,7 +87,12 @@ review: |
     a line, a file or a printed value you were not shown is correct or was checked. When a check you needed reaches
     into a part that is cut or absent, name that part in `not_seen` of the block: the file and its line range, or
     the file, or the part of the task or of the transcript. When you needed nothing more, `not_seen` is an empty
-    list. An "ok" whose `not_seen` is not empty is recorded as the ok of a partial review.
+    list. An "ok" whose `not_seen` is not empty is recorded as the ok of a partial review. `not_seen` names parts
+    and nothing else: a problem that changes a delivered result is a finding in `findings`, never a text there.
+
+    The code is every Python and shell source file of the run directory. A script of an earlier step that a later
+    step replaced with a new version may be shown as the unified diff that turns it into that new version. A file
+    whose content stands in the task text is listed with a note in the place of that content.
 
     Your job is to find errors that make delivered results wrong. A clean run that delivers wrong results is the
     worst outcome, and the agents have already checked that the code runs and that the outputs have the right shape:

@@ -34,17 +34,19 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 - **When:** after the last engineer step is fulfilled, before any final report step.
 - **What it reads:**
   - the task, with the caller's instructions;
-  - the scripts, with line numbers;
+  - every Python and shell source file of the run directory, with line numbers;
   - the loop transcripts and the step logs;
   - the small outputs;
   - the delivered files: the top level of the run directory and `data/`, without the caller's own files (below);
+    a file that adds nothing to the task text is a note there;
   - the accounts.
   How much of each the prompt holds is the subject of the next section.
 - **Findings:** at most 6. They become one engineer step.
 - **Limits:** at most `review_rounds` (2) reviews of `review_samples` (1) calls. A round with no finding ends the
   reviews.
 - **After a fix:** the next round sees the previous findings and the delivered files from before the fix. It checks
-  that the change has the size and direction each finding implies.
+  that the change has the size and direction each finding implies. When the fix wrote a new script, the script of
+  the step before it is shown as the diff between the two.
 - **Model call:** the `reviewer` role. A registry entry's `thinking` fields for `reviewer`, or for `critic` when it
   names no `reviewer`, are sent with the request, so a reasoning budget given there keeps the answer inside the
   output limit. An entry with neither sends none, and the model's reasoning is then unbounded.
@@ -56,7 +58,9 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 
 The reviewer can only check the code it is shown. In one run a review answered `ok` on a script whose error was on
 a line the prompt had left out: the prompt cut every part to a share of its budget, the script in its middle, and
-two files that repeated the task took the room of the missing lines. The prompt is now built code first.
+two files that repeated the task took the room of the missing lines. The prompt is now built code first, and a
+review is recorded as a full one only when its prompt held every line of every source file and all of the task
+text.
 
 **Budget.** A prompt holds at most `review_prompt_chars_small` characters (100,000), or
 `review_prompt_chars_large` (240,000) when the review model's context window is at least 150,000 tokens. The
@@ -64,13 +68,54 @@ window is the registry entry's `context_tokens`, else `engineer_loop_context_tok
 window gets the small budget. Both settings are integers >= 20,000, the small one not above the large one;
 `PlanContext` refuses anything else.
 
-**Code.** These scripts are placed first and whole, with line numbers:
-- `codebase/step_N.py` of every step, the script the executor ran or took over from the loop, in step order;
-- every other script that one of them imports or names (`from tools import f`, `"codebase/called.py"`), and the
-  scripts those use.
+- 1,000 characters of the budget are kept free in every prompt, for the note the second attempt of the same model
+  is sent with it. The note is cut to that size.
+- The parts whose size does not follow the budget are bounded: the list of the parts (3,000 characters), the names
+  of the files that are not shown (60 names, 1,500 characters), each finding of a previous round (3,000). A prompt
+  of 20,000 characters therefore holds the instructions, these, and the floors of the other parts.
 
-A script that no step ran is shown whole after them when there is room, and named when there is not. It is never
-shown in part.
+**Code.** Every Python and shell source file of the run directory (`.py`, `.sh`, `.bash`) is code of the review,
+at any depth. They are placed first and whole, with line numbers, in this order:
+
+| Role | Files |
+|---|---|
+| `step` | `codebase/step_N.py` of every step, the script the executor ran or took over from the loop, in step order |
+| `used` | a file that one of them imports or names (`from tools import f`, a package directory, `"codebase/called.py"`, a shell file in a command), and the files those use |
+| `code` | every other source file, newest first |
+
+- Reading imports finds some of the files a step uses and not all: a module reached through a package's
+  `__init__`, a name put together at run time and a script run from a shell file are not found. Finding a use
+  therefore only moves a file forward. A file that is not found is still code, and the code is whole only when it
+  is shown in full too.
+- Not code: the engine's records (`logs/`, `planning/`), the loop's scratch directories (`step_N_scratch`,
+  `step_N_loop_outputs`), the copies the executor keeps of scripts that failed or were sent back
+  (`step_N_failure_K.py`, `step_N_bounced_K.py`), hidden directories, and installed packages (`site-packages`,
+  `dist-packages`, `node_modules`, a directory that holds `pyvenv.cfg`).
+- Of two files with the same content one is shown, and its title names the other.
+- Source files in other languages are not read as code. A small text file among them is shown with the small
+  output files, the others are named under OTHER FILES.
+
+**Bounds on reading.** A review that meets one of them has not been shown all of the code, and its record says
+so (`partial_code`):
+
+| Bound | What happens |
+|---|---|
+| A file longer than 400,000 bytes | The lines that end within the first 400,000 bytes are read. The record has the file's size in bytes and in lines, and the lines beyond are listed as not shown (`omitted_code`, with `unread_bytes`). |
+| More than 300 source files, or more than 20,000,000 bytes of them | The steps' scripts are read first, then the files of `codebase/`, the nearest and the newest first. The others are counted and named (`code_not_read`). |
+| More than 50,000 files in the run directory | The walk stops; `code_not_read` says so. |
+| A source file that is a symbolic link, a linked directory under `codebase/`, a file that cannot be opened | Not read: links are not followed. Named in `code_not_read`. |
+
+**Earlier versions of a step's script.** When the script of a step is a new version of the script of an earlier
+step (a fix written to `step_2.py` from `step_1.py`), the earlier one is history, not the delivered code.
+
+- It is recognised by content: the unified diff that turns it into the later script takes at most half of its
+  characters. It is compared with the script of the next step and with that of the last step; scripts above 5,000
+  lines are not compared.
+- It is shown as that diff, after the code, with the name of the script that replaced it. With the newer script
+  whole, every line of the earlier one can be read from the two.
+- It gives up its space before the task loses a character (below). A diff is never shown in part. An earlier
+  version that is not shown is listed in `omitted_code` with `replaced_by`, and the code is then not whole.
+- A script of another step that is not such a version stays code of the role `step`.
 
 **Order in which the other parts give up space.** Each part starts at the size it would like. When the total is
 above the budget, the parts are reduced in this order, each down to a floor before the next one is touched:
@@ -78,12 +123,12 @@ above the budget, the parts are reduced in this order, each down to a floor befo
 | Order | Part | Size it would like | Floor | Second floor |
 |---|---|---|---|---|
 | 1 | Input files (below) | 8,000 characters a file, 15% of the budget | nothing | nothing |
-| 2 | Scripts no step ran | whole | nothing | nothing |
-| 3 | Small output files | 3,000 a file, 20% | nothing | nothing |
-| 4 | Loop transcripts | long commands and outputs clipped | nothing | nothing |
-| 5 | Output of each step's final run | 6,000 a log, 20% | 4% | 1.5% |
+| 2 | Small output files | 3,000 a file, 20% | nothing | nothing |
+| 3 | Loop transcripts | long commands and outputs clipped | nothing | nothing |
+| 4 | Output of each step's final run | 6,000 a log, 20% | 4% | 1.5% |
+| 5 | Earlier versions of steps' scripts | every diff whole | nothing | nothing |
 | 6 | Task | whole | 20% | 8% |
-| 7 | Previous round (after a fix) | findings whole, files 8,000 each, 25% | 8% | 4% |
+| 7 | Previous round (after a fix) | findings up to 3,000 each, files 8,000 each, 25% | 8% | 4% |
 | 8 | Delivered files | 8,000 a file, 30% | 8% | 3% |
 | 9 | Accounts and reports | 6,000 a file, the 8 newest, 15% | 5% | 2% |
 
@@ -91,20 +136,29 @@ When every part is at its floor and the prompt is still too long, the same order
 the second floors. Only then is code cut.
 
 - **Loop transcripts** are shortened in steps (commands and outputs clipped to 1,500 and 3,000 characters, then
-  less); after the last step the end is kept and a line counts what comes before it.
+  less); after the last step the end is kept and a line counts what comes before it. A row whose arguments are
+  not an object is shown with them as they are.
 - **Final-run output** keeps a quarter of its room for the beginning of a log and the rest for its end.
 - **Task.** The instructions the caller gave with the task are kept. In the task itself the long passages (the
   text between two blank lines, above 1,200 characters) are shortened first, all to the same length, each keeping
   its beginning and a line that counts what it lost. When that is not enough, whole passages are left out of the
-  middle, with one line that counts them: the statement at the start and the end of the task stay.
+  middle, with one line that counts them: the statement at the start and the end of the task stay. Any cut of
+  the task makes the review partial (below).
+- **Previous round.** The floors are never below the section's own text and a few lines. Findings that do not
+  fit all get the same room, each cut in its middle with the cut marked; the list of the parts says so.
 - **Files** of one part all get the same number of characters; a longer file is cut in its middle, with the cut
-  marked. A file that would get less than 300 characters is left out and named.
+  marked. A file that would get less than 300 characters is left out and named. Files with the same content are
+  shown once, under the first name, and the title names the others.
+- **Room that is left.** When every part has the size it would like and the budget is not used up, the delivered
+  files get what is left, beyond their 8,000 characters each, then the files of the previous round.
 
-**When the code does not fit.** Every script gets the same room and the shorter ones stay whole. A longer one
-keeps its beginning and its end, and one run of lines between them is left out. The run starts and ends where a
-function, a class or a block after a blank line begins when such a place uses at least half of the room, else
-after a blank line, else at any line. The code section opens with the list of the lines that are not shown and
-the functions and classes that begin in them, and the place of the cut names the range again:
+**When the code does not fit.** The steps' scripts are served first: they share the room equally and the shorter
+ones stay whole. Then the files a step uses, then the other source files: each is shown whole when it fits in
+what is left, the first that does not fit is cut to what the others leave, and the rest are not shown. A script
+that is cut keeps its beginning and its end, and one run of lines between them is left out. The run starts and
+ends where a function, a class or a block after a blank line begins when such a place uses at least half of the
+room, else after a blank line, else at any line. The code section opens with the list of the lines that are not
+shown and the functions and classes that begin in them, and the place of the cut names the range again:
 
 ```
 [NOT ALL OF THE CODE IS SHOWN. Lines that are not shown:
@@ -112,23 +166,35 @@ the functions and classes that begin in them, and the place of the cut names the
 You have not read these lines: name under `not_seen` every range a check of yours needed.]
 ```
 
-**Files of the caller.** A small text file at the top of the run directory or in `data/` is not read as
-delivered when:
+The list names twelve files one by one and counts the others.
+
+**Files at the top of the run directory.** The small text files there and in `data/` are the delivered files,
+with these exceptions:
 
 | The file | Where it goes |
 |---|---|
 | is named by `review_exclude_files` (names or globs, compared with the path relative to the run directory and with the file name; default empty) | not shown; listed as left out by the caller. The setting also keeps a small output file elsewhere in the run directory out of the prompt. It never hides a script. |
-| holds the task text: all of it stands in the task as shown, in one piece and above 200 characters, or the task makes up 90% of it (whitespace is ignored in both comparisons) | not shown a second time; listed |
 | was in the run directory before the first step ran and has the same size, modification time and content since | shown under INPUT FILES, first to give up space |
 
 - The files present before the first step are recorded in `logs/files_before_first_step.json` when a review is
   on. The record is written once: a run started again in the same directory finds the first run's files there,
-  and those are not inputs. A file the work writes again, even with the same content, is delivered.
-- Without that record (a run directory of an earlier version, a review called on its own) only the comparison
-  with the task text applies.
-- A file that repeats the task and adds anything, a value or a line, is delivered.
+  and those are not inputs. A file the work writes again, even with the same content, is delivered. A file that
+  cannot be read is recorded without a digest and the others keep their record.
+- Without that record (a run directory of an earlier version, a review called on its own) no file is an input.
 - The step history (`logs/step_N_history.json`) is not used for this: with the loop engineer its baseline is
   taken after the loop has written files.
+
+**Files and the task text.** The task is shown once, under TASK. A file is compared with it without regard to
+whitespace:
+
+| The file | How it is shown |
+|---|---|
+| adds nothing to the task text: all of its content stands in the task as shown, in one piece of at least 200 characters (the task itself, a form or a list the task quotes) | It stays in its list, as a note that says so, with its content when that is at most 2,000 characters and else with its first and last words. A deliverable left exactly as the form the task quotes is then seen to be that. Among the delivered files these come last. |
+| repeats the whole task and holds something else (a title, an answer under the repeated task) | As what it holds besides the task, with one line in the place of the repeated text. |
+| anything else, however much of the task it quotes | As it is. |
+
+A file that holds a line the task does not hold is never taken for a copy of the task, whatever the share of
+that line in the file.
 
 **What the reviewer is told.** After the instructions, the section WHAT THIS PROMPT SHOWS lists every part as
 whole, cut or absent, with the files and the line ranges that are not shown. The instructions say that only what
@@ -140,13 +206,29 @@ is shown has been checked, and the findings block has a third key:
 
 `not_seen` lists what the reviewer needed for a check and was not shown. It never changes the verdict.
 
-**Partial review.** A review is partial when the prompt of the attempt that gave its verdict left out lines of
-the code (`partial_code`), or when its `not_seen` is not empty. A round is partial when none of its reviews that
-answered is a full one. An `ok` of a partial round is recorded as that:
-- in `logs/review_round_K.json`: `review_partial`, `partial_code`, `omitted_code`, `not_seen`,
-  `review_partial_note`;
+**Partial review.** A review is partial when, for the attempt that gave its verdict, one of these holds:
+
+| Record | Meaning |
+|---|---|
+| `partial_code` | The prompt did not hold every line of every source file of the run directory: lines were cut for space, a file was read in part or not at all, or an earlier version was not shown. `omitted_code` lists the paths and line ranges, `code_not_read` the files that were not read. |
+| `task_cut` | The prompt left out part of the task text; `task_omitted_chars` of `task_chars`. Which passage of a task states a definition or a requirement cannot be told from its form, so any cut counts, and the list of the parts tells the reviewer that a definition may stand in what is not shown. |
+| `not_seen` | The reviewer named a part it needed and was not shown. |
+
+- **A problem written under `not_seen`.** A text there that reads like a finding (it holds an equals sign, braces
+  that read like an object, or a word that states a fault such as "wrong", "inverted", "should", "instead of",
+  "mismatch") is recorded as `finding_candidates`. No check step is inserted for it: it has no title and no
+  evidence. The ok that carries it is partial like any ok with `not_seen`, and the note says that a text reads
+  like a finding. A text taken for a candidate by mistake changes the wording of the record, not the verdict.
+- **A round** is partial when none of its reviews that answered is a full one, or when one of them named a part.
+  `partial_code` and `task_cut` of the round are true when no review that answered was shown all of the code, or
+  all of the task.
+
+An `ok` of a partial round is recorded as that:
+- in `logs/review_round_K.json`: `review_partial`, `partial_code`, `omitted_code`, `code_not_read`, `task_cut`,
+  `task_omitted_chars`, `not_seen`, `finding_candidates`, `review_partial_note`;
 - on the outcome of the reviewed step: `review_partial`, `review_partial_code`, `review_omitted_code`,
-  `review_not_seen`, `review_partial_note`, and so in `logs/deep_research_run.json`;
+  `review_task_cut`, `review_not_seen`, `review_finding_candidates` (when there are any), `review_partial_note`,
+  and so in `logs/deep_research_run.json`;
 - in `logs/analysis_status.json`, as `review_partial_steps` (written only when it is not empty; `status` is
   unchanged);
 - in the graph state (`review_partial`) and on the round's entry in `logs/timing.json`.
@@ -154,11 +236,12 @@ answered is a full one. An `ok` of a partial round is recorded as that:
 A partial round with findings inserts the check step as usual and flags no outcome: the next round reviews the
 changed work. A full review made later (after a resume) takes the flags off.
 
-When code was cut, no further model call is made. The record's `whole_code` says what would show every line:
-`needs_chars` (a budget that holds all of the code), `with` (the fallback model, when its budget is larger and
-shows every line; the large budget likewise) and `note` (the same in words). When the fallback model answers
-after the review model failed, its prompt is built for its own budget, and `partial_code` is read from that
-prompt.
+When code was left out, no further model call is made. The record's `whole_code` says what would show every line:
+`needs_chars` (a budget that holds all of the code; none when a file was read in part or not at all), `with` (the
+fallback model, when its budget is larger and shows every line; the large budget likewise) and `note` (the same in
+words). When the fallback model answers after the review model failed, its prompt is built for its own budget;
+the review's `prompt` and `partial_code` are then those of that prompt, and every attempt record holds the
+`prompt` it was sent.
 
 ### A review without a usable reply
 
@@ -205,6 +288,7 @@ or from a file counts like its own.
   check that passed and is left out.
 - **`not_seen`:** at most 20 entries of at most 500 characters. An entry that names nothing ("none", "n/a", an
   empty text) is dropped. Beside findings the list is read whatever its shape: a text counts as a list of one.
+  In an ok block, an entry that reads like a finding is recorded as a candidate (`finding_candidates`, above).
 - **Backslashes:** a block is read as JSON. It is read a second time, its strings taken as written, when a
   backslash in it starts no JSON escape (a formula, a path or a pattern whose backslashes were not doubled), or
   starts a backspace, a form feed or a carriage return before a letter. In that reading `\"` is a quote and every
@@ -234,7 +318,7 @@ One review makes up to three attempts and stops at the first reply that can be u
 |---|---|---|
 | `configured` | `review_model` (None: the engineer's) | The review prompt, with the role's reasoning budget. |
 | `thinking_off` | the same | The registry's `no_thinking` fields in place of the role's budget, and an added instruction to reply with the findings block alone. Without `no_thinking` in the registry, only the instruction changes. |
-| `fallback` | `review_fallback_model`; None: the engineer's model when it is not the review's | The review prompt, built for that model's budget; its attempt record holds `prompt` when the budget is another. |
+| `fallback` | `review_fallback_model`; None: the engineer's model when it is not the review's | The review prompt, built for that model's budget. When the budget is another, every attempt record holds the `prompt` it was sent, and the review's `prompt` is that of the attempt that gave the verdict. |
 
 - **Which attempts run.** After an unusable reply, all of them in order. After no reply in time, the same model is
   asked again only when the registry can turn its thinking off. After an error of the call, the next attempt is
@@ -281,17 +365,18 @@ One review makes up to three attempts and stops at the first reply that can be u
 | `verdict` | `findings`, `ok` or `no_verdict` |
 | `verdict_models` | the models whose replies gave the verdict |
 | `reviews_failed`, `review_unavailable` | reviews without a verdict; true when none had one |
-| `review_partial` | true when no review that answered was a full one |
-| `partial_code`, `omitted_code` | true when no review that answered was shown all of the code; the lines left out (`path`, `lines` as `[first, last]` pairs, `of_lines`) |
-| `not_seen` | what the reviews named as needed and not shown |
-| `review_partial_note`, `whole_code` | the reason in words; when code was cut, what would show all of it |
-| `delivered` | the delivered files as the review read them, without the caller's own files |
+| `review_partial` | true when no review that answered was a full one, or one of them named a part it was not shown |
+| `partial_code`, `omitted_code`, `code_not_read` | true when no review that answered was shown all of the code; the lines left out (`path`, `lines` as `[first, last]` pairs, `of_lines`, `replaced_by` for an earlier version, `unread_bytes` for a file read in part); the source files that were not read (`files`, `paths`, `why`) |
+| `task_cut`, `task_omitted_chars`, `task_chars` | true when no review that answered was shown all of the task text; how much of it was left out |
+| `not_seen`, `finding_candidates` | what the reviews named as needed and not shown; the texts among these that read like a finding |
+| `review_partial_note`, `whole_code` | the reasons in words; when code was left out, what would show all of it |
+| `delivered` | the delivered files as the review showed them, every path, without the caller's own files: a file that adds nothing to the task text as its note, a file that repeats the task as what it adds |
 | `earlier_no_verdict` | only after a resume: the steps an earlier review of this run had flagged, with the reasons |
 | `reviews[i].model`, `.verdict`, `.verdict_model`, `.attempts`, `.seconds`, `.malformed_entries`, `.error` | per review; `error` lists every failure when there is no verdict |
-| `reviews[i].partial_code`, `.omitted_code`, `.whole_code`, `.not_seen`, `.partial` | per review with a verdict: how much it saw |
-| `reviews[i].prompt` | `budget` (`small` or `large`), `budget_chars`, `context_tokens`, `chars`, `code_whole`, `omitted_code`, `whole_code_needs_chars` (when code was cut), `not_delivered` (`task_copies`, `inputs`, `excluded`) and `parts` |
-| `reviews[i].prompt.parts.<part>` | `shown` and `omitted` in characters for `instructions`, `task`, `code`, `other_scripts`, `transcript`, `run_logs`, `outputs`, `reports`, `delivered`, `inputs` and, after a fix, `previous_round`; per file where the part is made of files (`path`, `chars`, `shown`; for code also `role`, `lines`, `omitted_lines`) |
-| `reviews[i].attempt_records[j]` | `kind`, `model`, `seconds`, `requests`, `resends` (per resend: `after`, `error`, `at_s`, `pause_s`), `not_resent`, `reply_chars`, `finish_reason`, `output_tokens` and `reasoning_tokens` when the reply reports them, `thinking_off` (second attempt: whether the registry had fields for it), `malformed_entries`, `failure` (`empty_reply`, `cut_at_output_limit`, `no_findings_block`, `timeout`, `error`), `detail`, and the end of an unusable reply |
+| `reviews[i].partial_code`, `.omitted_code`, `.code_not_read`, `.whole_code`, `.task_cut`, `.task_omitted_chars`, `.task_chars`, `.not_seen`, `.finding_candidates`, `.partial` | per review with a verdict: how much it saw |
+| `reviews[i].prompt`, `.prompt_chars` | of the attempt that gave the verdict (without a verdict: of the first): `budget` (`small` or `large`), `budget_chars`, `reserved_chars`, `context_tokens`, `chars`, `code_whole`, `omitted_code`, `code_not_read`, `whole_code_needs_chars` (when code was left out that a larger budget would show), `task_cut`, `task_omitted_chars`, `task_copies`, `repeats_task`, `not_delivered` (`inputs`, `excluded`) and `parts` |
+| `reviews[i].prompt.parts.<part>` | `shown` and `omitted` in characters for `instructions`, `task`, `code`, `earlier_versions`, `transcript`, `run_logs`, `outputs`, `reports`, `delivered`, `inputs` and, after a fix, `previous_round` (with `findings` and `findings_omitted`). For the task, `shown` and `omitted` add up to `chars`: the lines that mark a cut are counted in neither. Per file where the part is made of files: `path`, `chars`, `shown`, and `also` for the other files with the same content; for code also `role`, `lines`, `omitted_lines`, `unread_bytes`; for an earlier version `replaced_by`, with `chars` those of its diff |
+| `reviews[i].attempt_records[j]` | `prompt` and `prompt_chars` (when the fallback model was sent a prompt of its own), `kind`, `model`, `seconds`, `requests`, `resends` (per resend: `after`, `error`, `at_s`, `pause_s`), `not_resent`, `reply_chars`, `finish_reason`, `output_tokens` and `reasoning_tokens` when the reply reports them, `thinking_off` (second attempt: whether the registry had fields for it), `malformed_entries`, `failure` (`empty_reply`, `cut_at_output_limit`, `no_findings_block`, `timeout`, `error`), `detail`, and the end of an unusable reply |
 
 Registry fields the review reads, per model (`cmbagent_lg/llms.py`): `thinking.reviewer` or `thinking.critic`,
 `no_thinking`, `timeout`, `context_tokens`. An endpoint whose entry gives none of the first three runs the review
