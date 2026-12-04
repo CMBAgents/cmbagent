@@ -584,6 +584,19 @@ class PlanContext:
     # Seconds one attempt of a review may take before it is abandoned as failed (None or 0: no bound). One review
     # makes at most three attempts. Anything but None or a finite number >= 0 is refused when the context is built.
     review_call_timeout_s: float | None = 600.0
+    # The characters a review's prompt may hold: `_large` for a review model whose context window is at least
+    # 150,000 tokens (its registry entry's `context_tokens`, else `engineer_loop_context_tokens`), `_small` for any
+    # other. Within it the newest script of every step is placed first and whole; the copies of inputs, the
+    # transcripts and logs, then the long passages of the task give up space before a line of code does. Each an
+    # integer >= 20,000, `_small` not above `_large`; anything else is refused when the context is built.
+    review_prompt_chars_small: int = 100_000
+    review_prompt_chars_large: int = 240_000
+    # Files a review never shows as delivered or output files: names or globs (`fnmatch`), each compared with a
+    # file's path relative to the run directory and with its name. For what a caller puts in the run directory
+    # itself (a copy of the task, a form to fill in, instructions). Without it, a file whose content is in the task
+    # text, or that was in the run directory before the first step ran and has not changed since, is not counted
+    # as delivered either.
+    review_exclude_files: List[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.workflow not in ("off", "auto", "single", "staged", "open"):
@@ -602,3 +615,15 @@ class PlanContext:
         if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0):
             raise ValueError("PlanContext.review_call_timeout_s must be None or a finite number of seconds >= 0 "
                              "(None or 0: no bound), got %r" % (t,))
+        # A prompt of a few thousand characters holds the instructions and nothing to review; text or a list
+        # raises inside the review, where no caller reads why.
+        sizes = (self.review_prompt_chars_small, self.review_prompt_chars_large)
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 20_000 for v in sizes) or sizes[0] > sizes[1]:
+            raise ValueError("PlanContext.review_prompt_chars_small and review_prompt_chars_large must be integers "
+                             ">= 20000, the small one not above the large one, got %r and %r" % sizes)
+        # A bare string would be read letter by letter, each letter a pattern.
+        names = self.review_exclude_files
+        if (not isinstance(names, (list, tuple))
+                or any(not isinstance(v, str) or not v.strip() for v in names)):
+            raise ValueError("PlanContext.review_exclude_files must be a list of file names or globs, got %r"
+                             % (names,))

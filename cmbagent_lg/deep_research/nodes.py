@@ -358,7 +358,7 @@ def run_step(
     # crashes or is killed inside step 1 must not look like "no run" or "complete".
     if not state.get("step_outcomes"):
         _checkpoint(state.get("work_dir"), plan, [], [])
-        from cmbagent_lg.workflow import layer_on
+        from cmbagent_lg.workflow import layer_on, review_on
 
         if layer_on(runtime.context):
             from cmbagent_lg.workflow import run_timing
@@ -366,6 +366,11 @@ def run_step(
             _set_aside_loop_logs(state.get("work_dir"))
             _write_workflow_record(state.get("work_dir"), plan, runtime.context)
             run_timing.claim(runtime.context, state.get("work_dir"))
+        if n == 1 and state.get("work_dir") and review_on(runtime.context):
+            # What the caller put in the run directory is an input: the review will not read it as delivered.
+            from cmbagent_lg.workflow.review import record_files_before
+
+            record_files_before(state.get("work_dir"))
 
     # Step banner — the interleaved [time]/[escalation] lines from the nested
     # sub-graph run otherwise blur step boundaries together.

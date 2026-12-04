@@ -1,7 +1,8 @@
 # The workflow router, the single-session plan, the plan-number note and the independent review
 # (`workflow/router.py`, `workflow/review.py`, `planning/plan_numbers.py`).
 # The review's instructions and continuation are adapted from the benchmark's opencode+review harness (its
-# review_phase.py), generalised from one answer file to the deliverables of any workflow.
+# review_phase.py), generalised from one answer file to the deliverables of any workflow. The prompt is put
+# together by `review.build`, which writes the section the instructions call WHAT THIS PROMPT SHOWS.
 name: "workflow"
 
 router: |
@@ -80,6 +81,14 @@ review: |
     run and what was printed, the small output files, the delivered files and the agents' accounts. You do not see
     the data and you cannot run code.
 
+    Not every part is always shown whole. The section WHAT THIS PROMPT SHOWS, right after these instructions, says
+    for each part whether it is whole, cut or absent, and names the files and the line ranges that are not shown; a
+    cut is also marked at the place where it was made. You have checked only what you were shown. Never write that
+    a line, a file or a printed value you were not shown is correct or was checked. When a check you needed reaches
+    into a part that is cut or absent, name that part in `not_seen` of the block: the file and its line range, or
+    the file, or the part of the task or of the transcript. When you needed nothing more, `not_seen` is an empty
+    list. An "ok" whose `not_seen` is not empty is recorded as the ok of a partial review.
+
     Your job is to find errors that make delivered results wrong. A clean run that delivers wrong results is the
     worst outcome, and the agents have already checked that the code runs and that the outputs have the right shape:
     none of that is your concern. Work through these checks:
@@ -130,7 +139,8 @@ review: |
      "findings": [{{"title": "...", "class": "definition | unit/convention | bound/magnitude | consistency | provenance | workaround | unused value",
        "evidence": "file:line, the quoted code, and the quoted task clause or printed value it contradicts",
        "affected_outputs": "which delivered results change",
-       "action": "the fix, or the check to run and the outcome that confirms it"}}]}}
+       "action": "the fix, or the check to run and the outcome that confirms it"}}],
+     "not_seen": ["a part you needed for a check and were not shown: the file and its line range, or the file"]}}
     ```
 
 # Appended to the review's prompt for the second attempt of the same model, after a reply that could not be used.
@@ -138,7 +148,8 @@ review_retry: |
     ##### YOUR PREVIOUS REPLY COULD NOT BE USED #####
     {why} Do the same review again, but this time write no analysis and keep any reasoning short: reply with the
     JSON object alone, in a ```json fenced block, exactly in the form given above. With no finding, the object is
-    {{"verdict": "ok", "findings": []}}.
+    {{"verdict": "ok", "findings": []}}. When a check you needed reaches into a part that is cut or absent, add the
+    key `not_seen` with the list of those parts, as in the form.
 
 review_followup: |
     ##### THE PREVIOUS REVIEW ROUND #####

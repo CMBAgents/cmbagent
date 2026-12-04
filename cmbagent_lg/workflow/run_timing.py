@@ -23,7 +23,8 @@ Layout:
                                   "compaction_tokens", "model_calls", "tool_calls", "tokens", "stop",
                                   "final_run_state"}],
                        "executor_runs": [{"attempt", "s", "script_s", "reused"}]}},
-     "review_rounds": [{"round", "s", "findings_step_inserted", "review_unavailable" (only when true)}]}
+     "review_rounds": [{"round", "s", "findings_step_inserted", "review_unavailable" (only when true),
+                        "review_partial" (only when true)}]}
 """
 
 from __future__ import annotations
@@ -242,6 +243,8 @@ def review_done(ctx, work_dir, seconds: float, result) -> None:
                      "findings_step_inserted": bool(result.get("review_inserted"))}
             if result.get("review_unavailable"):       # the round ended without a verdict from any model
                 entry["review_unavailable"] = True
+            if result.get("review_partial"):           # an "ok" from a review that had not seen everything
+                entry["review_partial"] = True
             rec["review_rounds"].append(entry)
 
         _update(work_dir, fn)

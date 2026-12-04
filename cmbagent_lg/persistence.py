@@ -73,6 +73,15 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          a verdict, so the work went on unreviewed. The
                                          step outcome carries `review_unavailable` and
                                          the reason. Additive — never changes `status`,
+      "review_partial_steps":            present ONLY when it is not empty: the steps
+                        [<int>, ...]     whose independent review answered "ok" without
+                                         having seen everything: lines of the code were
+                                         left out of its prompt, or the reviewer named
+                                         parts it needed and was not shown. The step
+                                         outcome carries `review_partial`,
+                                         `review_partial_code`, `review_omitted_code`,
+                                         `review_not_seen` and `review_partial_note`.
+                                         Additive — never changes `status`,
       "updated_at":       <ISO-8601 UTC timestamp>
     }
 
@@ -205,6 +214,8 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
     reason = _get("reason")
     unreviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
                   if isinstance(o, dict) and o.get("review_unavailable")]
+    partly_reviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
+                       if isinstance(o, dict) and o.get("review_partial")]
     return {
         "status": status,
         "n_steps": n_steps,
@@ -236,6 +247,8 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
         ],
         # Only when a review was due and unavailable: a run without the review writes the record of before.
         **({"review_unavailable_steps": unreviewed} if unreviewed else {}),
+        # Only when a review answered "ok" on a prompt that did not show everything.
+        **({"review_partial_steps": partly_reviewed} if partly_reviewed else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
