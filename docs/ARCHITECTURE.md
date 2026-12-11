@@ -423,7 +423,13 @@ START → run_step → adaptive_review ─(route_after_review)─► replan_tail
   steps and drops the ones between. Each cut is recorded in the `adaptive_history` entry
   (`truncation`: cap, completed, slots, proposed, deliverables, kept, dropped, the step kept as
   the final one and why) and logged (`[merge_plan] the replanned tail has N step(s) and K slot(s)
-  remain ...`). A cut from the end used to drop the step that writes the answer.
+  remain ...`). A cut from the end used to drop the step that writes the answer. The cap counts the
+  plan's own steps: the steps inserted to check an independent review's findings (`kind: "review"`)
+  are bounded by `review_rounds` and take no slot, in the cut and in the replanner's budget. When no
+  slot is free while steps of the plan remain (a plan already at its cap), the replan is refused,
+  recorded as `refused` in the `adaptive_history` entry, and the remaining steps run as planned. After
+  a merge the run and status records are written again, so `analysis_status.json` describes the
+  merged plan.
 - `after_step` is exported by `deep_research/nodes.py` but is **not** a node in the compiled graph;
   it is the linear router that `route_after_review` reduces to when adaptive planning is off.
 - `build_deep_research_graph()` resolves node functions on the `nodes` module at build time, so a

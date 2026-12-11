@@ -1097,7 +1097,7 @@ def replan_tail(
                     adaptive_replanner_user(completed_fmt, remaining_fmt,
                                             review.recommendations,
                                             failure_block=failure_block,
-                                            step_budget=_free_slots(ctx, n_done))
+                                            step_budget=_free_slots(ctx, n_done, plan))
                 ),
             ],
             config={"tags": ["replan_tail"]},
@@ -1177,6 +1177,17 @@ def merge_plan(
          step(s) that write the task's final deliverable (else the tail's last step) and
          drops from the middle (`deliverables.fit_tail`); every cut is recorded in
          `adaptive_history` ("truncation") and logged with the dropped steps.
+
+    The cap bounds the plan's OWN steps. The steps the engine inserted to check an independent
+    review's findings (`kind == "review"`, `workflow/review.py`) are bounded by
+    `ctx.review_rounds`, one per round at most, and take no slot: counting them as completed
+    steps left no slot for the rest of the plan, and the replanned Results step was cut after
+    two review rounds. When no slot is free while steps of the plan remain, the replan is
+    REFUSED and the remaining steps run as they are (recorded as "refused"): a cut to zero
+    would drop the step that writes the deliverable.
+
+    The run and status records are written again with the merged plan (`_checkpoint`), so
+    `analysis_status.json` never describes a plan the run no longer has.
     """
     ctx = _context(runtime)
     plan = state["plan"]
@@ -1216,34 +1227,62 @@ def merge_plan(
     # Enforce the plan-length cap on the tail (never the prefix). The step that writes the
     # task's deliverable is kept and the cut is made in the middle: a cut from the END
     # dropped exactly that step (the replanner puts it last), leaving runs with no answer.
+    # Only the plan's own steps count: review check steps are bounded by `review_rounds`.
     cap = getattr(ctx, "maximum_number_of_steps_in_plan", None) if ctx else None
     truncation = None
-    if cap is not None and len(merged_tasks) > cap:
-        keep = max(cap - len(completed_prefix), 0)
-        names = task_deliverables(getattr(ctx, "main_task", None))
-        fit = fit_tail(new_tail, keep, names)
-        truncation = {
-            "cap": cap,
-            "completed": len(completed_prefix),
-            "slots": keep,
-            "proposed": len(new_tail),
-            "deliverables": names,
-            "kept": [{"tail_index": i + 1, "sub_task": st.sub_task} for i, st in fit.kept],
-            "dropped": [{"tail_index": i + 1, "sub_task": st.sub_task} for i, st in fit.dropped],
-            "kept_as_final": [i + 1 for i, _ in fit.final],
-            "final_reason": ("names a deliverable of the task" if fit.final_named
-                             else "last step of the proposed tail" if fit.final else None),
-        }
-        new_tail = [st for _, st in fit.kept]
+    refused = None
+    own_done = _own_count(completed_prefix)
+    review_done = len(completed_prefix) - own_done
+    if cap is not None and _own_count(merged_tasks) > cap:
+        keep = max(cap - own_done, 0)
+        if keep == 0 and existing_tail:
+            # No slot is free while steps of the plan remain (a plan already at its cap): a cut
+            # would keep none of the tail and drop the step that writes the deliverable. The
+            # replan is refused and the remaining steps run as planned.
+            proposed = [s.sub_task for s in new_tail]
+            new_tail = list(existing_tail)
+            if proposed != [s.sub_task for s in existing_tail]:
+                refused = {
+                    "reason": (f"no free slot: the plan's {own_done} completed step(s) fill the cap of "
+                               f"{cap}, and {len(existing_tail)} step(s) of the plan remain"),
+                    "cap": cap, "completed": own_done, "review_steps_done": review_done,
+                    "proposed": proposed,
+                }
+                print(f"[merge_plan] replan refused: {refused['reason']}; the remaining step(s) run as "
+                      "planned: " + "; ".join(_one_line(s.sub_task) for s in existing_tail),
+                      file=sys.stderr, flush=True)
+        else:
+            names = task_deliverables(getattr(ctx, "main_task", None))
+            # Review check steps in the tail (none in a replanner's tail) are kept in place.
+            own_ix = [i for i, st in enumerate(new_tail) if not _is_review_step(st)]
+            fit = fit_tail([new_tail[i] for i in own_ix], keep, names)
+            truncation = {
+                "cap": cap,
+                "completed": own_done,
+                "slots": keep,
+                "proposed": len(own_ix),
+                "deliverables": names,
+                "kept": [{"tail_index": own_ix[i] + 1, "sub_task": st.sub_task} for i, st in fit.kept],
+                "dropped": [{"tail_index": own_ix[i] + 1, "sub_task": st.sub_task} for i, st in fit.dropped],
+                "kept_as_final": [own_ix[i] + 1 for i, _ in fit.final],
+                "final_reason": ("names a deliverable of the task" if fit.final_named
+                                 else "last step of the proposed tail" if fit.final else None),
+            }
+            if review_done:
+                truncation["review_steps_done"] = review_done
+            dropped_ix = {own_ix[i] for i, _ in fit.dropped}
+            new_tail = [st for i, st in enumerate(new_tail) if i not in dropped_ix]
+            print(f"[merge_plan] the replanned tail has {truncation['proposed']} step(s) and "
+                  f"{keep} slot(s) remain (cap {cap}, {own_done} completed"
+                  + (f", and {review_done} review check step(s), which take no slot" if review_done else "")
+                  + "): kept "
+                  + (", ".join(f"#{k['tail_index']}" for k in truncation["kept"]) or "none")
+                  + (f" (#{', #'.join(str(i) for i in truncation['kept_as_final'])} as the final "
+                     f"step: {truncation['final_reason']})" if truncation["kept_as_final"] else "")
+                  + "; dropped " + "; ".join(f"#{d['tail_index']} {_one_line(d['sub_task'])}"
+                                             for d in truncation["dropped"]),
+                  file=sys.stderr, flush=True)
         merged_tasks = list(completed_prefix) + new_tail
-        print(f"[merge_plan] the replanned tail has {truncation['proposed']} step(s) and "
-              f"{keep} slot(s) remain (cap {cap}, {len(completed_prefix)} completed): kept "
-              + (", ".join(f"#{k['tail_index']}" for k in truncation["kept"]) or "none")
-              + (f" (#{', #'.join(str(i) for i in truncation['kept_as_final'])} as the final "
-                 f"step: {truncation['final_reason']})" if truncation["kept_as_final"] else "")
-              + "; dropped " + "; ".join(f"#{d['tail_index']} {_one_line(d['sub_task'])}"
-                                         for d in truncation["dropped"]),
-              file=sys.stderr, flush=True)
 
     merged = state["plan"].model_copy(update={"sub_tasks": merged_tasks})   # keeps the workflow fields
 
@@ -1257,8 +1296,25 @@ def merge_plan(
     }
     if truncation is not None:
         entry["truncation"] = truncation
+    if refused is not None:
+        entry["refused"] = refused
     history.append(entry)
+    if outcomes is not None:
+        # The plan changed after the last step's checkpoint: write the records again, or a run that
+        # ends here leaves a status computed on the plan of before the merge.
+        _checkpoint(state.get("work_dir"), merged, list(outcomes),
+                    list(state.get("step_summaries") or []))
     return {"plan": merged, "adaptive_history": history}
+
+
+def _is_review_step(step) -> bool:
+    """A step the engine inserted to check an independent review's findings (`workflow/review.py`)."""
+    return getattr(step, "kind", None) == "review"
+
+
+def _own_count(steps) -> int:
+    """The plan's own steps among `steps`: the step cap bounds these, not the review check steps."""
+    return sum(1 for s in steps if not _is_review_step(s))
 
 
 def _one_line(text: str, limit: int = 160) -> str:
@@ -1266,13 +1322,15 @@ def _one_line(text: str, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _free_slots(ctx, n_done: int) -> Optional[tuple]:
+def _free_slots(ctx, n_done: int, plan: Optional[Plan] = None) -> Optional[tuple]:
     """`(cap, slots)` for the replanner: the plan cap and how many steps the new tail may have
-    (completed steps are frozen), or None when the plan has no cap."""
+    (completed steps are frozen; review check steps among them take no slot, as in
+    `merge_plan`), or None when the plan has no cap."""
     cap = getattr(ctx, "maximum_number_of_steps_in_plan", None) if ctx else None
     if cap is None:
         return None
-    return cap, max(cap - n_done, 0)
+    done = _own_count(plan.sub_tasks[:n_done]) if plan is not None else n_done
+    return cap, max(cap - done, 0)
 
 
 # ── adaptive routers ───────────────────────────────────────────────────────

@@ -19,7 +19,8 @@ the input to a downstream control phase, so its shape matches
 ANALYSIS STATUS CONTRACT — `{work_dir}/logs/analysis_status.json`
 ------------------------------------------------------------------
 Written by `save_analysis_status` at EVERY deep_research checkpoint (before step 1
-runs, then after each step, next to `deep_research_run.json`), so a caller can tell
+runs, then after each step and after each merge of a replanned tail, next to
+`deep_research_run.json`), so a caller can tell
 a finished analysis from a halted or still-running one WITHOUT parsing the run
 summary or guessing from the shape of downstream files. Denario's results stage
 previously had no such signal: a halted run's step-summary dump was written as

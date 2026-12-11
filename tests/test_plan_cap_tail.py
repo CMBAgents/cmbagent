@@ -211,8 +211,23 @@ def test_a_step_that_only_places_or_reads_beside_the_deliverable_does_not_write_
     assert not produces_deliverable(_step("Report", sentence, agent="researcher"), ["answer.json"])
 
 
-def test_no_slot_left_drops_the_whole_tail_and_says_so():
+def test_no_slot_left_refuses_the_replan_while_steps_of_the_plan_remain():
+    # The plan already fills its cap and one of its steps remains: a cut to zero slots dropped that step with the
+    # whole new tail, and the step that writes the deliverable with it. The replan is refused and recorded.
     out = _merge(_done(4), [INDEX, ASSEMBLE])
+    assert [s.sub_task for s in out["plan"].sub_tasks[4:]] == ["old tail step"]
+    entry = out["adaptive_history"][-1]
+    assert "truncation" not in entry and entry["refused"]["proposed"] == [INDEX.sub_task, ASSEMBLE.sub_task]
+    assert entry["new_tail"] == ["old tail step"]
+
+
+def test_no_slot_left_and_no_step_left_drops_the_whole_tail_and_says_so():
+    # Nothing of the plan remains (the replan after its last step ran out of attempts): the cut stands, recorded.
+    ctx = PlanContext(main_task=MAIN_TASK, maximum_number_of_steps_in_plan=4)
+    state = {"plan": Plan(sub_tasks=_done(4)), "step_index": 5, "new_tail": Plan(sub_tasks=[INDEX, ASSEMBLE]),
+             "adaptive_review": AdaptiveReview(needs_adaptation=True, recommendations=["rewrite"]),
+             "adaptive_history": []}
+    out = dr_nodes.merge_plan(state, types.SimpleNamespace(context=ctx))
     assert len(out["plan"].sub_tasks) == 4
     t = out["adaptive_history"][-1]["truncation"]
     assert t["slots"] == 0 and len(t["dropped"]) == 2 and t["kept"] == [] and t["final_reason"] is None

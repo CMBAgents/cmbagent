@@ -44,6 +44,11 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 - **Findings:** at most 6. They become one engineer step.
 - **Limits:** at most `review_rounds` (2) reviews of `review_samples` (1) calls. A round with no finding ends the
   reviews.
+- **The step cap:** the steps that check findings (`kind: "review"`) are bounded by `review_rounds`, one per round
+  at most, and take no slot of `maximum_number_of_steps_in_plan`. The cap counts the plan's own steps: the
+  replanner's budget and `merge_plan`'s cut leave the check steps out. When they counted, a plan of cap length with
+  two rounds of findings had no slot left after the checks, and a replan of its tail dropped the step that writes
+  the Results.
 - **After a fix:** the next round sees the previous findings and the delivered files from before the fix. It checks
   that the change has the size and direction each finding implies. When the fix wrote a new script, the script of
   the step before it is shown as the diff between the two.

@@ -7,7 +7,8 @@ files, the delivered files and the engineers' accounts. It returns at most `MAX_
 evidence and the fix or check it asks for. With findings, one engineer step is inserted after the reviewed one, told
 to check each finding, fix what it confirms and refute the rest; the step after it (a final report, say) runs as
 planned. At most `PlanContext.review_rounds` reviews, each of `review_samples` independent calls whose findings are
-sent together.
+sent together. The inserted steps are bounded by `review_rounds`, one per round at most, and take no slot of the
+plan's step cap (`deep_research.nodes.merge_plan`), so the plan's own remaining steps always run after them.
 
 A reply that is empty, cut at the output limit or without a findings block that can be used is a failed review,
 never "no finding". The verdict "ok" is read from a reply only when its ok block holds the keys of the form and
