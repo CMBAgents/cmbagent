@@ -1382,7 +1382,8 @@ def _missing_policy(ctx) -> str:
 def _can_install(ctx) -> bool:
     """Can THIS run add a package? `PlanContext.api_preflight_can_install` (env twin
     `CMBAGENT_LG_API_CAN_INSTALL`, `1`/`0`) says so explicitly; unset, the only thing the
-    engine knows is whether escalation is on. No agent-naming convention is consulted:
+    engine knows is whether escalation is on or the loop has its `install` tool
+    (`engineer_loop_install`). No agent-naming convention is consulted:
     cmbagent_lg does not define one."""
     raw = os.environ.get(ENV_CAN_INSTALL)
     if raw in ("0", "1"):
@@ -1390,7 +1391,7 @@ def _can_install(ctx) -> bool:
     explicit = getattr(ctx, "api_preflight_can_install", None)
     if explicit is not None:
         return bool(explicit)
-    return bool(getattr(ctx, "enable_escalation", False))
+    return bool(getattr(ctx, "enable_escalation", False) or getattr(ctx, "engineer_loop_install", False))
 
 
 def _touches_installation(tree: ast.AST) -> bool:

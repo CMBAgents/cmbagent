@@ -438,7 +438,7 @@ class PlanContext:
     # Env twin: CMBAGENT_LG_API_MISSING_PACKAGE (overrides).
     api_preflight_missing_package: str = "auto"
     # Can this run add a package? The "auto" policy above needs to know. None →
-    # only `enable_escalation` says yes; an integrator with its own installer
+    # `enable_escalation` or `engineer_loop_install` says yes; an integrator with its own installer
     # sets True explicitly (no agent-naming convention is consulted). Env twin:
     # CMBAGENT_LG_API_CAN_INSTALL=1/0 (overrides).
     api_preflight_can_install: bool | None = None
@@ -550,6 +550,30 @@ class PlanContext:
     # and the run directory are as that run left them. False: the executor always runs the script again. Read only
     # when the loop engineer wrote the step.
     loop_trust_final_run: bool = True
+    # Packages the loop may add (`loop_engineer.Toolbox.install`). False (the default): the loop has no `install`
+    # tool and its prompt forbids installing, as before. True: an `install` tool resolves the requested packages
+    # against the installed environment with pip (dry run), installs what is missing, without dependencies and at
+    # the resolved versions, into the run's package directory, and logs each install to `logs/installs.jsonl`. That
+    # directory is first on PYTHONPATH in the loop's shell and in the executor's run of a loop step's script, and in
+    # no other process: the engine never imports from it. Read only when the loop engineer writes the step.
+    engineer_loop_install: bool = False
+    # The package directory (None: `.packages` in the run directory, shared by the run's steps, skipped by the
+    # engine's walks of the run directory).
+    engineer_loop_package_dir: str | None = None
+    # pip's `--index-url` (None: pip's own default, PyPI): a fleet may point it at a logging or caching proxy.
+    engineer_loop_install_index_url: str | None = None
+    # More pip options given to both pip calls (e.g. `--no-index`, `--find-links <dir>`, `--only-binary :all:`).
+    engineer_loop_install_pip_args: list[str] | None = None
+    # Distribution names the loop may ask for (None: any). Names are compared normalised (PEP 503); the
+    # dependencies a requested package pulls in are not checked against the list.
+    engineer_loop_install_allow: list[str] | None = None
+    # An install that would replace an installed distribution (another version of a package the environment has)
+    # is refused with the list of replacements unless this is True.
+    engineer_loop_install_replace: bool = False
+    # One install's files at most this many MB; a larger one is removed and refused.
+    engineer_loop_install_max_mb: int = 3000
+    # One install (resolution and download) at most this many seconds.
+    engineer_loop_install_timeout_s: int = 900
 
     # ── workflow (`workflow/`) ───────────────────────────────────────────────
     # "off" (the default): the run is exactly the planner + steps of before; no router call, no review, no change to

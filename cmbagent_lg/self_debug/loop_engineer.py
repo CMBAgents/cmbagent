@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -51,7 +52,10 @@ _HEAD_SHARE = 0.4                # of a cut output: the first 40 % and the last 
 _GREP_MAX_MATCHES = 200
 _GREP_MAX_FILE_BYTES = 4 * 1024 * 1024
 _GLOB_MAX = 300
-_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache"}
+# The run's package directory, when `engineer_loop_install` is on and `engineer_loop_package_dir` is not set: in the
+# run directory, hidden, and skipped by every walk of it (grep and glob from ".", the file states, the manifests).
+PACKAGE_DIR_NAME = ".packages"
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", PACKAGE_DIR_NAME}
 # Names of variables that hold a secret value (not a name, a directory or a file path that merely mentions one).
 _SECRET_ENV = re.compile(r"(^|_)(API_?KEY|[A-Z]*_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_KEY)$", re.I)
 # Variables the shell never gets, whatever their name says: the endpoint registry names the key files, the agent
@@ -74,6 +78,60 @@ _MAX_FINAL_RUN_TURNS = 3         # times a reply without a tool call is sent bac
 _MIN_FINAL_RUN_S = 30            # budget seconds the loop needs left to run the final script itself
 _SUMMARY_RETRY_AFTER = 4         # model calls before a failed summary call is tried again
 _SAVED_NOTE = re.compile(r"full output saved to \S+")
+# A requirement the `install` tool takes: a distribution name, optional extras, optional version clauses. No URL,
+# path, VCS reference, environment marker or pip option.
+_VERSION_CLAUSE = r"(===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+_REQUIREMENT = re.compile(r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(\[[A-Za-z0-9._,\s-]+\])?\s*"
+                          rf"({_VERSION_CLAUSE}\s*(,\s*{_VERSION_CLAUSE}\s*)*)?$")
+# Shell commands refused when the `install` tool exists: package installers run directly.
+_INSTALLER_CMD = re.compile(r"(^|[\s;&|(`$])(pip3?(\.\d+)?|uv|conda|mamba|micromamba)\s+(install|download|add|sync)\b"
+                            r"|-m\s+pip\s+(install|download)\b|\buv\s+pip\b")
+_INSTALL_TAIL = 6000             # characters of pip's output shown when it fails
+
+
+def normalise_name(name: str) -> str:
+    """A distribution name normalised as PEP 503 does (`Foo_Bar.baz` → `foo-bar-baz`)."""
+    return re.sub(r"[-_.]+", "-", str(name)).lower()
+
+
+def install_settings(ctx) -> dict:
+    """The `install` tool's settings from the PlanContext (`engineer_loop_install_*`)."""
+    allow = getattr(ctx, "engineer_loop_install_allow", None)
+    return {"index_url": getattr(ctx, "engineer_loop_install_index_url", None),
+            "pip_args": list(getattr(ctx, "engineer_loop_install_pip_args", None) or []),
+            "allow": None if allow is None else sorted({normalise_name(a) for a in allow}),
+            "replace": bool(getattr(ctx, "engineer_loop_install_replace", False)),
+            "max_mb": float(getattr(ctx, "engineer_loop_install_max_mb", 3000) or 3000),
+            "timeout_s": int(getattr(ctx, "engineer_loop_install_timeout_s", 900) or 900)}
+
+
+def _tree_bytes(p: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(p):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _merge_into(src: Path, dst: Path) -> None:
+    """Move every entry of `src` into `dst`; directories present in both (`bin/`, a namespace package) are merged,
+    a file present in both is replaced."""
+    import shutil
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src.iterdir()):
+        target = dst / entry.name
+        if entry.is_dir() and not entry.is_symlink() and target.is_dir() and not target.is_symlink():
+            _merge_into(entry, target)
+            continue
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        elif target.exists() or target.is_symlink():
+            target.unlink()
+        shutil.move(str(entry), str(target))
 
 
 # ── output truncation ────────────────────────────────────────────────────
@@ -212,12 +270,20 @@ def sandboxed(argv: list) -> list:
     return ["/usr/bin/sandbox-exec", "-p", profile] + list(argv) if profile else list(argv)
 
 
-def loop_env(root, python: str, home) -> dict:
+def package_path(ctx, root) -> Optional[Path]:
+    """The run's package directory when the loop may install packages (`engineer_loop_install`), else None."""
+    if not getattr(ctx, "engineer_loop_install", False):
+        return None
+    where = getattr(ctx, "engineer_loop_package_dir", None)
+    return Path(os.path.expanduser(where)).resolve() if where else Path(root).resolve() / PACKAGE_DIR_NAME
+
+
+def loop_env(root, python: str, home, packages=None) -> dict:
     """The environment of the loop's shell, and of the executor's run of a loop step's script: the engine's, without
     variables named like secrets, the endpoint registry, the agent socket or values pointing at credentials; the
     interpreter's directory first on PATH; a scratch HOME (`home`), so `~`, however a command spells it, reaches no
     credential, while the user's own site-packages stay importable; unbuffered Python and a non-interactive plotting
-    backend."""
+    backend; the run's package directory (`packages`, see `package_path`) first on PYTHONPATH."""
     sec = _Secrets.get()
     root = Path(root).resolve()
     env = {k: v for k, v in os.environ.items()
@@ -232,6 +298,9 @@ def loop_env(root, python: str, home) -> dict:
     env["HOME"] = str(home)
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("MPLBACKEND", "Agg")
+    if packages is not None:
+        env["PYTHONPATH"] = os.pathsep.join([str(packages)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
+                                                               if p and p != str(packages)])
     return env
 
 
@@ -282,8 +351,13 @@ class Toolbox:
 
     def __init__(self, root, outputs_dir, script_path: str, shell_timeout: int, shell_timeout_max: int,
                  deadline: Optional[float] = None, python: Optional[str] = None, logs_dir=None,
-                 step_number: int = 1, attempt: int = 1):
+                 step_number: int = 1, attempt: int = 1, packages=None, install: Optional[dict] = None):
         self.root = Path(root).resolve()
+        # The run's package directory and the install settings (`install_settings`); None: no `install` tool.
+        self.packages = Path(packages) if packages is not None else None
+        self.install_cfg = dict(install or {})
+        self._install_lock = threading.Lock()
+        self.n_install = 0
         self.outputs_dir = Path(outputs_dir)
         self.script_rel = script_path
         self.script = (self.root / script_path).resolve()
@@ -323,7 +397,7 @@ class Toolbox:
         return str(p.relative_to(self.root)) if self._inside(p) else str(p)
 
     def _env(self) -> dict:
-        return loop_env(self.root, self.python, self.outputs_dir.parent / "home")
+        return loop_env(self.root, self.python, self.outputs_dir.parent / "home", self.packages)
 
     # shell
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
@@ -332,6 +406,9 @@ class Toolbox:
         bad = _Secrets.get().named_in(command, self.root)
         if bad:
             return f"Error: the command names {bad}, which holds credentials; it was not run."
+        if self.packages is not None and _INSTALLER_CMD.search(command):
+            return ("Error: Python packages are added with the `install` tool, which records them and makes them "
+                    "importable from the step's script; the command was not run.")
         from cmbagent_lg.self_debug import final_run as _fr
 
         if _fr.is_final_run_command(command, self.root, self.script, self.python):
@@ -615,6 +692,163 @@ class Toolbox:
         return "\n".join(out) if out else "No file matches."
 
     # state read by the loop
+    # install
+    def _pip(self, args: list, timeout: float, out_path: Path) -> tuple:
+        """(exit code or None at the timeout, output) of `python -m pip <args>` under the shell's policy."""
+        argv = sandboxed([self.python, "-m", "pip", "--disable-pip-version-check", "--no-input"] + list(args))
+        with open(out_path, "wb") as fh:
+            try:
+                proc = subprocess.Popen(argv, cwd=str(self.root), stdout=fh, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, start_new_session=True, env=self._env())
+            except OSError as e:
+                return 1, f"pip could not be started: {e}"
+            self.groups.add(proc.pid)
+            try:
+                rc = proc.wait(timeout=max(1.0, timeout))
+            except subprocess.TimeoutExpired:
+                kill_group(proc.pid)
+                proc.wait()
+                rc = None
+            self.groups.discard(proc.pid)
+        return rc, redact(_read_capped(out_path, _MAX_SHELL_CAPTURE))
+
+    def _installed(self, names: list) -> dict:
+        """{normalised name: version} of the distributions among `names` that the shell's Python already finds."""
+        code = ("import json, sys, importlib.metadata as m, re\n"
+                "n = lambda s: re.sub(r'[-_.]+', '-', s).lower()\n"
+                "want = set(json.loads(sys.argv[1])); out = {}\n"
+                "for d in m.distributions():\n"
+                "    k = n(d.metadata['Name'] or '')\n"
+                "    if k in want and k not in out: out[k] = d.version\n"
+                "print(json.dumps(out))\n")
+        try:
+            r = subprocess.run(sandboxed([self.python, "-c", code, json.dumps(sorted(set(names)))]), cwd=str(self.root),
+                               env=self._env(), capture_output=True, text=True, timeout=120)
+            return json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            return {}
+
+    def _log_install(self, rec: dict) -> None:
+        try:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.logs_dir / "installs.jsonl", "a") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        except OSError:
+            pass
+
+    def install(self, packages: list) -> str:
+        """Install `packages` (requirements such as `name` or `name==1.2`) into the run's package directory: pip
+        resolves them against the installed environment (a dry run), what is missing is installed at the resolved
+        versions without dependencies into a staging directory, measured, and moved into the package directory.
+        Refused: a requirement that is not a plain name with optional extras and versions; a name off the allowed
+        list; an install that replaces an installed distribution (unless allowed) or exceeds the size cap."""
+        import shutil
+
+        if self.packages is None:
+            return "Error: installing packages is not enabled in this run."
+        if isinstance(packages, str):
+            packages = [packages]
+        specs = [str(p).strip() for p in (packages or []) if str(p).strip()]
+        if not specs:
+            return "Error: no package given."
+        bad = [s for s in specs if not _REQUIREMENT.match(s)]
+        if bad:
+            return ("Error: not a package requirement: " + ", ".join(repr(s) for s in bad) + ". Give a distribution "
+                    "name with optional extras and version clauses (`name`, `name==1.2`, `name[extra]>=2`); URLs, "
+                    "paths and pip options are not accepted.")
+        cfg = self.install_cfg
+        names = [normalise_name(_REQUIREMENT.match(s).group("name")) for s in specs]
+        if cfg.get("allow") is not None:
+            off = [s for s, n in zip(specs, names) if n not in cfg["allow"]]
+            if off:
+                return ("Error: not installable in this run: " + ", ".join(off) + ". Installable: "
+                        + (", ".join(cfg["allow"]) or "nothing") + ".")
+        with self._install_lock:
+            self.n_install += 1
+            work = self.outputs_dir / f"install_{self.n_install:03d}"
+            stage = work / "stage"
+        t0 = time.time()
+        rec = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "step": self.step_number,
+               "attempt": self.attempt, "requested": specs, "package_dir": str(self.packages)}
+
+        def finish(status: str, text: str, **more) -> str:
+            rec.update(status=status, wall_s=round(time.time() - t0, 1), **more)
+            self._log_install(rec)
+            return text
+
+        index = (["--index-url", cfg["index_url"]] if cfg.get("index_url") else []) + list(cfg.get("pip_args") or [])
+        with self._install_lock:
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir(parents=True, exist_ok=True)
+            budget = float(cfg.get("timeout_s") or 900)
+            if self.deadline is not None:
+                budget = min(budget, self.deadline - time.time())
+            if budget < 10:
+                return finish("refused", "Error: the step's time budget leaves no time for an install.")
+            report = work / "report.json"
+            rc, out = self._pip(["install", "--dry-run", "--quiet", "--report", str(report)] + index + specs,
+                                budget, work / "resolve.txt")
+            if rc != 0:
+                why = "timed out" if rc is None else f"exit code {rc}"
+                return finish("resolve_failed", f"Error: pip could not resolve {', '.join(specs)} ({why}):\n"
+                              + out[-_INSTALL_TAIL:], output=out[-_INSTALL_TAIL:])
+            try:
+                items = json.loads(report.read_text()).get("install") or []
+            except (OSError, ValueError) as e:
+                return finish("resolve_failed", f"Error: pip's resolution report could not be read ({e}).")
+            plan = []
+            for it in items:
+                md = it.get("metadata") or {}
+                dl = it.get("download_info") or {}
+                plan.append({"name": md.get("name"), "version": md.get("version"), "url": dl.get("url"),
+                             "sha256": ((dl.get("archive_info") or {}).get("hashes") or {}).get("sha256"),
+                             "requested": bool(it.get("requested"))})
+            if not plan:
+                have = self._installed(names)
+                return finish("satisfied", "Already installed, nothing to do: "
+                              + ", ".join(f"{n} {have.get(n, '')}".strip() for n in names) + ".")
+            if any(not p["name"] or not p["version"] for p in plan):
+                return finish("resolve_failed", "Error: pip's resolution report lacks a name or version.", plan=plan)
+            have = self._installed([normalise_name(p["name"]) for p in plan])
+            replaced = [f"{p['name']} {have[normalise_name(p['name'])]} -> {p['version']}" for p in plan
+                        if normalise_name(p["name"]) in have]
+            if replaced and not cfg.get("replace"):
+                return finish("refused_replace",
+                              "Not installed: the resolution would replace installed packages: " + "; ".join(replaced)
+                              + ". Ask for a version of the package whose requirements the installed packages "
+                              "satisfy (`name==<version>`), or do without it.", plan=plan, replaced=replaced)
+            pins = [f"{p['name']}=={p['version']}" for p in plan]
+            budget = float(cfg.get("timeout_s") or 900) - (time.time() - t0)
+            if self.deadline is not None:
+                budget = min(budget, self.deadline - time.time())
+            rc, out = self._pip(["install", "--no-deps", "--no-compile", "--target", str(stage)] + index + pins,
+                                budget, work / "install.txt")
+            if rc != 0:
+                shutil.rmtree(stage, ignore_errors=True)
+                why = "timed out" if rc is None else f"exit code {rc}"
+                return finish("install_failed", f"Error: pip could not install {', '.join(pins)} ({why}):\n"
+                              + out[-_INSTALL_TAIL:], plan=plan, output=out[-_INSTALL_TAIL:])
+            size_mb = _tree_bytes(stage) / 1e6 if stage.exists() else 0.0
+            if size_mb > float(cfg.get("max_mb") or 3000):
+                shutil.rmtree(stage, ignore_errors=True)
+                return finish("refused_size", f"Not installed: {', '.join(pins)} take {size_mb:.0f} MB, over this "
+                              f"run's cap of {cfg.get('max_mb'):.0f} MB.", plan=plan, size_mb=round(size_mb, 1))
+            if stage.exists():
+                # An earlier install of the same distribution in the package directory: its metadata goes, so only
+                # one version of it is listed there.
+                if self.packages.is_dir():
+                    gone = {normalise_name(p["name"]) for p in plan}
+                    for d in self.packages.glob("*.dist-info"):
+                        if normalise_name(d.name[:-len(".dist-info")].rsplit("-", 1)[0]) in gone:
+                            shutil.rmtree(d, ignore_errors=True)
+                _merge_into(stage, self.packages)
+            shutil.rmtree(stage, ignore_errors=True)
+        where = self._show(self.packages)
+        text = (f"Installed into {where} ({size_mb:.0f} MB, {time.time() - t0:.0f} s): " + ", ".join(pins)
+                + (" (replacing " + "; ".join(replaced) + ")" if replaced else "")
+                + ". The directory is first on PYTHONPATH in the shell and in the run of the step's script.")
+        return finish("installed", text, plan=plan, replaced=replaced, size_mb=round(size_mb, 1))
+
     def script_ran_since_change(self) -> bool:
         """True when the step's script exists and its last run, made after its last change, exited 0."""
         if not self.script.exists() or not self.script_runs:
@@ -759,9 +993,16 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     def glob(pattern: str, path: str = ".") -> str:
         """List the files under `path` that match a glob pattern, e.g. "**/*.py"."""
 
+    def install(packages: list[str]) -> str:
+        """Install Python packages that are not installed (requirements such as `name` or `name==1.2`) from the
+        package index into this run's package directory, which is importable from the shell and from the step's
+        script. Dependencies the environment already satisfies are kept; the result lists what was installed."""
+
     tools = []
-    for name, sig in (("shell", shell), ("read", read), ("write", write), ("edit", edit), ("grep", grep),
-                      ("glob", glob)):
+    named = (("shell", shell), ("read", read), ("write", write), ("edit", edit), ("grep", grep), ("glob", glob))
+    if box.packages is not None:
+        named += (("install", install),)
+    for name, sig in named:
         tools.append(StructuredTool.from_function(func=wrap(name, getattr(box, name)), name=name,
                                                   description=" ".join(sig.__doc__.split()),
                                                   args_schema=_schema_of(sig)))
@@ -1159,7 +1400,7 @@ def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits:
         next=nxt.format(script_path=box.script_rel).strip()).strip())], "jump_to": "model"}
 
 
-_ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__"}
+_ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__", PACKAGE_DIR_NAME}
 _TREE_MAX_FILES = 50_000
 
 
@@ -1227,7 +1468,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     box = Toolbox(work_dir, logs / f"step_{step_number}_loop_outputs" / f"attempt_{attempt}", script_rel,
                   shell_timeout=min(300, effective_code_execution_timeout(ctx, step)),
                   shell_timeout_max=effective_code_execution_timeout(ctx, step), deadline=deadline,
-                  logs_dir=logs, step_number=step_number, attempt=attempt)
+                  logs_dir=logs, step_number=step_number, attempt=attempt,
+                  packages=package_path(ctx, work_dir), install=install_settings(ctx))
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,

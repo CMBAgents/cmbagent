@@ -41,7 +41,7 @@ instructions: |
       returns a file in pages of at most that size: continue at the offset each page gives.
     - `edit` needs `old_string` to occur exactly once in the file (add surrounding lines to make it unique), or
       `replace_all`. Copy it from the current file without the line-number prefix that `read` shows.
-    - Python is `python` on the PATH. Do not install packages and do not fetch anything from the network.
+    - {packages_rule}
     - Budget for this step: {max_tool_calls} tool calls and {max_wall_min} minutes.
 
     # Rules for the step's script
@@ -83,6 +83,16 @@ instructions: |
     {preflight_report}
 
     {retry_context}
+
+packages_rule: |
+    Python is `python` on the PATH. Do not install packages and do not fetch anything from the network.
+
+packages_rule_install: |
+    Python is `python` on the PATH. When the step needs a Python package that is not installed, add it with
+    `install` (a requirement such as `name` or `name==1.2`); it goes into this run's package directory, which the
+    step's script imports from. Do not run pip or another installer in the shell. Check first that the package is
+    not already installed, and use what `install` reports as installed. A package may fetch its own data files the
+    first time it is used; do not fetch anything else from the network.
 
 habits: |
 

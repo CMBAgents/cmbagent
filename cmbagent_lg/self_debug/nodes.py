@@ -1076,7 +1076,8 @@ def _run_policy(ctx: PlanContext, state: DebugState, n: int, code_path: Path, ru
     from cmbagent_lg.self_debug import loop_engineer as _loop
 
     logs = _logs_dir(state)
-    return _loop.sandboxed(argv), _loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n))
+    return _loop.sandboxed(argv), _loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
+                                                 _loop.package_path(ctx, Path(codebase).parent))
 
 
 def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int, step, run_cwd: Path,
@@ -1099,7 +1100,8 @@ def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int
     if _loop_step(ctx, _codebase_dir(state)):
         from cmbagent_lg.self_debug import loop_engineer as _loop
 
-        env = _final_run.env_digest(_loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n)))
+        env = _final_run.env_digest(_loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
+                                                   _loop.package_path(ctx, _codebase_dir(state).parent)))
     ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable, offer=offered, record_digest=digest,
                                   env=env) if env is not None else (False, "the step was not run by the loop engineer")
     if not ok:
