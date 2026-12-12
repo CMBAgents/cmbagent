@@ -212,3 +212,22 @@ def test_the_executor_runs_a_loop_step_with_the_package_directory(tmp_path, monk
     off = PlanContext(main_task="t", engineer_mode="loop")
     _argv, env = N._run_policy(off, {}, 1, codebase / "step_1.py", tmp_path, codebase)
     assert "PYTHONPATH" not in env
+
+
+def test_pip_configuration_of_the_environment_does_not_redirect_the_install(tmp_path, monkeypatch):
+    """A fleet that exports PIP_USER=1 (its user site read-only) or a pip.conf naming a target: the tool's pip calls
+    ignore both (`pip --isolated` and no PIP_* variable), so the install still lands in the package directory."""
+    w = tmp_path / "w"
+    _wheel(w, "tinyd", "1.0")
+    conf = tmp_path / "pip.conf"
+    conf.write_text("[install]\ntarget = /nonexistent/elsewhere\nuser = true\n")
+    monkeypatch.setenv("PIP_USER", "1")
+    monkeypatch.setenv("PIP_TARGET", str(tmp_path / "wrong"))
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
+    box = _box(tmp_path)
+    out = box.install(["tinyd"])
+    assert out.startswith("Installed"), out
+    assert (box.packages / "tinyd" / "__init__.py").exists() and not (tmp_path / "wrong").exists()
+    assert "PIP_USER" not in box._pip_env() and "PIP_CONFIG_FILE" not in box._pip_env()
+    # the shell itself keeps the variables (they are the environment's, not the tool's)
+    assert box._env().get("PIP_USER") == "1"
