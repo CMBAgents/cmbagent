@@ -255,6 +255,104 @@ def is_final_run_command(command: str, root: Path, script: Path, python: str) ->
         return False
 
 
+# What may surround the engine's command in a run that is the same run (`final_run_form`).
+_VIEWER = re.compile(r"^(tail|head|grep|egrep|sed\s+-n|cut|wc|cat|ls|echo|printf|du|stat|nl|sort|uniq|column)\b")
+
+
+def _segments(text: str) -> Optional[list]:
+    """`text` split at top-level `;`, `&&` and `||` (outside quotes), or None when it cannot be split safely."""
+    out, cur, quote, i = [], "", None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            cur += c
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+            cur += c
+        elif c == ";" or text.startswith("&&", i) or text.startswith("||", i):
+            out.append(cur.strip())
+            cur = ""
+            i += 1 if c == ";" else 2
+            continue
+        else:
+            cur += c
+        i += 1
+    if quote:
+        return None
+    out.append(cur.strip())
+    return [x for x in out if x]
+
+
+def final_run_form(command: str, root: Path, script: Path, python: str) -> Optional[dict]:
+    """How `command` runs the step's script as the engine runs it, wrapped only in what changes where its output is
+    shown or how long it may run; None when it does anything else. Accepted around the engine's command
+    (`is_final_run_command`): a `cd` to the run directory first; `time` and `timeout N` before it; stream
+    redirections after it (`2>&1`, `> file`, ...); one pipeline of display filters after it (`| tail -60`,
+    `| grep -v x | head`); and, after it, commands that only show things (`echo "EXIT=$?"`, `tail log`, `ls data`).
+    {"timeout_s": N or None, "redirect": [(stream, path, append)], "filter": text or None, "after": text or None}.
+    In a benchmark, loops ran their full runs as `cd <run dir> && time python codebase/step_N.py 2>&1 | tail -60` or
+    with `> run.log 2>&1; echo "EXIT=$?"`, five times in one step, none recorded as the final run, and the executor
+    ran the script once more after the loop ended on its wall budget."""
+    text = (command or "").strip()
+    if not text or "\n" in text or "`" in text or "$(" in text or "<" in text:
+        return None
+    segs = _segments(text)
+    if not segs:
+        return None
+    if segs[0].startswith("cd "):
+        try:
+            cd = shlex.split(segs[0])
+            same = len(cd) == 2 and (Path(root) / os.path.expanduser(cd[1])).resolve() == Path(root).resolve()
+        except (ValueError, OSError):
+            return None
+        if not same:
+            return None
+        segs = segs[1:]
+    if not segs:
+        return None
+    run, after = segs[0], segs[1:]
+    if any(not _VIEWER.match(a) or "|" in a.replace("||", "") and not all(
+            _VIEWER.match(x.strip()) for x in a.split("|")) for a in after):
+        return None
+    pipes = [x.strip() for x in run.split("|")]
+    if any(not _VIEWER.match(x) for x in pipes[1:]):
+        return None
+    try:
+        parts = shlex.split(pipes[0])
+    except ValueError:
+        return None
+    timeout_s = None
+    if parts and parts[0] == "time":
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[0] == "timeout" and re.match(r"^\d+(\.\d+)?s?$", parts[1]):
+        timeout_s = int(float(parts[1].rstrip("s")))
+        parts = parts[2:]
+    if parts and parts[0] == "time":
+        parts = parts[1:]
+    if len(parts) < 2:
+        return None
+    redirect, rest, k = [], parts[2:], 0
+    while k < len(rest):
+        tok = rest[k]
+        m = re.match(r"^(&>>|&>|>>|1>|2>|>)(\S+)$", tok)
+        if tok in ("2>&1", ">&2", "1>&2"):
+            k += 1
+        elif m:
+            redirect.append((m.group(1), m.group(2)))
+            k += 1
+        elif tok in ("&>>", "&>", ">>", "1>", "2>", ">") and k + 1 < len(rest):
+            redirect.append((tok, rest[k + 1]))
+            k += 2
+        else:
+            return None
+    if not is_final_run_command(shlex.join(parts[:2]), root, script, python):
+        return None
+    return {"timeout_s": timeout_s, "redirect": redirect, "filter": " | ".join(pipes[1:]) or None,
+            "after": "; ".join(after) or None}
+
+
 def walk_to_json(w: "_am.WalkResult") -> dict:
     return {"files": {k: list(v) for k, v in w.files.items()}, "truncated": w.truncated,
             "symlinked_dirs": list(w.symlinked_dirs), "partial_dirs": list(w.partial_dirs)}

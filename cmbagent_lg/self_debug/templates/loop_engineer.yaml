@@ -174,6 +174,13 @@ half_budget_no_script: |
     what you have established, run it with `python {script_path}`, and refine it afterwards: a step whose budget
     ends without the script delivers nothing.
 
+final_run_reserve: |
+    About {left_min} min of this step's wall time remain, and the last full run of `{script_path}` took
+    {expected_s} s. Stop exploring now: make the step's final run with `python {script_path}` (give `timeout_s` up to
+    {timeout_s} if it needs more than the default), check what it printed, and reply. At about {reserve_min} min left
+    the loop stops your turns and runs the script itself; commands other than the final run are cut short to keep
+    that time.
+
 dropped_history: |
     The {n} oldest messages of this session were dropped to fit the context window (they could not be summarised).
     {transcript} lists every tool call with the first 4000 characters of its output, one JSON record a line (use

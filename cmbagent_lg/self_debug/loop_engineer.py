@@ -392,6 +392,7 @@ class Toolbox:
         self._pages: dict = {}
         self._rereads: dict = {}
         self.reread_notes = 0
+        self.wall_budget: float = 0.0       # the loop's wall budget (seconds), for the final run's reserve
 
     # repeated reads
     def forget_reads(self, path: Optional[Path] = None) -> None:
@@ -453,24 +454,37 @@ class Toolbox:
                     "importable from the step's script; the command was not run.")
         from cmbagent_lg.self_debug import final_run as _fr
 
-        if _fr.is_final_run_command(command, self.root, self.script, self.python):
-            # The engine's own command: run as the executor runs it and recorded, with the shell's default timeout
-            # unless more is asked for. A run stopped before the step's execution timeout does not count as the
-            # final run (`final_run_state`): the loop then runs the script itself with the full timeout.
-            t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
+        form = _fr.final_run_form(command, self.root, self.script, self.python)
+        if form is not None:
+            # The engine's own command, or the same run wrapped in what only changes its display or its time limit
+            # (`final_run_form`): run as the executor runs it and recorded, with the shell's default timeout unless
+            # more is asked for. A run stopped before the step's execution timeout does not count as the final run
+            # (`final_run_state`): the loop then runs the script itself with the full timeout.
+            asked = timeout_s or form.get("timeout_s")
+            t = self.shell_timeout if not asked else max(1, min(int(asked), self.shell_timeout_max))
             if self.deadline is not None:
                 t = max(1, min(t, int(self.deadline - time.time()) + 1))
-            return self.final_run_text(self.final_run(t, by="model"))
+            rec = self.final_run(t, by="model")
+            if command.strip() == f"python {self.script_rel}":
+                return self.final_run_text(rec)
+            return self._as_asked(command, form, rec)
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
+        cap = self.exploration_cap()
+        capped = cap is not None and t > cap
+        if capped:
+            t = max(1, int(cap))
         if not _VIEW_CMD.match(command):
             self.forget_reads()             # a command may change files or show what the code does
         with self._lock:
             self.n_shell += 1
             out_path = self.outputs_dir / f"shell_{self.n_shell:03d}.txt"
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
-        runs_script = self.script_rel in command or str(self.script) in command
+        # A run of the step's script: an interpreter, options other than -c/-m, then the script's path as a word.
+        runs_script = any(re.search(r"python[\d.]*\s+(?:-(?![cm]\b)\S+\s+)*" + re.escape(path) + r"(?=$|[\s;&|)])",
+                                    command)
+                          for path in (self.script_rel, "./" + self.script_rel, str(self.script)))
         mtime = self.script.stat().st_mtime if runs_script and self.script.exists() else None
         t0 = time.time()
         timed_out = False
@@ -506,6 +520,9 @@ class Toolbox:
         notes = []
         if timed_out:
             notes.append(f"Timed out after {t} s: the command and every process it started were killed.")
+            if capped:
+                notes.append(f"Its time was cut to what is left before the step's final run must start "
+                             f"({self.final_run_reserve():.0f} s are kept for it).")
         elif rc != 0:
             notes.append(f"Exit code: {rc}")
         if background and not timed_out:
@@ -515,6 +532,53 @@ class Toolbox:
             notes.append(f"Wall time: {elapsed:.0f} s")
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + ("\n\n" + "\n".join(notes) if notes else "")
+
+    def _as_asked(self, command: str, form: dict, rec: dict) -> str:
+        """The result of a final run the model asked for in a wrapped form (`final_run.final_run_form`): the run's
+        output written where the command redirected it, passed through its display filter, followed by what the
+        commands after it show (`$?` and `${PIPESTATUS[0]}` read as the run's exit code), and the run's notes."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        out = _fr.read_stream(rec["stdout_path"], _MAX_SHELL_CAPTURE)
+        err = _fr.read_stream(rec["stderr_path"], _MAX_SHELL_CAPTURE)
+        both = out + ("" if not err or out.endswith("\n") or not out else "\n") + err
+        merged = "2>&1" in command
+        shown = both if merged or not form.get("redirect") else out
+        notes = []
+        stdout_away = False
+        for op, path in form.get("redirect") or []:
+            body = {"2>": err, "&>": both, "&>>": both}.get(op, both if merged else out)
+            stdout_away = stdout_away or op not in ("2>",)
+            if path == "/dev/null":
+                continue
+            target = self._path(path)
+            if _Secrets.get().denied(target, self.root):
+                notes.append(f"{path} holds credentials; the output was not written there.")
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "a" if op.endswith(">>") else "w") as fh:
+                    fh.write(redact(body))
+            except OSError as e:
+                notes.append(f"The output could not be written to {path}: {e}")
+        text = "" if stdout_away else shown
+        if form.get("filter") and text:
+            try:
+                r = subprocess.run(["/bin/bash", "-c", form["filter"]], input=text, capture_output=True, text=True,
+                                   cwd=str(self.root), timeout=60, env=self._env())
+                text = r.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        text = redact(text)
+        text, _ = truncate(text, None, max_bytes=self.inline_bytes)
+        if form.get("after"):
+            rc = str(rec["returncode"])
+            after = re.sub(r"\$\{PIPESTATUS\[0\]\}|\$PIPESTATUS|\$\?", rc, form["after"])
+            text = text.rstrip("\n") + ("\n" if text.strip() else "") + self.shell(after)
+        tail = self.final_run_text(rec).rsplit("\n\n", 1)[-1]
+        return ((text.rstrip("\n") if text.strip() else "(no output shown)") + "\n\n" + "\n".join(notes + [tail])
+                + f"\n(This command runs {self.script_rel} as the engine does: it was run and recorded as the step's "
+                "final run, and its output written and shown as the command asks.)")
 
     def set_inline_cap(self, nbytes: int) -> None:
         """Bound one tool result kept inline to `nbytes` (`inline_cap_bytes`); the rest stays in a saved file."""
@@ -570,6 +634,35 @@ class Toolbox:
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + "\n\n" + "\n".join(notes)
 
+    # the wall reserve
+    def expected_run_s(self) -> float:
+        """How long a full run of the step's script is expected to take: the latest run that ended on its own (not
+        stopped at a timeout), or, when a later run was stopped, the longer of the two. 0 without a run."""
+        done = [float(r.get("wall_s") or 0) for r in self.script_runs if not r.get("timed_out")]
+        cut = [float(r.get("wall_s") or 0) for r in self.script_runs if r.get("timed_out")]
+        last = done[-1] if done else 0.0
+        if self.script_runs and self.script_runs[-1].get("timed_out"):
+            last = max(last, cut[-1])
+        return last
+
+    def final_run_reserve(self) -> float:
+        """Seconds of the wall budget kept for the step's final run: 1.25 times the expected run (`expected_run_s`)
+        plus a minute, at least a tenth of the wall budget, at most the step's execution timeout plus a minute and
+        half the wall budget."""
+        if not self.wall_budget:
+            return 0.0
+        want = max(1.25 * self.expected_run_s(), 0.1 * self.wall_budget) + 60
+        return min(want, self.shell_timeout_max + 60, 0.5 * self.wall_budget)
+
+    def exploration_cap(self) -> Optional[float]:
+        """The longest a command other than the final run may take now: the wall time left less the final run's
+        reserve, while the script exists and has no current successful final run; None otherwise."""
+        if self.deadline is None or not self.wall_budget or not self.script.exists():
+            return None
+        if self.final_runs and self.final_run_state()[0] == "ok":
+            return None
+        return max(1.0, self.deadline - time.time() - self.final_run_reserve())
+
     def final_run_state(self) -> tuple:
         """(state, record, why) of the last final run: "none" (no final run yet), "stale" (the script, another
         script of `codebase/` or the run directory changed after it), "failed" (still current, but it did not exit 0
@@ -579,6 +672,12 @@ class Toolbox:
         if not self.final_runs:
             return "none", None, "the script has not been run as the engine runs it"
         rec = self.final_runs[-1]
+        # A run stopped at the wall budget's end, before the execution timeout, does not replace an earlier
+        # successful run that is still current.
+        if rec.get("timed_out") and int(rec.get("timeout_s") or 0) < self.shell_timeout_max:
+            for older in reversed(self.final_runs[:-1]):
+                if _fr.succeeded(older) and _fr.still_current(older, self.root, script=self.script, strict=False)[0]:
+                    return "ok", older, ""
         current, why = _fr.still_current(rec, self.root, script=self.script, strict=False)
         if not current:
             return "stale", rec, why
@@ -1302,6 +1401,9 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 stats["stop"] = f"{why} budget"
                 transcript.add(kind="stop", reason=stats["stop"])
                 return {"jump_to": "end"}
+            reserve = _reserve_check(box, transcript, notes, limits, stats)
+            if reserve is not None:
+                return reserve
             if not stats["nudged_half"] and not box.script.exists() and _half_spent(box, limits, stats):
                 # Three loops of a benchmark pilot ended on their 90-minute wall budget without any script: past
                 # half the budget, the model is told once to write and run it now.
@@ -1360,6 +1462,42 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
             return None
 
     return LoopControl()
+
+
+_RESERVE_NOTICE_S = 300          # seconds before the final run's reserve at which the model is told to make it
+
+
+def _reserve_check(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
+    """The wall budget's reserve for the step's final run (`Toolbox.final_run_reserve`), checked before each model
+    call while the script exists and has no current successful final run: within `_RESERVE_NOTICE_S` (or a tenth of
+    the budget, if more) of the reserve the model is told once to make its final run now; at the reserve the loop
+    stops calling the model and runs the script itself (`run_loop`), so the step does not end on its wall budget
+    with the run that would have been its final run cut short. Four loops of a benchmark ended so, and the executor
+    then ran the script once more."""
+    from langchain_core.messages import HumanMessage
+
+    if not box.wall_budget or not box.script.exists():
+        return None
+    left = limits["deadline"] - time.time()
+    reserve = box.final_run_reserve()
+    notice = min(max(_RESERVE_NOTICE_S, 0.1 * box.wall_budget), 0.25 * box.wall_budget)
+    if left > reserve + notice:
+        return None
+    if box.final_runs and box.final_run_state()[0] == "ok":
+        return None
+    if left <= reserve:
+        stats["stop"] = "wall-time reserve"
+        transcript.add(kind="stop", reason=stats["stop"], left_s=round(left), reserve_s=round(reserve),
+                       expected_run_s=round(box.expected_run_s()))
+        return {"jump_to": "end"}
+    if stats.get("reserve_noted"):
+        return None
+    stats["reserve_noted"] = True
+    transcript.add(kind="reminder", reason="the final run's reserve is near", left_s=round(left),
+                   reserve_s=round(reserve), expected_run_s=round(box.expected_run_s()))
+    return {"messages": [HumanMessage(notes["final_run_reserve"].format(
+        script_path=box.script_rel, left_min=max(1, int(left // 60)), expected_s=int(box.expected_run_s()),
+        reserve_min=max(1, int(reserve // 60)), timeout_s=int(box.shell_timeout_max)).strip())]}
 
 
 def _half_spent(box: Toolbox, limits: dict, stats: dict) -> bool:
@@ -1662,6 +1800,24 @@ def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits:
         next=nxt.format(script_path=box.script_rel).strip()).strip())], "jump_to": "model"}
 
 
+def _reserve_final_run(box: Toolbox, transcript: _Transcript, limits: dict, stats: dict) -> None:
+    """The final run the loop makes when it stopped the model at the wall budget's reserve, within the time left
+    and the step's execution timeout."""
+    from cmbagent_lg.self_debug import final_run as _fr
+
+    left = limits["deadline"] - time.time()
+    if left < _MIN_FINAL_RUN_S:
+        transcript.add(kind="final_run", action="not run: no time left at the reserve", left_s=round(left))
+        return
+    t0 = time.time()
+    rec = box.final_run(min(float(box.shell_timeout_max), left), by="loop")
+    stats["final_run_s"] += time.time() - t0
+    transcript.add(kind="final_run", action="run by the loop at the wall budget's reserve", **(_fr.summary(rec) or {}))
+    print(f"[engineer_loop] step {box.step_number} attempt {box.attempt}: stopped at the final run's reserve; the "
+          f"loop ran {box.script_rel}: exit {rec['returncode']}{' (timed out)' if rec['timed_out'] else ''}, "
+          f"{rec['wall_s']:.0f} s", file=sys.stderr, flush=True)
+
+
 _ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__", PACKAGE_DIR_NAME}
 _TREE_MAX_FILES = 50_000
 
@@ -1753,6 +1909,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                   logs_dir=logs, step_number=step_number, attempt=attempt,
                   packages=package_path(ctx, work_dir), install=install_settings(ctx))
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
+    box.wall_budget = float(ctx.engineer_loop_max_wall_s)
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
              "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,
@@ -1766,7 +1923,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
               "model_calls": max_model_calls(ctx)}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
                                "final_run_failed", "final_run_by_loop", "final_run_ok_next", "final_run_fix_next",
-                               "half_budget_no_script")}
+                               "half_budget_no_script", "final_run_reserve")}
 
     max_out = getattr(ctx, "engineer_loop_max_output_tokens", None)
     model = loop_model(ctx, max_out)
@@ -1800,6 +1957,9 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                            config={"recursion_limit": 6 * limits["tool_calls"] + 50, "tags": ["engineer_loop"]})
         last_ai = next((m for m in reversed(out.get("messages", [])) if isinstance(m, AIMessage)), None)
         final_text = (last_ai.text if last_ai is not None else "") or ""
+        if stats["stop"] == "wall-time reserve":
+            # The model was stopped to keep the time the final run needs: the loop runs the script itself.
+            _reserve_final_run(box, transcript, limits, stats)
         if stats["stop"] and stats["stop"].endswith("budget"):
             # As opencode's last allowed step: one more call, without tools, for what was done and what remains,
             # which the next attempt is given.
