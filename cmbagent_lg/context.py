@@ -524,8 +524,14 @@ class PlanContext:
     engineer_mode: str = "one_shot"
     engineer_loop_max_tool_calls: int = 100
     engineer_loop_max_wall_s: float = 2700.0
-    # Input plus output tokens summed over the loop's model calls.
+    # Input plus output tokens summed over the loop's model calls, a prompt token read from the provider's cache
+    # counting `engineer_loop_cache_read_weight` of one (the step's share, `engineer_loop_step_factor`, likewise).
     engineer_loop_max_tokens: int = 6_000_000
+    # What one cache-read prompt token costs the token budget, between 0 and 1 (None: 0.1, about what the providers
+    # charge for it). 1 counts every token as reported, as before.
+    engineer_loop_cache_read_weight: float | None = None
+    # A hard ceiling on the loop's model calls, compaction summaries included (None: twice the tool-call budget).
+    engineer_loop_max_model_calls: int | None = None
     # The model's context window, used when its registry entry gives no `context_tokens`; compaction starts when the
     # estimated prompt reaches the window minus the output limit minus a margin.
     engineer_loop_context_tokens: int = 65536

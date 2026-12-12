@@ -1071,6 +1071,25 @@ def estimate_tokens(messages) -> int:
     return count_tokens_approximately(messages, chars_per_token=3.0)
 
 
+# What a cache read costs the loop's token budget, per token, when the run context does not say
+# (`engineer_loop_cache_read_weight`): the providers bill a cached input token at about a tenth of an uncached one.
+CACHE_READ_WEIGHT = 0.1
+
+
+def count_usage(stats: dict, usage: Optional[dict], weight: float) -> None:
+    """Add one call's usage to the loop's counts: `tokens`, input plus output as reported; `cache_read_tokens`;
+    `budget_tokens`, what the token budget is charged, in which a prompt token read from the provider's cache counts
+    `weight` of an uncached one, so the budget measures the work a loop asks for rather than how often its prompt is
+    resent (a loop of 73 calls on a 70k-token prompt reported 6M tokens, 95 % of them cache reads)."""
+    usage = usage or {}
+    inp, out = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+    cached = int(((usage.get("input_token_details") or {}).get("cache_read")) or 0)
+    cached = max(0, min(cached, inp))
+    stats["tokens"] += inp + out
+    stats["cache_read_tokens"] = stats.get("cache_read_tokens", 0) + cached
+    stats["budget_tokens"] = stats.get("budget_tokens", 0) + (inp - cached) + int(round(weight * cached)) + out
+
+
 def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
     """Budgets, the output-limit continuation, unparsable tool calls and the stop checks, as one middleware."""
     from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -1085,8 +1104,10 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 why = "tool-call"
             elif time.time() >= limits["deadline"]:
                 why = "wall-time"
-            elif stats["tokens"] >= limits["tokens"]:
+            elif stats["budget_tokens"] >= limits["tokens"]:
                 why = "token"
+            elif stats["model_calls"] + stats["summary_calls"] >= limits["model_calls"]:
+                why = "model-call"
             elif box.refusals >= _MAX_REPEAT_REFUSALS:
                 why = "repeated-call"
             if why:
@@ -1112,7 +1133,7 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 return None
             stats["model_calls"] += 1
             usage = msg.usage_metadata or {}
-            stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            count_usage(stats, usage, limits["cache_weight"])
             stats["output_tokens"] += int(usage.get("output_tokens") or 0)
             meta = msg.response_metadata or {}
             finish = meta.get("finish_reason") or meta.get("stop_reason")
@@ -1157,7 +1178,7 @@ def _half_spent(box: Toolbox, limits: dict, stats: dict) -> bool:
     """Half of the loop's wall time, tool calls or tokens is used."""
     wall = limits["deadline"] - limits["start"]
     return (time.time() - limits["start"] >= 0.5 * wall or box.calls >= 0.5 * limits["tool_calls"]
-            or stats["tokens"] >= 0.5 * limits["tokens"])
+            or stats["budget_tokens"] >= 0.5 * limits["tokens"])
 
 
 class _SummaryFailed(Exception):
@@ -1255,7 +1276,8 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
                 raise _SummaryFailed(f"{type(e).__name__}: {str(e)[:300]}") from e
             usage = getattr(reply, "usage_metadata", None) or {}
             used = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-            stats["tokens"] += used
+            stats["summary_calls"] += 1
+            count_usage(stats, usage, stats["cache_weight"])
             stats["compaction_tokens"] += used
             text = (reply.text or "").strip()
             if not text:
@@ -1454,11 +1476,23 @@ def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, 
         transcript.add(kind="wrap_up", error=f"{type(e).__name__}: {str(e)[:300]}")
         return ""
     stats["model_calls"] += 1
-    usage = getattr(reply, "usage_metadata", None) or {}
-    stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+    count_usage(stats, getattr(reply, "usage_metadata", None), stats["cache_weight"])
     text = (reply.text or "").strip()
     transcript.add(kind="wrap_up", text=text[:8000])
     return text
+
+
+def cache_read_weight(ctx) -> float:
+    """`engineer_loop_cache_read_weight` between 0 and 1 (`CACHE_READ_WEIGHT` when unset)."""
+    w = getattr(ctx, "engineer_loop_cache_read_weight", None)
+    return CACHE_READ_WEIGHT if w is None else min(1.0, max(0.0, float(w)))
+
+
+def max_model_calls(ctx) -> int:
+    """The loop's hard ceiling on model calls, compaction summaries included: `engineer_loop_max_model_calls`, else
+    twice the tool-call budget. The token budget discounts cache reads, so it no longer bounds the number of calls."""
+    n = getattr(ctx, "engineer_loop_max_model_calls", None)
+    return int(n) if n else 2 * int(ctx.engineer_loop_max_tool_calls)
 
 
 def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
@@ -1492,9 +1526,11 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
              "model_t0": None, "final_run_s": 0.0, "compactions": 0, "compactions_deferred": 0, "compaction_s": 0.0,
              "compaction_tokens": 0, "last_compaction_at": None, "compactions_failed": 0, "dropped": 0,
              "summary_failed_at": None, "stale_usage": set(), "ratio": 1.0, "summary_failures_in_row": 0,
-             "shrunk": 0}
+             "shrunk": 0, "budget_tokens": 0, "cache_read_tokens": 0, "summary_calls": 0,
+             "cache_weight": cache_read_weight(ctx)}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
-              "tokens": int(ctx.engineer_loop_max_tokens), "start": t0}
+              "tokens": int(ctx.engineer_loop_max_tokens), "start": t0, "cache_weight": stats["cache_weight"],
+              "model_calls": max_model_calls(ctx)}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
                                "final_run_failed", "final_run_by_loop", "final_run_ok_next", "final_run_fix_next",
                                "half_budget_no_script")}
@@ -1551,6 +1587,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     res = {"final_text": redact(final_text.strip()), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
+           "budget_tokens": stats["budget_tokens"], "cache_read_tokens": stats["cache_read_tokens"],
+           "summary_calls": stats["summary_calls"],
            "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written,
            "compactions": stats["compactions"],
            "compactions_deferred": stats["compactions_deferred"], "compaction_s": round(stats["compaction_s"], 1),
@@ -1563,7 +1601,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "
-          f"model_calls={res['model_calls']} tokens={res['tokens']} wall={res['wall_s']}s "
+          f"model_calls={res['model_calls']} tokens={res['tokens']} (budget {res['budget_tokens']}) wall={res['wall_s']}s "
           f"model={res['model_s']}s tools={res['tool_s']}s compactions={res['compactions']} "
           f"({res['compaction_s']}s) final_run={fr_state} "
           f"script={'yes' if res['script_exists'] else 'no'} background_killed={killed}"

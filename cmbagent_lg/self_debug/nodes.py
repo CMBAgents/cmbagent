@@ -432,7 +432,9 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         "loop_final_run": final,
         "loop_written": list(res.get("written") or []),
         "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
-        "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("tokens") or 0),
+        # The step's share is charged as each loop's token budget is (cache reads discounted, `count_usage`).
+        "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("budget_tokens", res.get("tokens"))
+                                                                          or 0),
         "attempts": attempts,
         "api_preflight_report": None,
         "bypass_after_fault_report": None,
