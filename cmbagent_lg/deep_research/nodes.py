@@ -646,6 +646,10 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
     # attempt (a conflict between the post-run check and the step evaluator settled on
     # the last allowed attempt); `attempts` is then `max_n_attempts + 1` at most.
     outcome.update(grace_outcome_fields(sub_state))
+    if sub_state.get("loop_totals"):
+        # The step's loop-engineer sessions together: calls, the token split (fresh input, cache reads, output,
+        # reasoning), compactions and the compaction trigger of each session.
+        outcome["loop_totals"] = dict(sub_state["loop_totals"])
     if sub_state.get("engineer_model_failures_total"):
         # Engineer calls that timed out or got a 5xx after their retry (each failed its attempt).
         outcome["engineer_model_errors"] = sub_state["engineer_model_failures_total"]

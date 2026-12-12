@@ -1246,18 +1246,36 @@ def estimate_tokens(messages) -> int:
 CACHE_READ_WEIGHT = 0.1
 
 
-def count_usage(stats: dict, usage: Optional[dict], weight: float) -> None:
-    """Add one call's usage to the loop's counts: `tokens`, input plus output as reported; `cache_read_tokens`;
-    `budget_tokens`, what the token budget is charged, in which a prompt token read from the provider's cache counts
-    `weight` of an uncached one, so the budget measures the work a loop asks for rather than how often its prompt is
-    resent (a loop of 73 calls on a 70k-token prompt reported 6M tokens, 95 % of them cache reads)."""
+TOKEN_SPLIT_KEYS = ("input", "fresh_input", "cache_read", "output", "reasoning")
+
+
+def usage_split(usage: Optional[dict]) -> dict:
+    """One call's tokens as the provider reported them, split: `input` (the whole prompt), `fresh_input` (the part
+    not read from the provider's cache), `cache_read`, `output` (reasoning included, as providers count it) and
+    `reasoning` (the part of `output` spent reasoning, 0 when the provider does not say)."""
     usage = usage or {}
     inp, out = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
-    cached = int(((usage.get("input_token_details") or {}).get("cache_read")) or 0)
-    cached = max(0, min(cached, inp))
-    stats["tokens"] += inp + out
-    stats["cache_read_tokens"] = stats.get("cache_read_tokens", 0) + cached
-    stats["budget_tokens"] = stats.get("budget_tokens", 0) + (inp - cached) + int(round(weight * cached)) + out
+    cached = max(0, min(int(((usage.get("input_token_details") or {}).get("cache_read")) or 0), inp))
+    reasoning = int(((usage.get("output_token_details") or {}).get("reasoning")) or 0)
+    return {"input": inp, "fresh_input": inp - cached, "cache_read": cached, "output": out, "reasoning": reasoning}
+
+
+def count_usage(stats: dict, usage: Optional[dict], weight: float) -> dict:
+    """Add one call's usage to the loop's counts and return its split (`usage_split`): `tokens`, input plus output
+    as reported; `cache_read_tokens`; `token_split`, the sums of the split over every call of the loop (compaction
+    summaries and the closing account included); `budget_tokens`, what the token budget is charged, in which a
+    prompt token read from the provider's cache counts `weight` of an uncached one, so the budget measures the work
+    a loop asks for rather than how often its prompt is resent (a loop of 73 calls on a 70k-token prompt reported
+    6M tokens, 95 % of them cache reads)."""
+    split = usage_split(usage)
+    stats["tokens"] += split["input"] + split["output"]
+    stats["cache_read_tokens"] = stats.get("cache_read_tokens", 0) + split["cache_read"]
+    total = stats.setdefault("token_split", dict.fromkeys(TOKEN_SPLIT_KEYS, 0))
+    for k in TOKEN_SPLIT_KEYS:
+        total[k] += split[k]
+    stats["budget_tokens"] = stats.get("budget_tokens", 0) + split["fresh_input"] + \
+        int(round(weight * split["cache_read"])) + split["output"]
+    return split
 
 
 def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
@@ -1303,14 +1321,14 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 return None
             stats["model_calls"] += 1
             usage = msg.usage_metadata or {}
-            count_usage(stats, usage, limits["cache_weight"])
+            split = count_usage(stats, usage, limits["cache_weight"])
             stats["output_tokens"] += int(usage.get("output_tokens") or 0)
             meta = msg.response_metadata or {}
             finish = meta.get("finish_reason") or meta.get("stop_reason")
             if str(finish).lower() in ("length", "max_tokens"):
                 finish = "length"         # the output limit, as OpenAI-compatible, Anthropic and Gemini name it
             transcript.add(kind="model", text=msg.text[:8000], tool_calls=[
-                {"name": c["name"], "args": c["args"]} for c in msg.tool_calls], finish=finish, usage=usage,
+                {"name": c["name"], "args": c["args"]} for c in msg.tool_calls], finish=finish, usage=usage, split=split,
                 invalid=[str(c.get("error"))[:300] for c in (msg.invalid_tool_calls or [])])
             if finish == "length":
                 stats["length_cuts"] += 1
@@ -1756,8 +1774,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     system_tokens = estimate_tokens([HumanMessage(system_prompt)])
     # The output limit the requests carry: the loop's setting, else the model's own.
     out_limit = max_out or getattr(model, "max_tokens", None) or 16000
-    sizes = compaction_sizes(window, out_limit, system_tokens,
-                             int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)))
+    compact_at = int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000))
+    sizes = compaction_sizes(window, out_limit, system_tokens, compact_at)
     trigger, keep = sizes["trigger"], sizes["keep"]
     box.set_inline_cap(inline_bytes or inline_cap_bytes(ctx, system_prompt))
     middleware = [
@@ -1770,6 +1788,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     agent = create_agent(model, make_tools(box, transcript, notes), system_prompt=system_prompt,
                          middleware=middleware)
     transcript.add(kind="start", step=step_number, attempt=attempt, window=window, compaction_trigger=trigger,
+                   compact_at_tokens=compact_at,
                    keep=keep, compaction_hard=sizes["hard"], summary_cap=sizes["summary_cap"],
                    system_tokens=system_tokens, max_output=max_out,
                    reasoning_budget=getattr(ctx, "engineer_loop_reasoning_budget", None),
@@ -1804,6 +1823,11 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
            "budget_tokens": stats["budget_tokens"], "cache_read_tokens": stats["cache_read_tokens"],
+           # Every call's tokens split (`usage_split`), summed over the loop's calls, compaction summaries and the
+           # closing account included; and the compaction setting and trigger the loop ran with.
+           "token_split": dict(stats.get("token_split") or dict.fromkeys(TOKEN_SPLIT_KEYS, 0)),
+           "compaction_trigger": sizes["trigger"], "compact_at_tokens": compact_at,
+           "context_window": window, "system_tokens": system_tokens,
            "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
            # Every run of the step's script, for the engine's reading of a step that ran out of budget
            # (`deep_research/exhaustion.py`): exit code, timeout, wall time, the timeout it ran under, a traceback.

@@ -431,6 +431,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
         "loop_final_run": final,
         "loop_written": list(res.get("written") or []),
+        "loop_totals": _add_loop_totals(state.get("loop_totals"), res),
         "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
         # The step's share is charged as each loop's token budget is (cache reads discounted, `count_usage`).
         "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("budget_tokens", res.get("tokens"))
@@ -442,6 +443,22 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         "engineer_model_failures": 0,
         **_checks.extend(state, check_entries),
     }
+
+
+def _add_loop_totals(totals: Optional[dict], res: dict) -> dict:
+    """The step's loop totals (`DebugState.loop_totals`) with one more loop's result added."""
+    t = {"loops": 0, "model_calls": 0, "summary_calls": 0, "tool_calls": 0, "compactions": 0, "budget_tokens": 0,
+         "token_split": {}, "compaction_triggers": [], "compact_at_tokens": None}
+    t.update({k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+              for k, v in (totals or {}).items()})
+    t["loops"] += 1
+    for k in ("model_calls", "summary_calls", "tool_calls", "compactions", "budget_tokens"):
+        t[k] += int(res.get(k) or 0)
+    for k, v in (res.get("token_split") or {}).items():
+        t["token_split"][k] = t["token_split"].get(k, 0) + int(v or 0)
+    t["compaction_triggers"].append(res.get("compaction_trigger"))
+    t["compact_at_tokens"] = res.get("compact_at_tokens")
+    return t
 
 
 def _is_model_error(err: BaseException) -> bool:

@@ -116,3 +116,36 @@ def test_the_steps_share_is_charged_the_budget_tokens(tmp_path, monkeypatch):
 
     out = sd._loop_engineer_attempt(state, SimpleNamespace(context=ctx()), "", 1, None, [])
     assert out["loop_tokens_used"] == 3 * (10_000 + 9_000 + 100)
+    tot = out["loop_totals"]
+    assert tot["loops"] == 1 and tot["token_split"]["cache_read"] == 270_000 and tot["token_split"]["fresh_input"] == 30_000
+    assert tot["compact_at_tokens"] == 90_000 and len(tot["compaction_triggers"]) == 1
+    again = sd._add_loop_totals(tot, {"model_calls": 2, "compactions": 3, "token_split": {"cache_read": 5}})
+    assert again["loops"] == 2 and again["compactions"] == tot["compactions"] + 3
+    assert again["token_split"]["cache_read"] == 270_005 and tot["loops"] == 1     # not modified in place
+
+
+def test_the_records_carry_the_token_split_and_the_compaction_setting(tmp_path, monkeypatch):
+    import json
+
+    u = usage(100_000, 2000, 90_000)
+    u["output_token_details"] = {"reasoning": 1500}
+    replies = [with_usage(call("glob", pattern="*"), dict(u)), with_usage(AIMessage("done"), dict(u)),
+               AIMessage("done")]
+    res = _run(tmp_path, monkeypatch, replies, engineer_loop_compact_at_tokens=60_000)
+    assert res["token_split"] == {"input": 200_000, "fresh_input": 20_000, "cache_read": 180_000,
+                                  "output": 4000, "reasoning": 3000}
+    assert res["compact_at_tokens"] == 60_000 and res["compaction_trigger"] > 0 and "compactions" in res
+    events = [json.loads(x) for x in (tmp_path / "logs" / "step_1_loop_attempt_1.jsonl").read_text().splitlines()]
+    end = events[-1]
+    assert end["kind"] == "end" and end["token_split"] == res["token_split"]
+    assert end["compaction_trigger"] == res["compaction_trigger"] and end["compact_at_tokens"] == 60_000
+    models = [e for e in events if e["kind"] == "model"]
+    assert models[0]["split"] == {"input": 100_000, "fresh_input": 10_000, "cache_read": 90_000, "output": 2000,
+                                  "reasoning": 1500}
+    assert events[0]["compact_at_tokens"] == 60_000
+
+
+def test_usage_split_without_details():
+    assert L.usage_split({"input_tokens": 5, "output_tokens": 2}) == {
+        "input": 5, "fresh_input": 5, "cache_read": 0, "output": 2, "reasoning": 0}
+    assert L.usage_split(None)["input"] == 0
