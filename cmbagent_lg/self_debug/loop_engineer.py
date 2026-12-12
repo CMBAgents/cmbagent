@@ -500,7 +500,9 @@ class Toolbox:
         if not background:
             self.groups.discard(proc.pid)
         if runs_script:
-            self.script_runs.append({"mtime": mtime, "rc": rc, "timed_out": timed_out})
+            self.script_runs.append({"mtime": mtime, "rc": rc, "timed_out": timed_out, "wall_s": round(elapsed, 1),
+                                     "timeout_s": t, "traceback": "Traceback (most recent call last)" in text,
+                                     "by": "shell"})
         notes = []
         if timed_out:
             notes.append(f"Timed out after {t} s: the command and every process it started were killed.")
@@ -536,7 +538,9 @@ class Toolbox:
                 self.groups.discard(g)
         with self._lock:
             self.final_runs.append(rec)
-            self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"]})
+            self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"],
+                                     "wall_s": rec.get("wall_s"), "timeout_s": rec.get("timeout_s"),
+                                     "traceback": _has_traceback(rec.get("stderr_path")), "by": "final_run"})
         return rec
 
     def final_run_text(self, rec: dict) -> str:
@@ -940,6 +944,16 @@ class Toolbox:
                 n += 1
             self.groups.discard(g)
         return n
+
+
+def _has_traceback(path) -> bool:
+    """A Python traceback in the stream file `path` (its last 64 KB); False when it cannot be read."""
+    try:
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        return "Traceback (most recent call last)" in _fr.read_stream(path, 65536)
+    except (OSError, TypeError):
+        return False
 
 
 def _walk(base: Path):
@@ -1791,6 +1805,10 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
            "budget_tokens": stats["budget_tokens"], "cache_read_tokens": stats["cache_read_tokens"],
            "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
+           # Every run of the step's script, for the engine's reading of a step that ran out of budget
+           # (`deep_research/exhaustion.py`): exit code, timeout, wall time, the timeout it ran under, a traceback.
+           "script_runs": [{k: r.get(k) for k in ("rc", "timed_out", "wall_s", "timeout_s", "traceback", "by")}
+                           for r in box.script_runs],
            "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written,
            "compactions": stats["compactions"],
            "compactions_deferred": stats["compactions_deferred"], "compaction_s": round(stats["compaction_s"], 1),

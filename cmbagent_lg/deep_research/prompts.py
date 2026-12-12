@@ -134,3 +134,41 @@ def adaptive_replanner_user(
         f"{budget}"
         "Now describe the replacement tail as an ordered list of steps."
     )
+
+
+def step_redo_instructions(ctx: PlanContext) -> str:
+    """The replanner's instructions when ONE step ran out of budget and is redone (`nodes.redo_step`): the same goal,
+    in smaller steps or a simpler approach; the completed steps and the later steps stay as they are."""
+    return (
+        "You are the planner in a step-by-step research system. One step of the plan ran out of its budget before "
+        "it delivered, and it will be run again. You revise THAT step only.\n"
+        f"The overall task is:\n{ctx.main_task}\n\n"
+        "Write the replacement for the failed step: one step, or a few smaller steps run one after another, that "
+        "together reach exactly the same goal and deliver the same outputs (the same file names and quantities) "
+        "for the later steps, which stay as they are and rely on them. Make each step smaller or its approach "
+        "simpler than the failed one, using what the failed try established and the files it left: split a long "
+        "computation into parts that each save their results, compute a smaller first version and then the rest, "
+        "or reuse what earlier steps saved. Do not drop a requirement: if one must be reduced to fit, say so in "
+        "the step's instructions, with what is delivered instead. The completed steps are fixed; never repeat their "
+        "work and never delete, clean up or move their outputs.\n\n"
+        + numbers_rule(ctx, "{}\n\n") +
+        "Write the replacement steps in natural prose — a downstream specialist will extract them. For each step "
+        "give the sub-task, the agent that runs it, and the bullet-point instructions."
+    )
+
+
+def step_redo_user(completed_fmt: str, failed_fmt: str, later_fmt: str, brief: str, max_steps: int) -> str:
+    """The replanner's turn for a redo: what was done, the failed step, why it failed, the later steps (kept),
+    and how many steps the replacement may have."""
+    return (
+        "----- COMPLETED STEPS (fixed) -----\n"
+        f"{completed_fmt}\n\n"
+        "----- THE STEP THAT RAN OUT OF BUDGET (to be replaced) -----\n"
+        f"{failed_fmt}\n\n"
+        "----- WHAT HAPPENED -----\n"
+        f"{brief}\n\n"
+        "----- LATER STEPS (kept as they are; they rely on this step's outputs) -----\n"
+        f"{later_fmt}\n\n"
+        f"Write the replacement: at most {max_steps} step{'s' if max_steps != 1 else ''}, run in order, reaching "
+        "the failed step's goal."
+    )

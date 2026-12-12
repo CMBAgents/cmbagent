@@ -88,6 +88,11 @@ class PlanContext:
     # Max tail re-plans per run. With `maximum_number_of_steps_in_plan` (which
     # bounds the merged plan length) this makes the adaptive loop terminate.
     max_adaptations: int = 3
+    # With the workflow layer on, a step that runs out of budget is revised (the same goal, smaller steps or a simpler
+    # approach) and run again, the later steps kept, at most this many times per step goal; the run stops with
+    # `needs_resources` when the evidence says a budget is too small (`deep_research/exhaustion.py`). Without the
+    # layer it is not read.
+    max_step_redos: int = 2
     # Per-step summaries are injected into every later step's prompt, so an
     # unbounded carryover costs O(steps²) tokens. Only the most recent N steps
     # are carried verbatim; older ones collapse to their one-line header (their

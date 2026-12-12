@@ -8,6 +8,9 @@
                                               │                       ▼
                                        (route_after_merge) ◄──── merge_plan
 
+With the workflow layer on, a step that ran out of budget goes from `adaptive_review` to `redo_step`, which revises
+that step and runs it again (`deep_research/exhaustion.py`), or the run ends (halted, or `needs_resources`).
+
 `run_step` invokes `self_debug_graph` / `researcher_graph` once per `Step`,
 threading an accumulated `previous_steps_execution_summary` through so each step
 sees prior steps' code/output and the workspace file manifest. `adaptive_review`
@@ -39,14 +42,16 @@ def build_deep_research_graph():
         .add_node("replan_tail", nodes.replan_tail)
         .add_node("format_tail", nodes.format_tail)
         .add_node("merge_plan", nodes.merge_plan)
+        .add_node("redo_step", nodes.redo_step)
         .add_edge(START, "run_step")
         .add_edge("run_step", "independent_review")
         .add_edge("independent_review", "adaptive_review")
         .add_conditional_edges(
             "adaptive_review",
             nodes.route_after_review,
-            {"replan_tail": "replan_tail", "run_step": "run_step", END: END},
+            {"replan_tail": "replan_tail", "run_step": "run_step", "redo_step": "redo_step", END: END},
         )
+        .add_conditional_edges("redo_step", nodes.route_after_redo, {"run_step": "run_step"})
         .add_edge("replan_tail", "format_tail")
         .add_edge("format_tail", "merge_plan")
         .add_conditional_edges(

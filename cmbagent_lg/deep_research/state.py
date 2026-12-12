@@ -43,6 +43,9 @@ class DeepResearchState(TypedDict, total=False):
     raw_tail: Optional[str]
     new_tail: Optional[Plan]
     adaptive_history: List[dict]
+    # Steps that ran out of budget and were revised (`nodes.redo_step`, workflow layer only): one record per try that
+    # failed {step, goal, round, reason, evidence, replaced_by, outcome}; also `logs/redo_history.json`.
+    redo_history: List[dict]
 
     # The independent review (`workflow/review.py`): reviews done, whether the last one inserted a step, whether
     # a round ended without a verdict from any model (the work then went on unreviewed), and whether the review

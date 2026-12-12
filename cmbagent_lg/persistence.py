@@ -27,7 +27,7 @@ previously had no such signal: a halted run's step-summary dump was written as
 `results.md` and consumed as if it were a report (298 of 465 iterations of one fleet run).
 
     {
-      "status":           "in_progress" | "halted" | "complete",
+      "status":           "in_progress" | "halted" | "needs_resources" | "complete",
       "n_steps":          <int>   number of steps in the plan being executed,
       "n_outcomes":       <int>   number of steps that have finished (any verdict),
       "n_fulfilled":      <int>   number of finished steps judged fulfilled,
@@ -86,6 +86,22 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          when texts under `not_seen` read like findings,
                                          `review_finding_candidates`.
                                          Additive — never changes `status`,
+      "needs_resources":  present ONLY with status "needs_resources" (workflow layer):
+                        {"step": <int>, "limit": "code_execution_timeout" | "memory" | "cores"
+                                 | "engineer_loop_max_wall_s" | "engineer_loop_max_tokens"
+                                 | "engineer_loop_max_tool_calls",
+                         "current": <number>, "suggested": <number>,
+                         "unit": "s" | "GB" | "cores" | "tokens" | "calls",
+                         "evidence": <short text>}
+                                         the budget the step needs raised, decided from
+                                         the engine's records of the step's runs and
+                                         loops (`deep_research/exhaustion.py`; the full
+                                         record is `logs/step_N_exhaustion_K.json`),
+      "redone_steps":     present ONLY when it is not empty (workflow layer): the steps
+                        [{"step", "goal", "round", "of_step"}, ...]
+                                         that redo a step which ran out of budget; the
+                                         failed tries are in `logs/redo_history.json`.
+                                         Additive — never changes `status`,
       "updated_at":       <ISO-8601 UTC timestamp>
     }
 
@@ -99,7 +115,18 @@ previously had no such signal: a halted run's step-summary dump was written as
                   remaining plan, so later steps can still have run after it (see
                   `deep_research.nodes._replannable_exhaustion`). The status stays
                   "halted" either way — the plan did not deliver every step, which is
-                  the conservative signal a consumer needs;
+                  the conservative signal a consumer needs. With the workflow layer on,
+                  a step that ran out of budget is revised and run again instead
+                  (`deep_research/exhaustion.py`): its failed try leaves the outcomes
+                  (it is in `logs/redo_history.json`), so the run can still end
+                  "complete" once every step's goal is fulfilled, and "halted" means a
+                  goal was not reached after its revisions;
+  * "needs_resources" when a step stopped because a budget is too small for it
+                  (the workflow layer's rule, `deep_research/exhaustion.py`): the run
+                  did not deliver, and the `needs_resources` object names the budget an
+                  operator must raise before the analysis is run again. It is not a
+                  failure to retry as it is. `halted_at_step`, `attempts` and `reason`
+                  describe that step as for "halted";
   * "in_progress" otherwise — including a run that crashed or was killed mid-way,
                   since the file is only ever advanced by a checkpoint. A consumer
                   MUST treat anything other than "complete" as not done.
@@ -202,7 +229,11 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
         (o for o in outcomes if not (isinstance(o, dict) and o.get("fulfilled"))), None
     )
     all_fulfilled = n_outcomes > 0 and halted is None
-    if halted is not None:
+    needs = next((o.get("needs_resources") for o in outcomes
+                  if isinstance(o, dict) and not o.get("fulfilled") and o.get("needs_resources")), None)
+    if needs:
+        status = "needs_resources"
+    elif halted is not None:
         status = "halted"
     elif all_fulfilled and n_steps > 0 and n_outcomes >= n_steps:
         status = "complete"
@@ -220,6 +251,9 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
                   if isinstance(o, dict) and o.get("review_unavailable")]
     partly_reviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
                        if isinstance(o, dict) and o.get("review_partial")]
+    redone = [{"step": o.get("step_number", i + 1), "goal": o["redo_of"].get("goal"),
+               "round": o["redo_of"].get("round"), "of_step": o["redo_of"].get("of_step")}
+              for i, o in enumerate(outcomes) if isinstance(o, dict) and isinstance(o.get("redo_of"), dict)]
     return {
         "status": status,
         "n_steps": n_steps,
@@ -253,6 +287,9 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
         **({"review_unavailable_steps": unreviewed} if unreviewed else {}),
         # Only when a review answered "ok" on a prompt that did not show everything.
         **({"review_partial_steps": partly_reviewed} if partly_reviewed else {}),
+        # Only with the workflow layer: the budget a step needs raised, and the steps that redo a failed one.
+        **({"needs_resources": dict(needs)} if needs else {}),
+        **({"redone_steps": redone} if redone else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
