@@ -1346,10 +1346,17 @@ def inline_cap_bytes(ctx, system_prompt: str) -> int:
 def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int) -> dict:
     """The compaction thresholds, in estimated tokens of the conversation (the system prompt excluded):
     `hard`, past which the next call would not fit the window with its output limit; `trigger`, 85 % of that or
-    `compact_at` less the system prompt, whichever is lower; `keep`, the recent part kept verbatim (30 % of
-    `trigger`, at most 12000); `summary_cap` (15 % of `trigger`). A compaction thus ends at about half the trigger."""
+    `compact_at` less the system prompt, whichever is lower, but never below half of `compact_at` while the window
+    allows it; `keep`, the recent part kept verbatim (30 % of `trigger`, at most 12000); `summary_cap` (15 % of
+    `trigger`). A compaction thus ends at about half the trigger.
+
+    The floor: the system prompt grows with the run (the accounts and summaries of earlier steps), and `compact_at`
+    less it left a late step of a fleet run 19k tokens of conversation, less than its own 977-line script; the loop
+    read the script in pages, compacted every four or five calls, read it again, and spent three attempts (18M
+    tokens) without running it once."""
     hard = max(2000, window - int(max_output or 16000) - system_tokens - 1000)
-    trigger = max(min(4000, hard), min(int(0.85 * hard), int(compact_at) - system_tokens))
+    conversation = max(int(compact_at) - system_tokens, int(compact_at) // 2)
+    trigger = max(min(4000, hard), min(int(0.85 * hard), conversation))
     keep = max(1000, min(12000, int(0.30 * trigger)))
     summary_cap = max(800, int(0.15 * trigger))
     return {"hard": hard, "trigger": trigger, "keep": keep, "summary_cap": summary_cap}

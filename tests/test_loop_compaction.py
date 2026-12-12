@@ -232,6 +232,17 @@ def test_compaction_sizes():
     assert big["trigger"] == 80000 and big["keep"] == 12000
 
 
+def test_a_long_system_prompt_leaves_the_conversation_at_least_half_of_compact_at():
+    # A late step of a fleet run: a 70k-token system prompt left 19k of conversation, less than the step's script;
+    # the loop paged the script in, compacted, and paged it in again until its token budget was spent.
+    s = L.compaction_sizes(1048576, 16000, 70678, 90000)
+    assert s["trigger"] == 45000 and s["keep"] == 12000
+    assert L.compaction_sizes(1048576, 16000, 30000, 90000)["trigger"] == 60000       # above the floor: unchanged
+    # the window still bounds it: a small window keeps 85 % of what fits
+    small = L.compaction_sizes(131072, 16000, 70000, 90000)
+    assert small["trigger"] == int(0.85 * small["hard"]) < 45000
+
+
 def test_the_hard_limit_uses_the_models_own_output_limit(tmp_path, monkeypatch):
     class WithLimit(Provider):
         max_tokens: int = 30000
