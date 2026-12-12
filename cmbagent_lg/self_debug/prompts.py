@@ -415,10 +415,14 @@ def loop_engineer_instructions(
     # Whether the engine takes the loop's final run as the step's run (`final_run.py`), or runs the script again.
     use = "final_run_use_reused" if getattr(ctx, "loop_trust_final_run", True) else "final_run_use_rerun"
     final_run_use = " ".join(LOOP_ENGINEER_YAML[use].format_map(SafeDict(**tool_facts)).split())
+    # Whether the loop has the `install` tool (`engineer_loop_install`) or must do without packages it lacks.
+    rule = "packages_rule_install" if getattr(ctx, "engineer_loop_install", False) else "packages_rule"
+    packages_rule = " ".join(LOOP_ENGINEER_YAML[rule].split())
     return LOOP_ENGINEER_YAML["instructions"].format_map(
         SafeDict(
             habits=habits,
             final_run_use=final_run_use,
+            packages_rule=packages_rule,
             main_task=ctx.main_task,
             engineer_append_instructions=engineer_append_block(ctx),
             hardware_constraints=ctx.hardware_constraints,
