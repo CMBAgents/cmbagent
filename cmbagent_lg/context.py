@@ -538,8 +538,10 @@ class PlanContext:
     engineer_loop_cache_read_weight: float | None = None
     # A hard ceiling on the loop's model calls, compaction summaries included (None: twice the tool-call budget).
     engineer_loop_max_model_calls: int | None = None
-    # The model's context window, used when its registry entry gives no `context_tokens`; compaction starts when the
-    # estimated prompt reaches the window minus the output limit minus a margin.
+    # The model's context window, used when its registry entry gives no `context_tokens`: set to another value than
+    # 65536 it is the window of such a model; left at 65536, a model called directly by a known family name (Gemini,
+    # GPT, Claude) takes its provider's window (`llms.KNOWN_CONTEXT_WINDOWS`), any other 65536. Compaction starts
+    # when the estimated prompt reaches the window minus the output limit minus a margin.
     engineer_loop_context_tokens: int = 65536
     # Compaction starts at the latest at this many estimated prompt tokens, whatever the window: a loop's prompt
     # resent at every call costs its length each time (one laptop Kimi loop spent 6M tokens in 100 calls with a

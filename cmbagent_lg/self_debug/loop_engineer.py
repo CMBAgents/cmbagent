@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 MAX_LINES = 2000                 # tool output kept inline, as in opencode
+DEFAULT_CONTEXT_TOKENS = 65536   # `PlanContext.engineer_loop_context_tokens`'s default
 MAX_BYTES = 50 * 1024
 _HEAD_SHARE = 0.4                # of a cut output: the first 40 % and the last 60 % (errors come last)
 _GREP_MAX_MATCHES = 200
@@ -1191,15 +1192,32 @@ def reasoning_control(ctx, base, max_output: int = 0) -> tuple:
 
 
 def context_window(ctx, model: Optional[str] = None) -> int:
-    """The context window of `model` (default: the engineer's): its registry entry's `context_tokens`, else
-    `engineer_loop_context_tokens`."""
-    from cmbagent_lg.llms import endpoints
+    """The context window of `model` (default: the engineer's): its registry entry's `context_tokens`; else, for a
+    model outside the registry, `engineer_loop_context_tokens` when it was set to another value than its default,
+    then the provider's window by family name (`llms.known_context_window`), then `engineer_loop_context_tokens`."""
+    from cmbagent_lg.llms import endpoints, known_context_window
 
+    name = model or getattr(ctx, "engineer_model", None) or ""
     try:
-        e = endpoints().get(model or ctx.engineer_model or "") or {}
+        e = endpoints().get(name) or {}
     except Exception:  # noqa: BLE001 - a registry problem surfaces at the model call, not here
         e = {}
-    return int(e.get("context_tokens") or getattr(ctx, "engineer_loop_context_tokens", 65536))
+    if e.get("context_tokens"):
+        return int(e["context_tokens"])
+    setting = getattr(ctx, "engineer_loop_context_tokens", None) or DEFAULT_CONTEXT_TOKENS
+    if int(setting) != DEFAULT_CONTEXT_TOKENS:
+        return int(setting)
+    try:
+        known = None if e else known_context_window(name or _default_model())
+    except Exception:  # noqa: BLE001
+        known = None
+    return int(known or setting)
+
+
+def _default_model() -> str:
+    from cmbagent_lg.llms import _DEFAULT_MODEL
+
+    return _DEFAULT_MODEL
 
 
 def estimate_tokens(messages) -> int:

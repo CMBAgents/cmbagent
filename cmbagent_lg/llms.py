@@ -540,6 +540,38 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
     return _CompatChatOpenAI(**kw)
 
 
+# Input context windows (tokens) of the model families a model name outside the endpoint registry reaches directly
+# (`_provider`: Google, OpenAI, Anthropic), from the providers' model documentation: ai.google.dev/gemini-api/docs/models
+# (every Gemini model from 1.5 on takes 1,048,576 input tokens, 1.5 Pro 2,097,152), platform.openai.com/docs/models
+# (GPT-4.1 1,047,576; GPT-5 400,000 of context of which at most 272,000 input, the number used here; GPT-4o and
+# GPT-4 Turbo 128,000; o1, o3 and o4-mini 200,000), docs.anthropic.com/en/docs/about-claude/models (200,000 for
+# every Claude model; 1M only behind a beta header the client does not send). First match wins; a name that matches
+# none takes `engineer_loop_context_tokens`. A Gemini loop called directly used to get the 65,536-token fallback
+# and compacted 627 times in one run with a 1M-token window.
+KNOWN_CONTEXT_WINDOWS = (
+    (r"gemini-1\.5-pro", 2_097_152),
+    (r"gemini-(1\.5|[2-9])", 1_048_576),
+    (r"gpt-4\.1", 1_047_576),
+    (r"gpt-5", 272_000),
+    (r"gpt-4o|gpt-4-turbo|chatgpt-4o", 128_000),
+    (r"o1-mini", 128_000),
+    (r"o1|o3|o4", 200_000),
+    (r"claude-", 200_000),
+)
+
+
+def known_context_window(model: str | None) -> int | None:
+    """The input context window of a model called directly (not through the endpoint registry), from
+    `KNOWN_CONTEXT_WINDOWS` by family name; None for a registry model or a name of no known family."""
+    if not model or model in endpoints():
+        return None
+    name = model.lower().split("/")[-1]
+    for pattern, tokens in KNOWN_CONTEXT_WINDOWS:
+        if re.match(pattern, name):
+            return tokens
+    return None
+
+
 def _provider(model: str) -> str:
     """The provider of a model: "compat" if the endpoint registry lists it, else inferred from the name."""
     if model in endpoints():
