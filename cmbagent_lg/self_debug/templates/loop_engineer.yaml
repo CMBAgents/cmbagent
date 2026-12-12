@@ -55,7 +55,8 @@ instructions: |
     - Do not hide errors of installed packages behind a broad `except`; if you catch an exception, print it and exit
       non-zero. Never invent, simulate or hard-code stand-in data for an input that is missing: print which input is
       missing and exit non-zero.
-    - Do not read `reports/` files: they are written elsewhere.
+    - The script must not read `reports/` files: they are written elsewhere. You may read an earlier step's
+      report there with `read` when this step depends on it.
     - The script must finish within {code_execution_timeout} seconds when the engine runs it.
 
     ----- TASK ----------------------------------

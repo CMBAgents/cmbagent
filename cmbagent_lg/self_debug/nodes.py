@@ -291,8 +291,26 @@ def _warn_remote_loop_once() -> None:
               "run on the engine host, not on the executor; the one-shot engineer is used", file=sys.stderr, flush=True)
 
 
-_ACCOUNT_CHARS = 6000          # per previous step
-_ACCOUNTS_CHARS = 18000        # all previous steps together (the most recent kept whole first)
+# The accounts of earlier steps' loops in a loop's system prompt, which is resent at every call: the most recent
+# step's account up to `_ACCOUNT_CHARS_RECENT`, each earlier one up to `_ACCOUNT_CHARS`, all together at most
+# `_ACCOUNTS_CHARS`; a cut account names its file. (Before: 6000 each and 18000 together, which with the earlier
+# steps' code left a late step of a fleet run 19k tokens of conversation under its compaction trigger.)
+_ACCOUNT_CHARS_RECENT = 5000
+_ACCOUNT_CHARS = 2000
+_ACCOUNTS_CHARS = 9000
+# The previous attempt's account in a retry's prompt (before: 12000 characters).
+_PREVIOUS_REPORT_CHARS = 6000
+
+
+def _cut_account(text: str, limit: int, path) -> str:
+    """`text` cut to `limit` characters at a line end, with a note naming the file that holds it whole."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    nl = cut.rfind("\n")
+    if nl > limit // 2:
+        cut = cut[:nl]
+    return cut.rstrip() + f"\n[account cut at {limit} characters; the whole account is `{path}`]"
 
 
 def _previous_step_accounts(logs: Optional[Path], n: int) -> str:
@@ -308,12 +326,14 @@ def _previous_step_accounts(logs: Optional[Path], n: int) -> str:
             if k not in found or j > found[k][0]:
                 found[k] = (j, p)
     blocks, total = [], 0
-    for k in sorted(found, reverse=True):
-        text = found[k][1].read_text(errors="replace").strip()
-        if len(text) > _ACCOUNT_CHARS:
-            text = text[:_ACCOUNT_CHARS] + "\n[account cut]"
+    for i, k in enumerate(sorted(found, reverse=True)):
+        p = found[k][1]
+        rel = f"logs/{p.name}"
+        text = _cut_account(p.read_text(errors="replace").strip(), _ACCOUNT_CHARS_RECENT if i == 0 else _ACCOUNT_CHARS,
+                            rel)
         if total + len(text) > _ACCOUNTS_CHARS:
-            break
+            blocks.append((k, f"Step {k}: account not shown here (`{rel}`)"))
+            continue
         blocks.append((k, f"Step {k}:\n{text}"))
         total += len(text)
     return "\n\n".join(b for _, b in sorted(blocks))
@@ -350,7 +370,8 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         prev = logs / f"step_{n}_loop_attempt_{attempts - 1}_report.md" if logs is not None else None
         if prev is not None and prev.exists() and prev.read_text().strip():
             note += "\n\n" + LOOP_ENGINEER_YAML["previous_report"].format(
-                scratch_dir=scratch, report=prev.read_text().strip()[:12000]).strip()
+                scratch_dir=scratch, report=_cut_account(prev.read_text().strip(), _PREVIOUS_REPORT_CHARS,
+                                                         f"logs/{prev.name}")).strip()
         retry_block = note + "\n\n" + retry_block
     timeout = effective_code_execution_timeout(ctx, step)
     tool_facts = {"script_path": f"codebase/step_{n}.py", "scratch_dir": scratch,

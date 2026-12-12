@@ -300,6 +300,63 @@ def _render_previous_steps(summaries: list, manifest: str,
     return "\n".join(parts).rstrip() + "\n"
 
 
+_CODE_MARK = "**Executed code:**"
+_OUTPUT_MARK = "**Execution output:**"
+_NOT_DELIVERED_MARK = "**NOT DELIVERED"
+
+
+def _without_code(block: str) -> str:
+    """An engineer step's summary block with its executed code replaced by the script's path: the loop engineer
+    works in the run directory and reads `codebase/step_K.py` when it needs it, so the code is not resent at every
+    call of every later loop. Any other block is returned unchanged."""
+    start = block.find(_CODE_MARK)
+    end = block.rfind("\n" + _OUTPUT_MARK)
+    m = re.match(r"### Step (\d+) \((\w+)\)", block)
+    if start < 0 or end < start or not m:
+        return block
+    n = m.group(1)
+    pointer = (f"**Script:** `codebase/step_{n}.py` (on disk; read it there when this step depends on its code; "
+               f"its complete output is `codebase/step_{n}.log`).\n")
+    return block[:start] + pointer + block[end + 1:]
+
+
+def _render_previous_steps_for_loop(summaries: list, manifest: str) -> str:
+    """`_render_previous_steps` for a step written by the loop engineer: no executed code (the scripts are on disk,
+    their paths are given), the most recent step's summary in full, every earlier one condensed to its header and
+    the paths of its files, keeping what it did not deliver. The loop's system prompt is resent at every call and
+    the compaction trigger is what is left of `engineer_loop_compact_at_tokens` after it; a late step of a fleet run
+    carried 75k characters of earlier steps' code and output there (68k tokens of prompt in all)."""
+    if not summaries and not manifest:
+        return ""
+    parts = []
+    if summaries:
+        parts += ["----- PREVIOUS STEPS -----", ""]
+        older = summaries[:-1]
+        if older:
+            parts += [f"_({len(older)} earlier step(s) condensed to headers; their scripts, outputs and reports are "
+                      "on disk at the paths given and in the manifest.)_", ""]
+        for block in older:
+            short = _compact_summary(_without_code(block))
+            k = block.find("\n" + _NOT_DELIVERED_MARK)
+            if k >= 0 and _NOT_DELIVERED_MARK not in short:
+                short = short.rstrip() + "\n" + block[k + 1:].rstrip()
+            parts += [short, ""]
+        parts.append(_without_code(summaries[-1]))
+    if manifest:
+        if parts:
+            parts.append("")
+        parts.append(manifest)
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _loop_step(ctx, step) -> bool:
+    """The step is written by the loop engineer (`engineer_mode = "loop"` in the step's context, run locally)."""
+    from cmbagent_lg.workflow import remote_execution
+
+    return (getattr(step, "sub_task_agent", None) == "engineer" and getattr(ctx, "engineer_mode", "one_shot") == "loop"
+            and not remote_execution())
+
+
 # ── run_step node ───────────────────────────────────────────────────────
 
 
@@ -381,11 +438,17 @@ def run_step(
         flush=True,
     )
 
-    summary_block = _render_previous_steps(
-        state.get("step_summaries", []),
-        _build_workspace_manifest(state.get("work_dir")),
-        recent_full=getattr(runtime.context, "carryover_recent_full", None),
-    )
+    from cmbagent_lg.workflow.budgets import step_context
+
+    if _loop_step(step_context(runtime.context, plan, step), step):
+        summary_block = _render_previous_steps_for_loop(
+            state.get("step_summaries", []), _build_workspace_manifest(state.get("work_dir")))
+    else:
+        summary_block = _render_previous_steps(
+            state.get("step_summaries", []),
+            _build_workspace_manifest(state.get("work_dir")),
+            recent_full=getattr(runtime.context, "carryover_recent_full", None),
+        )
 
     # Both sub-graphs return a StepVerdict-shaped `current_step_verdict`, so the
     # downstream outcome-building logic stays uniform.
