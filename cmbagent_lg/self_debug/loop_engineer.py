@@ -693,13 +693,21 @@ class Toolbox:
 
     # state read by the loop
     # install
+    def _pip_env(self) -> dict:
+        """The shell's environment without pip's own configuration variables (`PIP_*`: PIP_USER, PIP_TARGET,
+        PIP_PREFIX, PIP_CONFIG_FILE, ...), which would redirect or refuse the tool's install; `--isolated` keeps
+        pip's configuration files out as well. The index and options come from the settings alone."""
+        return {k: v for k, v in self._env().items() if not k.upper().startswith("PIP_")}
+
     def _pip(self, args: list, timeout: float, out_path: Path) -> tuple:
-        """(exit code or None at the timeout, output) of `python -m pip <args>` under the shell's policy."""
-        argv = sandboxed([self.python, "-m", "pip", "--disable-pip-version-check", "--no-input"] + list(args))
+        """(exit code or None at the timeout, output) of `python -m pip --isolated <args>` under the shell's
+        policy, without pip's configuration variables and files (`_pip_env`)."""
+        argv = sandboxed([self.python, "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input"]
+                         + list(args))
         with open(out_path, "wb") as fh:
             try:
                 proc = subprocess.Popen(argv, cwd=str(self.root), stdout=fh, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, start_new_session=True, env=self._env())
+                                        stdin=subprocess.DEVNULL, start_new_session=True, env=self._pip_env())
             except OSError as e:
                 return 1, f"pip could not be started: {e}"
             self.groups.add(proc.pid)
