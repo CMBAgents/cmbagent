@@ -417,6 +417,58 @@ def _step_names_dataset(step, offender: str) -> bool:
 # ── the failure-shaped state ─────────────────────────────────────────────────
 
 
+# Functions a script's work is commonly put in; one of these defined and never called at module level leaves a
+# script that imports, defines and exits 0 without doing anything.
+_ENTRY_POINT = re.compile(r"^(main|run|run_\w+|\w+_main)$")
+
+
+def uncalled_entry_point(code: str) -> Optional[str]:
+    """The name of a module-level `main()` (or `run`, `run_*`, `*_main`) function that nothing at module level uses,
+    when no such function is used at all; None otherwise, or when the code does not parse. A use is any reference
+    outside function and class bodies (`main()`, `sys.exit(main())`, `asyncio.run(main())`, `Fire(main)`), so a
+    script that calls one entry point is never flagged. Never raises."""
+    try:
+        tree = ast.parse(code or "")
+    except (SyntaxError, ValueError):
+        return None
+    defined = [n.name for n in tree.body
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _ENTRY_POINT.match(n.name)]
+    if not defined:
+        return None
+    used: set = set()
+
+    def visit(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            used.add(node.id)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for stmt in tree.body:
+        visit(stmt)
+    if any(name in used for name in defined):
+        return None
+    return defined[0]
+
+
+def entry_point_message(name: str, script_path: str = "the script") -> str:
+    """The diagnosis of a script that exited 0 with no output because its entry point is never called."""
+    return (f"{script_path} defines `{name}()` but nothing at module level calls it, so running the script only "
+            f"imports and defines things: it exited 0 and printed nothing. Call it at the end of the file:\n\n"
+            f"if __name__ == \"__main__\":\n    {name}()")
+
+
+def silent_entry_point_diagnosis(code: str, returncode, stdout: str, stderr: str,
+                                 script_path: str = "the script") -> Optional[str]:
+    """`entry_point_message` for a run that exited 0 with empty stdout and stderr and whose code has an uncalled
+    entry point (`uncalled_entry_point`); None for any other run."""
+    if returncode != 0 or (stdout or "").strip() or (stderr or "").strip():
+        return None
+    name = uncalled_entry_point(code)
+    return entry_point_message(name, script_path) if name else None
+
+
 def _persist_failure(state: DebugState, code: str, stderr: str) -> None:
     """The on-disk record a rejected attempt would otherwise lack. Never raises.
 

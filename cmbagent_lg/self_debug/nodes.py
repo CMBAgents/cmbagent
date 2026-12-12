@@ -1404,14 +1404,24 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
     attempt = state.get("attempts", 0)
     structured = _critic(runtime.context).with_structured_output(ExecutionVerdict)
     fallbacks = {}
+    silent = _silent_entry_point(state, ctx)
     # Only an unusable answer, a timeout or a 5xx falls back (`llms.model_failure_types`); a wrong key or model name,
     # a server that is gone or a quota error still ends the run rather than failing every later step quietly.
     try:
-        verdict: ExecutionVerdict = structured.invoke(
-            [SystemMessage(system), HumanMessage(user)],
-            config={"tags": ["execution_evaluator"]},
-        )
-        mode = answer_mode(verdict)
+        if silent:
+            # Decided without a model: the script exited 0 with no output because its entry point is never called.
+            verdict = ExecutionVerdict(status="failure", failure_kind="other", error_summary=silent,
+                                       fix_suggestion="Call the entry point at module level, under "
+                                                      "`if __name__ == \"__main__\":`.")
+            mode = "deterministic_entry_point"
+            print(f"[execution_evaluator] step {n} attempt {attempt}: {silent.splitlines()[0]}", file=sys.stderr,
+                  flush=True)
+        else:
+            verdict = structured.invoke(
+                [SystemMessage(system), HumanMessage(user)],
+                config={"tags": ["execution_evaluator"]},
+            )
+            mode = answer_mode(verdict)
     except model_failure_types() as err:  # the run itself is judged below
         verdict = deterministic_execution_verdict(state)
         mode = "deterministic_fallback"
@@ -1488,6 +1498,25 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
     return {"current_execution_verdict": verdict, "error_history": history,
             **bypass_update, **infeasible_update, **search_update, **fallbacks,
             **_checks.extend(state, check_entries)}
+
+
+def _silent_entry_point(state: DebugState, ctx: PlanContext) -> Optional[str]:
+    """With the workflow layer on: the diagnosis of a run that exited 0 with no output because the script defines a
+    `main()` (or a run function) that nothing at module level calls (`static_preflight.uncalled_entry_point`); None
+    otherwise, and always None with the layer off (the code gate is then the model's, as before)."""
+    from cmbagent_lg.workflow import layer_on
+
+    if not layer_on(ctx) or state.get("execution_timed_out") or state.get("static_preflight_rejected"):
+        return None
+    try:
+        from cmbagent_lg.self_debug.static_preflight import silent_entry_point_diagnosis
+
+        code = getattr(state.get("current_code"), "python_code", "") or ""
+        n = state.get("step_number", 1) or 1
+        return silent_entry_point_diagnosis(code, state.get("execution_returncode"), state.get("execution_stdout", ""),
+                                            state.get("execution_stderr", ""), f"`codebase/step_{n}.py`")
+    except Exception:  # noqa: BLE001 - a diagnosis never breaks the gate
+        return None
 
 
 def _missing_input_search_update(state: DebugState, ctx: PlanContext, verdict) -> dict:

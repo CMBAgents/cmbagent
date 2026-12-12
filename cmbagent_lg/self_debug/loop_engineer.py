@@ -559,6 +559,9 @@ class Toolbox:
             notes.append(f"Exit code: {rec['returncode']}")
         notes.append(f"Wall time: {rec['wall_s']:.0f} s. Final run of {self.script_rel} as the engine runs it; "
                      f"recorded ({len(rec.get('written') or [])} file(s) written).")
+        silent = self.silent_entry_point(rec)
+        if silent:
+            notes.append(silent)
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + "\n\n" + "\n".join(notes)
 
@@ -904,6 +907,21 @@ class Toolbox:
                 + (" (replacing " + "; ".join(replaced) + ")" if replaced else "")
                 + ". The directory is first on PYTHONPATH in the shell and in the run of the step's script.")
         return finish("installed", text, plan=plan, replaced=replaced, size_mb=round(size_mb, 1))
+
+    def silent_entry_point(self, rec: Optional[dict]) -> Optional[str]:
+        """The diagnosis of a final run that exited 0 with empty output because the script's entry point is never
+        called (`static_preflight.silent_entry_point_diagnosis`); None for any other run."""
+        if not rec or not self.script.exists():
+            return None
+        try:
+            from cmbagent_lg.self_debug import final_run as _fr
+            from cmbagent_lg.self_debug.static_preflight import silent_entry_point_diagnosis
+
+            return silent_entry_point_diagnosis(self.script.read_text(errors="replace"), rec.get("returncode"),
+                                                _fr.read_stream(rec["stdout_path"], 4096),
+                                                _fr.read_stream(rec["stderr_path"], 4096), f"`{self.script_rel}`")
+        except Exception:  # noqa: BLE001 - a diagnosis never breaks the loop
+            return None
 
     def script_ran_since_change(self) -> bool:
         """True when the step's script exists and its last run, made after its last change, exited 0."""
@@ -1473,7 +1491,15 @@ def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits:
 
     state, rec, why = box.final_run_state()
     if state == "ok":
-        return None
+        silent = box.silent_entry_point(rec)
+        if not silent or stats.get("sent_back_silent") == rec.get("record_sha256") \
+                or stats["final_run_turns"] >= _MAX_FINAL_RUN_TURNS:
+            return None
+        # Exit 0 with no output because the script's entry point is never called: the step would deliver nothing.
+        stats["sent_back_silent"] = rec.get("record_sha256")
+        stats["final_run_turns"] += 1
+        transcript.add(kind="final_run", action="sent back: the entry point is never called", why=silent)
+        return {"messages": [HumanMessage(silent)], "jump_to": "model"}
     if stats["final_run_turns"] >= _MAX_FINAL_RUN_TURNS:
         transcript.add(kind="final_run", action="ended without a successful final run", state=state, why=why)
         return None
