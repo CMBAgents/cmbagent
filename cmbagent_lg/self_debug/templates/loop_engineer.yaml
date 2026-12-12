@@ -180,6 +180,14 @@ dropped_history: |
     `grep` or code on it); outputs that were cut are saved whole under {outputs}. The files on disk are as you left
     them: read what you need again rather than relying on memory.
 
+script_after_compaction: |
+    The step's script `{script_path}` as it is on disk now ({n_lines} lines), attached after the conversation was
+    summarised; it stays current until you change it, so there is no need to read it again:
+
+    ```python
+    {code}
+    ```
+
 repeated_call: |
     This is the third identical `{tool}` call in a row; it was not run, and its result would not change. Do
     something different: use the result you already have, or write the step's script if it is not written yet.

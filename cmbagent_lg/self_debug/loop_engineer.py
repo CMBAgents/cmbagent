@@ -87,6 +87,13 @@ _REQUIREMENT = re.compile(r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?
 _INSTALLER_CMD = re.compile(r"(^|[\s;&|(`$])(pip3?(\.\d+)?|uv|conda|mamba|micromamba)\s+(install|download|add|sync)\b"
                             r"|-m\s+pip\s+(install|download)\b|\buv\s+pip\b")
 _INSTALL_TAIL = 6000             # characters of pip's output shown when it fails
+# A page of a file read again with no change to the file and no command run since: from the
+# `_REREAD_NOTE_AFTER`-th such read on, the result carries a note (`Toolbox.read`).
+_REREAD_NOTE_AFTER = 2
+# Shell commands that only show files: they neither change nor run anything, so they do not reset the count above.
+_VIEW_CMD = re.compile(r"^\s*(cat|head|tail|sed\s+-n|less|more|nl|wc|ls|grep|rg|awk|file|stat|du)\b")
+# A script re-attached after a compaction leaves the conversation at most this share of the compaction trigger.
+_ATTACH_SHARE = 0.75
 
 
 def normalise_name(name: str) -> str:
@@ -380,6 +387,40 @@ class Toolbox:
         self.inline_bytes = MAX_BYTES       # bytes of one tool result kept inline (`set_inline_cap`)
         self.tool_s = 0.0                   # seconds spent in tool calls (summed; parallel calls overlap)
         self.n_cut = 0
+        # Pages read per file since the file last changed or a command ran, and the re-reads of those pages.
+        self._pages: dict = {}
+        self._rereads: dict = {}
+        self.reread_notes = 0
+
+    # repeated reads
+    def forget_reads(self, path: Optional[Path] = None) -> None:
+        """Forget the pages read (of `path`, or of every file): after a change or a run, or after a compaction, a
+        read is not a repeat."""
+        with self._lock:
+            if path is None:
+                self._pages.clear()
+                self._rereads.clear()
+            else:
+                self._pages.pop(str(path), None)
+                self._rereads.pop(str(path), None)
+
+    def _reread_note(self, p: Path, offset: int) -> str:
+        """"" for a first read of this page since the file changed or a command ran; from the
+        `_REREAD_NOTE_AFTER`-th re-read on, a note that the text is unchanged. A fleet loop read its own 977-line
+        script page by page between compactions until its budget ran out three times without running it."""
+        key = str(p)
+        with self._lock:
+            pages = self._pages.setdefault(key, set())
+            if offset not in pages:
+                pages.add(offset)
+                return ""
+            self._rereads[key] = n = self._rereads.get(key, 0) + 1
+            if n < _REREAD_NOTE_AFTER:
+                return ""
+            self.reread_notes += 1
+        return (f"\n[Note: you have read pages of {self._show(p)} again {n} times since it last changed or a command "
+                "ran; its text is the same. Work from what you have read: edit it, run it, or write what you need "
+                "into a scratch file, rather than read it again.]")
 
     # paths
     def _path(self, path: str) -> Path:
@@ -422,6 +463,8 @@ class Toolbox:
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
+        if not _VIEW_CMD.match(command):
+            self.forget_reads()             # a command may change files or show what the code does
         with self._lock:
             self.n_shell += 1
             out_path = self.outputs_dir / f"shell_{self.n_shell:03d}.txt"
@@ -482,6 +525,7 @@ class Toolbox:
 
         argv = sandboxed([self.python, str(self.script)])
         mtime = self.script.stat().st_mtime if self.script.exists() else None
+        self.forget_reads()
         with self._lock:
             self.n_shell += 1
         rec = _fr.execute(argv, self.root, self.script, self.python, self._env(), self.logs_dir, self.outputs_dir,
@@ -586,7 +630,7 @@ class Toolbox:
             last = i + 1
         head = f"File {self._show(p)}, lines {offset}-{last} of {len(lines)}"
         tail = [f"[more lines: continue with offset {last + 1}]"] if last < len(lines) else []
-        return "\n".join([head] + out + tail)
+        return "\n".join([head] + out + tail) + self._reread_note(p, offset)
 
     def write(self, path: str, content: str) -> str:
         with self._lock:
@@ -600,6 +644,8 @@ class Toolbox:
             return f"Error: {path} is a directory."
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+        self._pages.pop(str(p), None)
+        self._rereads.pop(str(p), None)
         return f"Wrote {content.count(chr(10)) + (0 if content.endswith(chr(10)) or not content else 1)} lines " \
                f"({len(content.encode())} bytes) to {self._show(p)}"
 
@@ -629,6 +675,8 @@ class Toolbox:
             return (f"Error: found {n} matches of old_string in {self._show(p)}, but expected exactly one. Add "
                     "surrounding lines to make it unique, or set replace_all to replace every occurrence.")
         p.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
+        self._pages.pop(str(p), None)
+        self._rereads.pop(str(p), None)
         return f"Edited {self._show(p)} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
     def grep(self, pattern: str, path: str = ".", include: Optional[str] = None) -> str:
@@ -1185,8 +1233,27 @@ class _SummaryFailed(Exception):
     pass
 
 
+def _script_message(script: Optional[Path], script_rel: str, note: str, room: int, ratio: float):
+    """(message or None, why) for the step's script re-attached after a compaction: its current text verbatim when
+    it exists and its estimated tokens (scaled by the observed `ratio`) fit in `room`."""
+    from langchain_core.messages import HumanMessage
+
+    if script is None or not _is_regular(script):
+        return None, "no script yet"
+    try:
+        code = redact(script.read_text(errors="replace"))
+    except OSError as e:
+        return None, f"not readable: {e}"
+    msg = HumanMessage(note.format(script_path=script_rel, n_lines=code.count("\n") + 1, code=code.rstrip()).strip())
+    need = int(ratio * estimate_tokens([msg]))
+    if need > room:
+        return None, f"does not fit ({need} tokens, room {max(room, 0)})"
+    return msg, f"attached ({need} tokens)"
+
+
 def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_prompt: str, dropped_note: str,
-                           transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None):
+                           transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None,
+                           box: Optional["Toolbox"] = None, script_note: str = ""):
     """Compaction: LangChain's `SummarizationMiddleware` (its cutoff that keeps tool calls with their results, its
     summary message) with the loop's own rule for when and how far it compacts.
 
@@ -1209,6 +1276,9 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
       fits.
     - Its time and its summary call's tokens count in the loop's budgets (failed calls included); each compaction,
       failure and drop is written to the transcript when it happens, with the size before and after.
+    - After a summary or a drop, the step's script is attached verbatim (`box.script`, `script_note`) when it leaves
+      the conversation under `_ATTACH_SHARE` of the trigger, and the pages the model had read are forgotten
+      (`Toolbox.forget_reads`), so that the loop does not spend its next calls reading the script back.
     """
     from langchain.agents.middleware import SummarizationMiddleware
     from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
@@ -1338,6 +1408,13 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
                 new = self._build_new_messages(summary)
                 stats["compactions"] += 1
                 action = "summarised"
+            attached = None
+            if box is not None and script_note:
+                room = int(_ATTACH_SHARE * trigger) - int(ratio * estimate_tokens(new + kept))
+                msg, attached = _script_message(box.script, box.script_rel, script_note, room, ratio)
+                if msg is not None:
+                    new = new + [msg]
+                box.forget_reads()
             new = new + kept
             stats["last_compaction_at"] = calls
             stats["stale_usage"].update(m.id for m in messages if isinstance(m, AIMessage))
@@ -1345,7 +1422,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             transcript.add(kind="compaction", at_model_call=calls + 1, action=action, error=error,
                            tokens_before=size, tokens_after=int(after * ratio), ratio=round(ratio, 2),
                            trigger=trigger, hard=hard, seconds=round(dt, 1), messages_before=len(messages),
-                           messages_after=len(new), summary=(summary or "")[:6000])
+                           messages_after=len(new), script=attached, summary=(summary or "")[:6000])
             return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *new]}
 
     return LoopCompaction(model, trigger=("tokens", trigger), keep=("tokens", keep), token_counter=estimate_tokens,
@@ -1548,7 +1625,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
         _compaction_middleware(model, sizes, system_tokens, Y["summary_prompt"], Y["dropped_history"],
-                               transcript, stats, box.outputs_dir),
+                               transcript, stats, box.outputs_dir, box=box, script_note=Y["script_after_compaction"]),
         ModelRetryMiddleware(max_retries=3, retry_on=transient_model_errors() or (Exception,),
                              on_failure="error", initial_delay=5.0, max_delay=60.0),
     ]
@@ -1588,7 +1665,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
            "budget_tokens": stats["budget_tokens"], "cache_read_tokens": stats["cache_read_tokens"],
-           "summary_calls": stats["summary_calls"],
+           "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
            "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written,
            "compactions": stats["compactions"],
            "compactions_deferred": stats["compactions_deferred"], "compaction_s": round(stats["compaction_s"], 1),
