@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import bisect
 import csv
+import contextvars
 import hashlib
 import io
 import json
@@ -219,6 +220,25 @@ _NUM_PROSE = re.compile(
 _NUM_PLAIN = re.compile(
     r"(?<![\w.^])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![\w.]?\d)")
 _HAS_DIGIT = re.compile(r"\d")
+# References that carry digits and are not quantities: section and paragraph anchors (`#4.3.p2`, `#tab1`, `§2.1`) and
+# arXiv identifiers (`arXiv:2405.12345v2`, `arxiv.org/abs/2405.12345`, `astro-ph/0601234`, a bare new-style id with a
+# valid year and month). Masked before numbers are read when `SKIP_REFERENCES` is set: a fleet report's
+# `(`#4.3.p2`)` made "4.3" a quantity the run never printed, and the claim was charged as absent.
+_REFERENCES = re.compile(
+    r"#[A-Za-z0-9_.:-]*\d[A-Za-z0-9_.:-]*"
+    r"|§\s?\d+(?:\.\d+)*"
+    r"|\barXiv[:\s]\s*(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?"
+    r"|\barxiv\.org/(?:abs|pdf)/(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?"
+    r"|\b(?:astro-ph|hep-ph|hep-th|hep-ex|hep-lat|gr-qc|nucl-th|nucl-ex|quant-ph|cond-mat|math|cs|physics|stat|q-bio)"
+    r"(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?"
+    r"|(?<![\w.])(?:1[5-9]|2\d)(?:0[1-9]|1[0-2])\.\d{5}(?:v\d+)?(?![\w.]?\d)",
+    re.I)
+SKIP_REFERENCES = contextvars.ContextVar("grounding_skip_references", default=False)
+
+
+def mask_references(text: str) -> str:
+    """`text` with every `_REFERENCES` match replaced by spaces of the same length (positions unchanged)."""
+    return _REFERENCES.sub(lambda m: " " * len(m.group(0)), text or "")
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 _STOPWORDS = frozenset("""
@@ -952,6 +972,8 @@ def extract_claim_numbers(statement: str) -> List[ClaimNumber]:
     try:
         raw = statement or ""
         text = unwrap(raw)
+        if SKIP_REFERENCES.get():
+            text = mask_references(text)
         cited = None
         m = _CITED.search(unwrap(raw))
         if m:

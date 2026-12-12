@@ -273,6 +273,12 @@ class PlanContext:
     claim_audit_enabled: bool = True
     claim_audit_model: str | None = None      # None → evaluator/critic model
     max_claim_audit_attempts: int = 2         # own ceiling (shares max_n_attempts too)
+    # The audit policy of the workflow layer (None: on exactly when `workflow.layer_on`): when every unsupported hard
+    # claim left is new (never charged by an earlier audit of the step), the writer gets one more revision round past
+    # `max_claim_audit_attempts`, bounded by the step's attempts; the step fails only for an absent claim that
+    # survived a revision; section anchors (`#4.3.p2`, `§2.1`) and arXiv identifiers are not read as quantities.
+    # Off: the audit of before.
+    claim_audit_fresh_round: bool | None = None
     # The input-sourced envelope (`researcher/grounding.py`): a claim whose numbers were
     # located ONLY in a file the run was GIVEN stays hard unless it carries no
     # result-assertion marker AND a forced-choice classification, quoting a verified
