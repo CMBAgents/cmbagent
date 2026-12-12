@@ -1099,23 +1099,95 @@ def _schema_of(fn: Callable):
 
 
 def loop_model(ctx, max_output: Optional[int]):
-    """The engineer's chat model (the `coder` role) with the loop's output limit and reasoning budget."""
+    """The engineer's chat model (the `coder` role) with the loop's output limit and reasoning budget
+    (`reasoning_control`). The output limit is the client's own field: `max_tokens`, or a Gemini client's
+    `max_output_tokens` (a Gemini engineer called directly ran without the loop's limit: replies of 16,351 tokens
+    under a stated limit of 16,000)."""
     from cmbagent_lg.llms import chat_model
 
     base = chat_model(ctx.engineer_model, "coder")
     update: dict = {}
-    if max_output and hasattr(base, "max_tokens"):
-        update["max_tokens"] = int(max_output)
-    budget = getattr(ctx, "engineer_loop_reasoning_budget", None)
-    if budget is not None and hasattr(base, "extra_body"):
-        body = dict(getattr(base, "extra_body", None) or {})
-        if int(budget) <= 0:
-            body.pop("reasoning_budget_tokens", None)
-            body.pop("reasoning_budget_message", None)
-        else:
-            body["reasoning_budget_tokens"] = int(budget)
-        update["extra_body"] = body or None
+    fields = getattr(type(base), "model_fields", {}) or {}
+    if max_output:
+        if hasattr(base, "max_tokens") or "max_tokens" in fields:
+            update["max_tokens"] = int(max_output)
+        elif "max_output_tokens" in fields:
+            update["max_output_tokens"] = int(max_output)
+    limit = int(max_output or getattr(base, "max_tokens", None) or getattr(base, "max_output_tokens", None) or 0)
+    more, _how = reasoning_control(ctx, base, limit)
+    update.update(more)
     return base.model_copy(update=update) if update else base
+
+
+# Request fields that hold a reasoning budget in an OpenAI-compatible server's `extra_body`: llama.cpp's, and the
+# nested `reasoning.max_tokens` of gateways that take the unified reasoning parameter.
+_BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget_message")
+
+
+def _set_path(body: dict, path: str, value) -> dict:
+    """`body` with the dotted `path` set to `value` (None: removed); nested dicts are copied, never shared."""
+    keys = path.split(".")
+    out = dict(body)
+    node = out
+    for k in keys[:-1]:
+        nxt = node.get(k)
+        nxt = dict(nxt) if isinstance(nxt, dict) else {}
+        node[k] = nxt
+        node = nxt
+    if value is None:
+        node.pop(keys[-1], None)
+    else:
+        node[keys[-1]] = value
+    return out
+
+
+def reasoning_control(ctx, base, max_output: int = 0) -> tuple:
+    """(client fields to update, what was done) for `engineer_loop_reasoning_budget` through the client's own
+    thinking control. None: nothing changes. N > 0: the budget, at most the output limit less a quarter of it (at
+    least 1024 tokens), so that a reply cannot spend the whole limit reasoning: an OpenAI-compatible server's
+    `extra_body` gets it at the registry entry's `reasoning_budget_field` (a dotted path), else at a budget field the
+    coder's request fields already carry (`reasoning.max_tokens`), else as `reasoning_budget_tokens`; a Gemini client
+    gets `thinking_budget` (its `thinking_level` dropped: the API takes one or the other); an Anthropic client gets
+    extended thinking with that `budget_tokens` (at least 1024, the API's minimum; temperature left to the API,
+    which requires its default with thinking); OpenAI's own API has no token budget and is left as it is, said so.
+    0: the budget fields an OpenAI-compatible request carries are removed (thinking bounded by the output limit
+    only); other clients are left as they are."""
+    budget = getattr(ctx, "engineer_loop_reasoning_budget", None)
+    if budget is None:
+        return {}, "none"
+    budget = int(budget)
+    if budget > 0 and max_output:
+        budget = max(1, min(budget, max_output - max(1024, max_output // 4)))
+    kind = type(base).__name__
+    fields = getattr(type(base), "model_fields", {}) or {}
+    if "extra_body" in fields and (getattr(base, "openai_api_base", None) or getattr(base, "extra_body", None)):
+        from cmbagent_lg.llms import endpoints
+
+        try:
+            entry = endpoints().get(getattr(ctx, "engineer_model", None) or "") or {}
+        except Exception:  # noqa: BLE001 - a registry problem surfaces at the model call
+            entry = {}
+        body = dict(getattr(base, "extra_body", None) or {})
+        named = entry.get("reasoning_budget_field")
+        nested = isinstance(body.get("reasoning"), dict) and "max_tokens" in body["reasoning"]
+        if budget <= 0:
+            for k in _BUDGET_KEYS:
+                body.pop(k, None)
+            for path in filter(None, (named, "reasoning.max_tokens" if nested else None)):
+                body = _set_path(body, path, None)
+            return {"extra_body": body or None}, "budget fields removed"
+        path = named or ("reasoning.max_tokens" if nested else "reasoning_budget_tokens")
+        return {"extra_body": _set_path(body, path, budget)}, f"extra_body {path}={budget}"
+    if "thinking_budget" in fields:
+        if budget <= 0:
+            return {}, "left as it is"
+        return {"thinking_budget": budget, "thinking_level": None}, f"thinking_budget={budget}"
+    if kind.startswith("ChatAnthropic") and "thinking" in fields:
+        if budget <= 0:
+            return {}, "left as it is"
+        b = max(1024, budget)
+        return {"thinking": {"type": "enabled", "budget_tokens": b}, "temperature": None}, f"thinking budget_tokens={b}"
+    return {}, f"not applied: {kind} has no reasoning token budget"
 
 
 def context_window(ctx, model: Optional[str] = None) -> int:
@@ -1585,6 +1657,14 @@ def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, 
     return text
 
 
+def _reasoning_note(ctx, model, out_limit) -> str:
+    """What `reasoning_control` does for this loop's model, for the transcript; never raises."""
+    try:
+        return reasoning_control(ctx, model, int(out_limit or 0))[1]
+    except Exception as e:  # noqa: BLE001
+        return f"unknown ({type(e).__name__})"
+
+
 def cache_read_weight(ctx) -> float:
     """`engineer_loop_cache_read_weight` between 0 and 1 (`CACHE_READ_WEIGHT` when unset)."""
     w = getattr(ctx, "engineer_loop_cache_read_weight", None)
@@ -1661,6 +1741,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                    keep=keep, compaction_hard=sizes["hard"], summary_cap=sizes["summary_cap"],
                    system_tokens=system_tokens, max_output=max_out,
                    reasoning_budget=getattr(ctx, "engineer_loop_reasoning_budget", None),
+                   reasoning_control=_reasoning_note(ctx, model, out_limit),
                    habits=getattr(ctx, "engineer_loop_habits", True))
     final_text, error = "", None
     try:

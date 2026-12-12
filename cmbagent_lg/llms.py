@@ -45,6 +45,10 @@ are merged key by key, the later one winning):
 - `structured_body`: fields added to every `with_structured_output` call whatever the
   role, after the role's, e.g. a llama.cpp reasoning budget
   {"reasoning_budget_tokens": 4000, "reasoning_budget_message": "..."}.
+- `reasoning_budget_field`: the dotted path of the request field that holds a reasoning
+  budget on this server (e.g. "reasoning.max_tokens"), where the loop engineer's
+  `engineer_loop_reasoning_budget` is put (`loop_engineer.reasoning_control`); default: a
+  budget field the coder's fields already carry, else `reasoning_budget_tokens`.
 - `max_tokens_retry`: `max_tokens` of the structured retry. Default: `max_tokens` when
   `no_thinking` is given (thinking off needs no larger limit), else 1.5x `max_tokens`.
 - `extra_body`: fields sent with EVERY request of the endpoint, whatever the role, plain and

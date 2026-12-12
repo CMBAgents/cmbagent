@@ -547,9 +547,13 @@ class PlanContext:
     engineer_loop_compact_at_tokens: int = 90000
     # `max_tokens` of each loop call (None: the registry's).
     engineer_loop_max_output_tokens: int | None = 16000
-    # The reasoning budget of each loop call, for servers whose registry entry sets one per role
-    # (`reasoning_budget_tokens`): None keeps the registry's coder setting, 0 removes it (thinking bounded only by the
-    # output limit), N sets it to N tokens.
+    # The reasoning budget of each loop call, through the model client's own thinking control
+    # (`loop_engineer.reasoning_control`): an OpenAI-compatible server's request field (the registry entry's
+    # `reasoning_budget_field`, a dotted path, else `reasoning.max_tokens` when the coder's fields carry it, else
+    # `reasoning_budget_tokens`), a Gemini client's `thinking_budget`, an Anthropic client's extended-thinking
+    # `budget_tokens`. None (the default) changes nothing; 0 removes an OpenAI-compatible request's budget fields
+    # (thinking bounded only by the output limit); N sets it to N tokens, at most the output limit less a quarter of
+    # it, so that a reply cannot spend the whole limit reasoning. OpenAI's own API has no token budget.
     engineer_loop_reasoning_budget: int | None = None
     # False drops the working-habits section of the loop's system prompt (an ablation); the tools, the deliverable and
     # the step context stay.
