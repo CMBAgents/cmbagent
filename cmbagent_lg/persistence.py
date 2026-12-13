@@ -188,11 +188,13 @@ def save_deep_research_summary(
     plan: Plan,
     step_outcomes: list,
     step_summaries: list | None = None,
+    data_pack: dict | None = None,
 ) -> Path:
     """Write a deep_research run summary to `{work_dir}/logs/deep_research_run.json`.
 
     The plan that was executed plus each step's outcome, in one file, so a run
-    can be inspected without grepping the per-step verdict files.
+    can be inspected without grepping the per-step verdict files. `data_pack` (the run's data pack and its use,
+    `datapack.run_record`) is written only when the run has one.
     """
     import json as _json
     out_dir = Path(work_dir).expanduser() / "logs"
@@ -209,6 +211,7 @@ def save_deep_research_summary(
                     and all(o.get("fulfilled") for o in step_outcomes)
                 ),
                 "step_summaries": step_summaries or [],
+                **({"data_pack": data_pack} if data_pack is not None else {}),
             },
             indent=2,
         )
@@ -216,7 +219,7 @@ def save_deep_research_summary(
     return out
 
 
-def analysis_status(plan: Plan, step_outcomes: list) -> dict:
+def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] = None) -> dict:
     """The status record described in the module docstring, computed from the plan and
     the per-step outcomes (`{"step_number", "fulfilled", "attempts", "reason", ...}`).
     Pure; never raises on malformed outcomes (missing keys read as unfulfilled/None)."""
@@ -290,18 +293,21 @@ def analysis_status(plan: Plan, step_outcomes: list) -> dict:
         # Only with the workflow layer: the budget a step needs raised, and the steps that redo a failed one.
         **({"needs_resources": dict(needs)} if needs else {}),
         **({"redone_steps": redone} if redone else {}),
+        # Only with a data pack (`PlanContext.data_pack`): its name, version, content hash and use.
+        **({"data_pack": data_pack} if data_pack is not None else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
-def save_analysis_status(work_dir: str | Path, plan: Plan, step_outcomes: list) -> Path:
+def save_analysis_status(work_dir: str | Path, plan: Plan, step_outcomes: list,
+                         data_pack: Optional[dict] = None) -> Path:
     """Write `{work_dir}/logs/analysis_status.json` (see the module docstring for the
     contract). Written atomically (tmp + rename) so a reader never sees a torn file."""
     out_dir = Path(work_dir).expanduser() / "logs"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / ANALYSIS_STATUS_FILENAME
     tmp = out.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes), indent=2))
+    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes, data_pack), indent=2))
     tmp.replace(out)
     return out
 

@@ -91,11 +91,17 @@ def researcher_instructions(
     step: Step,
     retry_context: str,
     previous_steps_execution_summary: str = "",
+    pack_tools: bool = False,
 ) -> str:
+    """The researcher's system prompt. With a data pack (`PlanContext.data_pack`) its index follows the task-specific
+    instructions; `pack_tools` says whether this researcher can call `pack_read` and `pack_search`."""
+    from cmbagent_lg.planning.prompts import with_pack
+
     return RESEARCHER_YAML["instructions"].format_map(
         SafeDict(
             main_task=ctx.main_task,
-            researcher_append_instructions=ctx.researcher_append_instructions,
+            researcher_append_instructions=with_pack(ctx.researcher_append_instructions, ctx,
+                                                     "tools" if pack_tools else "none"),
             current_sub_task=step.sub_task,
             current_instructions="\n".join(f"- {b}" for b in step.bullet_points),
             retry_context=retry_context,

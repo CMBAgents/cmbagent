@@ -458,6 +458,15 @@ def _add_loop_totals(totals: Optional[dict], res: dict) -> dict:
         t["token_split"][k] = t["token_split"].get(k, 0) + int(v or 0)
     t["compaction_triggers"].append(res.get("compaction_trigger"))
     t["compact_at_tokens"] = res.get("compact_at_tokens")
+    use = res.get("data_pack")
+    if isinstance(use, dict) and "name" in use:
+        # Only with a data pack: the step's totals of before otherwise.
+        t["pack_reads"] = dict(t.get("pack_reads") or {})
+        for k, v in (use.get("reads") or {}).items():
+            t["pack_reads"][k] = t["pack_reads"].get(k, 0) + int(v or 0)
+        t["pack_reads"] = dict(sorted(t["pack_reads"].items()))
+        t["pack_searches"] = int(t.get("pack_searches") or 0) + int(use.get("searches") or 0)
+        t["pack_lib_imported"] = bool(t.get("pack_lib_imported")) or bool(use.get("lib_imported"))
     return t
 
 
@@ -1109,15 +1118,20 @@ def _run_policy(ctx: PlanContext, state: DebugState, n: int, code_path: Path, ru
     (`loop_engineer.loop_env` and `sandboxed`: no secret variables, the scratch HOME of the step's loop, the
     interpreter first on PATH, the credential sandbox where it works), the policy under which the loop ran and
     checked it, so the executor's run and the loop's recorded final run are the same run. Any other step: the
-    engine's own environment, as before (env None)."""
+    engine's own environment, as before (env None), with the data pack's library first on PYTHONPATH when the run
+    has a pack (`loop_engineer.pack_env`)."""
     argv = [sys.executable, str(code_path)]
-    if not _loop_step(ctx, codebase):
-        return argv, None
+    from cmbagent_lg.datapack import lib_path
     from cmbagent_lg.self_debug import loop_engineer as _loop
 
+    # The data pack's library directory first on PYTHONPATH (`PlanContext.data_pack`); None without a pack, and the
+    # environment is then exactly that of before.
+    lib = lib_path(ctx)
+    if not _loop_step(ctx, codebase):
+        return argv, _loop.pack_env(None, lib)
     logs = _logs_dir(state)
     return _loop.sandboxed(argv), _loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
-                                                 _loop.package_path(ctx, Path(codebase).parent))
+                                                 _loop.package_path(ctx, Path(codebase).parent), lib)
 
 
 def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int, step, run_cwd: Path,
@@ -1140,8 +1154,11 @@ def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int
     if _loop_step(ctx, _codebase_dir(state)):
         from cmbagent_lg.self_debug import loop_engineer as _loop
 
+        from cmbagent_lg.datapack import lib_path
+
         env = _final_run.env_digest(_loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
-                                                   _loop.package_path(ctx, _codebase_dir(state).parent)))
+                                                   _loop.package_path(ctx, _codebase_dir(state).parent),
+                                                   lib_path(ctx)))
     ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable, offer=offered, record_digest=digest,
                                   env=env) if env is not None else (False, "the step was not run by the loop engineer")
     if not ok:

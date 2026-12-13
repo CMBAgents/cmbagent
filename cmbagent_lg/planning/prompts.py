@@ -11,11 +11,22 @@ PLANNER_YAML = load_yaml("cmbagent_lg.planning.templates", "planner.yaml")
 PLAN_REVIEWER_YAML = load_yaml("cmbagent_lg.planning.templates", "plan_reviewer.yaml")
 
 
+def with_pack(text: str, ctx: PlanContext, how: str) -> str:
+    """`text` followed by the data pack's index (`datapack.prompt_block`), or `text` itself when the run names no
+    pack."""
+    from cmbagent_lg.datapack import prompt_block
+
+    block = prompt_block(ctx, how)
+    if not block:
+        return text
+    return (text.rstrip() + "\n\n" if text and text.strip() else "") + block
+
+
 def planner_instructions(ctx: PlanContext, recommendations: str) -> str:
     return PLANNER_YAML["instructions"].format_map(
         SafeDict(
             main_task=ctx.main_task,
-            planner_append_instructions=ctx.planner_append_instructions,
+            planner_append_instructions=with_pack(ctx.planner_append_instructions, ctx, "planner"),
             hardware_constraints=ctx.hardware_constraints,
             code_execution_timeout=ctx.code_execution_timeout,
             maximum_number_of_steps_in_plan=ctx.maximum_number_of_steps_in_plan,

@@ -364,6 +364,15 @@ class PlanContext:
     # down, and the engineer is told where the inputs are and that `data/` is for its outputs only.
     input_roots: List[str] = field(default_factory=list)
 
+    # A data pack (`datapack/`, format v1): the directory of a versioned pack of knowledge about the run's data (its
+    # entries, an optional helper library, its known issues). When set, the pack is validated when the context is
+    # built (a malformed pack raises `datapack.DataPackError`, a ValueError, naming every problem); its index goes
+    # into the system prompts of the planner, the loop engineer and the researcher; the loop engineer and the
+    # tool-using researcher get `pack_read(id)` and `pack_search(query)`; the library's directory goes first on the
+    # module search path of the loop's shell and of the executor's runs; the run's records carry the pack's name,
+    # version and content hash and what was read. None (the default, or an empty string): nothing changes.
+    data_pack: str | None = None
+
     # ── data-loader fixer ────────────────────────────────────────────────
     # When True (nothing below fires when it is False):
     #   (a) an additive "Loading a provided INPUT data file" block in the
@@ -648,6 +657,19 @@ class PlanContext:
     review_exclude_files: List[str] = field(default_factory=list)
 
     def __post_init__(self):
+        # A malformed pack is an error here, at the start of the analysis, not a silent no-op in the middle of it.
+        if isinstance(self.data_pack, os.PathLike):
+            self.data_pack = os.fspath(self.data_pack)
+        if self.data_pack is not None:
+            if not isinstance(self.data_pack, str):
+                raise ValueError("PlanContext.data_pack must be the path of a data pack directory or None, got %r"
+                                 % (self.data_pack,))
+            if not self.data_pack.strip():
+                self.data_pack = None
+            else:
+                from cmbagent_lg.datapack import cached_pack
+
+                cached_pack(self.data_pack)
         if self.workflow not in ("off", "auto", "single", "staged", "open"):
             raise ValueError("PlanContext.workflow must be 'off', 'auto', 'single', 'staged' or 'open', got %r"
                              % (self.workflow,))

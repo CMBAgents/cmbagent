@@ -286,12 +286,13 @@ def package_path(ctx, root) -> Optional[Path]:
     return Path(os.path.expanduser(where)).resolve() if where else Path(root).resolve() / PACKAGE_DIR_NAME
 
 
-def loop_env(root, python: str, home, packages=None) -> dict:
+def loop_env(root, python: str, home, packages=None, lib=None) -> dict:
     """The environment of the loop's shell, and of the executor's run of a loop step's script: the engine's, without
     variables named like secrets, the endpoint registry, the agent socket or values pointing at credentials; the
     interpreter's directory first on PATH; a scratch HOME (`home`), so `~`, however a command spells it, reaches no
     credential, while the user's own site-packages stay importable; unbuffered Python and a non-interactive plotting
-    backend; the run's package directory (`packages`, see `package_path`) first on PYTHONPATH."""
+    backend; the run's package directory (`packages`, see `package_path`) first on PYTHONPATH, and before it the data
+    pack's library directory (`lib`, `datapack.lib_path`), with bytecode writing off so no run writes into the pack."""
     sec = _Secrets.get()
     root = Path(root).resolve()
     env = {k: v for k, v in os.environ.items()
@@ -309,7 +310,23 @@ def loop_env(root, python: str, home, packages=None) -> dict:
     if packages is not None:
         env["PYTHONPATH"] = os.pathsep.join([str(packages)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
                                                                if p and p != str(packages)])
+    if lib is not None:
+        env["PYTHONPATH"] = os.pathsep.join([str(lib)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
+                                                          if p and p != str(lib)])
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def pack_env(env: Optional[dict], lib) -> Optional[dict]:
+    """The environment of an executor's run outside the loop's policy (`env` None: the engine's own) with the data
+    pack's library directory `lib` first on PYTHONPATH and bytecode writing off; `env` itself when `lib` is None."""
+    if lib is None:
+        return env
+    out = dict(os.environ if env is None else env)
+    out["PYTHONPATH"] = os.pathsep.join([str(lib)] + [p for p in out.get("PYTHONPATH", "").split(os.pathsep)
+                                                      if p and p != str(lib)])
+    out["PYTHONDONTWRITEBYTECODE"] = "1"
+    return out
 
 
 def loop_home(logs_dir, step_number: int) -> Path:
@@ -359,8 +376,15 @@ class Toolbox:
 
     def __init__(self, root, outputs_dir, script_path: str, shell_timeout: int, shell_timeout_max: int,
                  deadline: Optional[float] = None, python: Optional[str] = None, logs_dir=None,
-                 step_number: int = 1, attempt: int = 1, packages=None, install: Optional[dict] = None):
+                 step_number: int = 1, attempt: int = 1, packages=None, install: Optional[dict] = None,
+                 pack=None):
         self.root = Path(root).resolve()
+        # The run's data pack (`datapack.DataPack`); None: no `pack_read`/`pack_search` tools, no library on the path.
+        self.pack = pack
+        self.pack_reads: dict = {}          # entry id -> successful reads
+        self.pack_hits: dict = {}           # entry id -> times it was among a search's results
+        self.pack_searches = 0
+        self.lib_in_shell = False           # a shell command line imported the pack's library
         # The run's package directory and the install settings (`install_settings`); None: no `install` tool.
         self.packages = Path(packages) if packages is not None else None
         self.install_cfg = dict(install or {})
@@ -440,12 +464,17 @@ class Toolbox:
         return str(p.relative_to(self.root)) if self._inside(p) else str(p)
 
     def _env(self) -> dict:
-        return loop_env(self.root, self.python, self.outputs_dir.parent / "home", self.packages)
+        return loop_env(self.root, self.python, self.outputs_dir.parent / "home", self.packages,
+                        self.pack.lib_dir if self.pack is not None else None)
 
     # shell
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
         if not command or not command.strip():
             return "Error: empty command."
+        if self.pack is not None and self.pack.lib_import and not self.lib_in_shell:
+            from cmbagent_lg.datapack import imports_module
+
+            self.lib_in_shell = imports_module(command, self.pack.lib_import)
         bad = _Secrets.get().named_in(command, self.root)
         if bad:
             return f"Error: the command names {bad}, which holds credentials; it was not run."
@@ -846,6 +875,58 @@ class Toolbox:
             out.append(f"[{len(found) - _GLOB_MAX} more; narrow the pattern]")
         return "\n".join(out) if out else "No file matches."
 
+    # data pack
+    def pack_read(self, id: str) -> str:
+        if self.pack is None:
+            return "Error: this run has no data pack."
+        from cmbagent_lg.datapack import read_entry
+
+        text, got = read_entry(self.pack, id)
+        if got is not None:
+            with self._lock:
+                self.pack_reads[got] = self.pack_reads.get(got, 0) + 1
+        return text
+
+    def pack_search(self, query: str) -> str:
+        if self.pack is None:
+            return "Error: this run has no data pack."
+        from cmbagent_lg.datapack import search_text
+
+        text, ids = search_text(self.pack, query)
+        with self._lock:
+            self.pack_searches += 1
+            for i in ids:
+                self.pack_hits[i] = self.pack_hits.get(i, 0) + 1
+        return text
+
+    def pack_usage(self, written=()) -> Optional[dict]:
+        """The loop's use of the data pack, for its end record: the pack (name, version, content hash), the reads
+        per entry, the searches and how often each entry was among their results, and whether the pack's library
+        was imported, read statically from the shell's command lines, the step's script and the Python files the
+        loop wrote (`lib_imported_in`). None without a pack."""
+        if self.pack is None:
+            return None
+        from cmbagent_lg.datapack import imports_module, record
+
+        where = ["shell"] if self.lib_in_shell else []
+        if self.pack.lib_import:
+            files = [self.script_rel] + [w for w in written if str(w).endswith(".py") and w != self.script_rel]
+            scratch = self.root / "codebase" / f"step_{self.step_number}_scratch"
+            if scratch.is_dir():
+                files += sorted(p.relative_to(self.root).as_posix() for p in scratch.rglob("*.py"))[:200]
+            for rel in files:
+                p = self.root / rel
+                try:
+                    if _is_regular(p) and p.stat().st_size <= _MAX_READ_FILE and imports_module(
+                            p.read_text(errors="replace"), self.pack.lib_import):
+                        where.append(str(rel))
+                except OSError:
+                    continue
+        with self._lock:
+            return {**record(self.pack), "reads": dict(sorted(self.pack_reads.items())),
+                    "searches": self.pack_searches, "search_hits": dict(sorted(self.pack_hits.items())),
+                    "lib_imported": bool(where), "lib_imported_in": where}
+
     # state read by the loop
     # install
     def _pip_env(self) -> dict:
@@ -1111,8 +1192,9 @@ class _Transcript:
 
 
 def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
-    """The six tools as LangChain tools. Each call is counted, logged, refused when it repeats the two calls before
-    it or when the tool-call budget is spent."""
+    """The six tools as LangChain tools, with `install` and the data pack's `pack_read` and `pack_search` when the run
+    has them. Each call is counted, logged, refused when it repeats the two calls before it or when the tool-call
+    budget is spent."""
     from langchain_core.tools import StructuredTool
 
     def wrap(name: str, fn: Callable) -> Callable:
@@ -1181,6 +1263,13 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     def glob(pattern: str, path: str = ".") -> str:
         """List the files under `path` that match a glob pattern, e.g. "**/*.py"."""
 
+    def pack_read(id: str) -> str:
+        """Return the text of an entry of the data pack, by its id in the pack's index."""
+
+    def pack_search(query: str) -> str:
+        """Find the entries of the data pack that best match a keyword query (over their titles, tags, when to read
+        them and their text): ids, titles and a snippet of each, best first."""
+
     def install(packages: list[str]) -> str:
         """Install Python packages that are not installed (requirements such as `name` or `name==1.2`) from the
         package index into this run's package directory, which is importable from the shell and from the step's
@@ -1190,6 +1279,8 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     named = (("shell", shell), ("read", read), ("write", write), ("edit", edit), ("grep", grep), ("glob", glob))
     if box.packages is not None:
         named += (("install", install),)
+    if box.pack is not None:
+        named += (("pack_read", pack_read), ("pack_search", pack_search))
     for name, sig in named:
         tools.append(StructuredTool.from_function(func=wrap(name, getattr(box, name)), name=name,
                                                   description=" ".join(sig.__doc__.split()),
@@ -1884,6 +1975,13 @@ def max_model_calls(ctx) -> int:
     return int(n) if n else 2 * int(ctx.engineer_loop_max_tool_calls)
 
 
+def _pack_of(ctx):
+    """The run's data pack (`datapack.pack_of`), or None."""
+    from cmbagent_lg.datapack import pack_of
+
+    return pack_of(ctx)
+
+
 def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
              logs_dir: Optional[Path] = None, user_message: str = "Begin.", step=None,
              inline_bytes: Optional[int] = None) -> dict:
@@ -1907,7 +2005,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                   shell_timeout=min(300, effective_code_execution_timeout(ctx, step)),
                   shell_timeout_max=effective_code_execution_timeout(ctx, step), deadline=deadline,
                   logs_dir=logs, step_number=step_number, attempt=attempt,
-                  packages=package_path(ctx, work_dir), install=install_settings(ctx))
+                  packages=package_path(ctx, work_dir), install=install_settings(ctx), pack=_pack_of(ctx))
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     box.wall_budget = float(ctx.engineer_loop_max_wall_s)
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
@@ -2003,6 +2101,12 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "final_run_state": fr_state, "final_run_why": fr_why, "final_run": _fr.summary(fr_rec),
            "final_run_ok": fr_state == "ok",
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
+    if box.pack is not None:
+        # Only with a data pack: a run without one keeps the end record of before.
+        try:
+            res["data_pack"] = box.pack_usage(written)
+        except Exception as e:  # noqa: BLE001 - the record is a saving, not a condition of the step
+            res["data_pack"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "
           f"model_calls={res['model_calls']} tokens={res['tokens']} (budget {res['budget_tokens']}) wall={res['wall_s']}s "

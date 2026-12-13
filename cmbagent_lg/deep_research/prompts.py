@@ -63,6 +63,14 @@ def adaptive_reviewer_user(last_summary: str, last_outcome: dict, remaining_fmt:
     )
 
 
+def _pack_block(ctx: PlanContext) -> str:
+    """The data pack's index for a replanner (`datapack.prompt_block`), or "" when the run names no pack."""
+    from cmbagent_lg.datapack import prompt_block
+
+    block = prompt_block(ctx, "planner")
+    return block + "\n" if block else ""
+
+
 def adaptive_replanner_instructions(ctx: PlanContext) -> str:
     return (
         "You are the planner in an adaptive research system, rewriting the tail "
@@ -87,7 +95,7 @@ def adaptive_replanner_instructions(ctx: PlanContext) -> str:
         "and never merge a heavy computation and its presentation into one step. If "
         "you add or rewrite a presentation/post-processing step, have it load the "
         "existing outputs rather than recompute them.\n\n"
-        + numbers_rule(ctx, "{}\n\n") +
+        + numbers_rule(ctx, "{}\n\n") + _pack_block(ctx) +
         "Write the replacement tail in natural prose — a downstream specialist "
         "will extract the structured steps. For each step describe the sub-task, "
         "which agent runs it, and the bullet-point instructions."
@@ -151,7 +159,7 @@ def step_redo_instructions(ctx: PlanContext) -> str:
         "or reuse what earlier steps saved. Do not drop a requirement: if one must be reduced to fit, say so in "
         "the step's instructions, with what is delivered instead. The completed steps are fixed; never repeat their "
         "work and never delete, clean up or move their outputs.\n\n"
-        + numbers_rule(ctx, "{}\n\n") +
+        + numbers_rule(ctx, "{}\n\n") + _pack_block(ctx) +
         "Write the replacement steps in natural prose — a downstream specialist will extract them. For each step "
         "give the sub-task, the agent that runs it, and the bullet-point instructions."
     )

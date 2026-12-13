@@ -51,7 +51,7 @@ _SUMMARY_STDOUT_HEAD, _SUMMARY_STDOUT_TAIL = 6000, 2000
 _SUMMARY_CODE_HEAD, _SUMMARY_CODE_TAIL = 12000, 4000
 
 
-def _checkpoint(work_dir, plan, outcomes, summaries) -> None:
+def _checkpoint(work_dir, plan, outcomes, summaries, ctx=None) -> None:
     """Persist `logs/deep_research_run.json` + `logs/analysis_status.json` after every
     step (best-effort).
 
@@ -61,16 +61,25 @@ def _checkpoint(work_dir, plan, outcomes, summaries) -> None:
     fulfilled — so a consumer (Denario's results stage) never has to infer it from
     the run summary or from the shape of a downstream file; the contract is in
     `cmbagent_lg.persistence`. A failed write must never break the run, so swallow
-    errors, but write the status even when the summary write failed.
+    errors, but write the status even when the summary write failed. With a data pack (`ctx.data_pack`) both
+    files carry its name, version, content hash and the reads of its entries so far (`datapack.run_record`).
     """
     if not work_dir:
         return
+    pack = None
+    if ctx is not None and getattr(ctx, "data_pack", None):
+        from cmbagent_lg.datapack import run_record
+
+        try:
+            pack = run_record(ctx, outcomes)
+        except Exception as e:  # noqa: BLE001 — the pack was validated at the start; a record is no cause to stop
+            pack = {"path": str(ctx.data_pack), "error": f"{type(e).__name__}: {str(e)[:300]}"}
     try:
-        save_deep_research_summary(work_dir, plan, outcomes, summaries)
+        save_deep_research_summary(work_dir, plan, outcomes, summaries, data_pack=pack)
     except Exception as e:  # noqa: BLE001 — checkpointing must not crash the run
         print(f"[deep_research] checkpoint write failed: {e}", file=sys.stderr, flush=True)
     try:
-        save_analysis_status(work_dir, plan, outcomes)
+        save_analysis_status(work_dir, plan, outcomes, data_pack=pack)
     except Exception as e:  # noqa: BLE001
         print(f"[deep_research] analysis_status write failed: {e}", file=sys.stderr, flush=True)
 
@@ -415,7 +424,7 @@ def run_step(
     # crashes or is killed inside step 1 must not look like "no run" or "complete".
     # A step redone after it ran out of budget (`redo_step`) may leave no outcome behind it: that is not a fresh run.
     if not state.get("step_outcomes") and not state.get("redo_history"):
-        _checkpoint(state.get("work_dir"), plan, [], [])
+        _checkpoint(state.get("work_dir"), plan, [], [], ctx=_context(runtime))
         from cmbagent_lg.workflow import layer_on, review_on
 
         if layer_on(runtime.context):
@@ -470,7 +479,7 @@ def run_step(
         new_summaries = state.get("step_summaries", []) + [
             f"### Step {n} ({step.sub_task_agent}): {step.sub_task}\n\n(not completed: {err})"]
         new_outcomes = state.get("step_outcomes", []) + [outcome]
-        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
         return {"step_summaries": new_summaries, "step_outcomes": new_outcomes, "step_index": n + 1}
     if sub_state is None:
         outcome = {
@@ -490,7 +499,7 @@ def run_step(
         )
         new_summaries = state.get("step_summaries", []) + [placeholder]
         new_outcomes = state.get("step_outcomes", []) + [outcome]
-        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
         return {
             "step_summaries": new_summaries,
             "step_outcomes": new_outcomes,
@@ -749,7 +758,7 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
     new_summaries = state.get("step_summaries", []) + [_build_step_summary(step, sub_state)]
     new_outcomes = state.get("step_outcomes", []) + [outcome]
     # Checkpoint after every completed step so a later crash is recoverable.
-    _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+    _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
     out = {
         "step_summaries": new_summaries,
         "step_outcomes": new_outcomes,
@@ -1422,7 +1431,7 @@ def merge_plan(
         # The plan changed after the last step's checkpoint: write the records again, or a run that
         # ends here leaves a status computed on the plan of before the merge.
         _checkpoint(state.get("work_dir"), merged, list(outcomes),
-                    list(state.get("step_summaries") or []))
+                    list(state.get("step_summaries") or []), ctx=_context(runtime))
     return {"plan": merged, "adaptive_history": history}
 
 
@@ -1575,7 +1584,7 @@ def redo_step(state: DeepResearchState, runtime: Runtime[PlanContext]) -> DeepRe
             pass
     print(f"[redo_step] step {n} ran out of budget: revised (round {rnd} of its goal) into {len(parts)} step(s): "
           + "; ".join(_one_line(s.sub_task, 100) for s in parts), file=sys.stderr, flush=True)
-    _checkpoint(state.get("work_dir"), new_plan, outcomes[:-1], summaries[:-1])
+    _checkpoint(state.get("work_dir"), new_plan, outcomes[:-1], summaries[:-1], ctx=_context(runtime))
     return {"plan": new_plan, "step_index": n, "step_outcomes": outcomes[:-1], "step_summaries": summaries[:-1],
             "redo_history": history, "adaptive_review": None}
 

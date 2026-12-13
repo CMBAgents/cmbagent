@@ -411,6 +411,10 @@ def loop_engineer_instructions(
     ) + render_input_roots_block(ctx)
     if api_digest:
         preflight_block = preflight_block + api_digest + "\n"
+    # The data pack's index and its two tools (`PlanContext.data_pack`); "" without a pack.
+    from cmbagent_lg.datapack import prompt_block
+
+    preflight_block = preflight_block + prompt_block(ctx, "tools")
     habits = LOOP_ENGINEER_YAML["habits"] if getattr(ctx, "engineer_loop_habits", True) else ""
     # Whether the engine takes the loop's final run as the step's run (`final_run.py`), or runs the script again.
     use = "final_run_use_reused" if getattr(ctx, "loop_trust_final_run", True) else "final_run_use_rerun"
