@@ -18,3 +18,17 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "slow" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_model_breakers():
+    """Every test starts with no endpoint marked unreachable: the breakers (`llms.breaker_admit`) are shared by the
+    whole process, so one test's connection failure would otherwise send the next test's calls to its fallback."""
+    try:
+        from cmbagent_lg import llms
+    except Exception:  # noqa: BLE001 - a test module that does not import the package
+        yield
+        return
+    llms.breaker_reset()
+    yield
+    llms.breaker_reset()

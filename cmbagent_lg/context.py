@@ -637,6 +637,11 @@ class PlanContext:
     # gave a verdict is recorded as "no_verdict", the run continues, and the reviewed step's outcome carries
     # `review_unavailable`.
     review_fallback_model: str | None = None
+    # Seconds a model's endpoint is left alone after a connection to it failed (refused, reset, name or TLS failure,
+    # connect timeout): meanwhile a call that has a fallback model (the review's `review_fallback_model`) goes to the
+    # fallback at once, with no resend; then one call probes the endpoint, and an answer makes it the primary again
+    # (`llms.breaker_admit`). The breaker is shared by the whole process. Without a fallback nothing changes.
+    model_breaker_cooldown_s: float = 300.0
     # Seconds one attempt of a review may take before it is abandoned as failed (None or 0: no bound). One review
     # makes at most three attempts. Anything but None or a finite number >= 0 is refused when the context is built.
     review_call_timeout_s: float | None = 600.0

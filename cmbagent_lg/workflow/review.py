@@ -1806,7 +1806,8 @@ def fallback_model(ctx, model_name: str) -> Optional[str]:
     return fb if fb and fb != model_name else None
 
 
-def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float], no_thinking: bool = False):
+def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float], no_thinking: bool = False,
+             fast_failover: bool = False):
     """One attempt of a review: a request to `model_name` under the `reviewer` role, sent again after a passing
     error (`llms.resend_reason`) at most `RESENDS_MAX` times with the pause of `_resend_pause`, the whole given up
     after `timeout_s`. A rate limit or a connection error is sent again here only when the client does not do so
@@ -1819,6 +1820,9 @@ def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float]
     - `malformed_entries`, when the findings block held entries that are not findings;
     - when it failed, `failure` ("empty_reply", "cut_at_output_limit", "no_findings_block", "timeout" or "error")
       with `detail`, and the end of a reply that could not be used.
+    With `fast_failover` (the review has a fallback model), a failure to reach the model's endpoint
+    (`llms.connection_failure`) is not sent again: it opens the endpoint's breaker (`llms.breaker_report`) and the
+    attempt fails at once (`not_resent` says why), so the fallback answers. Every outcome reaches the breaker.
     Exception texts and the reply go through `_redact` before anything is kept. `parsed` is the findings block
     (`read_reply`), None for a failed attempt. Never raises."""
     from langchain_core.messages import HumanMessage
@@ -1838,10 +1842,18 @@ def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float]
         while True:
             live["requests"] += 1
             try:
-                return llms.invoke_once(client, [HumanMessage(prompt)], config={"tags": ["independent_review"]})
+                out = llms.invoke_once(client, [HumanMessage(prompt)], config={"tags": ["independent_review"]})
+                llms.breaker_report(model_name)
+                return out
             except Exception as e:  # noqa: BLE001 - sent again or raised, below
+                unreachable = llms.breaker_report(model_name, e)
                 why = llms.resend_reason(e)
                 if why is None or gave_up.is_set():
+                    raise
+                if unreachable and fast_failover:
+                    live["not_resent"] = (f"its endpoint was not reached ({_redact(unreachable)[:200]}); the "
+                                          "fallback model answers instead")
+                    live["unreachable"] = True
                     raise
                 if len(live["resends"]) >= RESENDS_MAX:
                     live["not_resent"] = f"it had been sent again {RESENDS_MAX} times"
@@ -1867,6 +1879,8 @@ def _attempt(kind: str, model_name: str, prompt: str, timeout_s: Optional[float]
             rec["resends"] = [dict(r) for r in live["resends"]]
         if live.get("not_resent"):
             rec["not_resent"] = live["not_resent"]
+        if live.get("unreachable"):
+            rec["unreachable"] = True
         if no_thinking and "thinking_off" in live:
             rec["thinking_off"] = live["thinking_off"]
         rec.update(fields)
@@ -1916,6 +1930,21 @@ def _same_model_again(first: dict, model_name: str) -> bool:
         return False
 
 
+def _log_failover(work_dir, failover: dict) -> None:
+    """One line of `logs/model_failover.jsonl`: the time, the role, the model asked, the model used, the endpoint and
+    why. Never raises."""
+    try:
+        logs = Path(work_dir) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with open(logs / "model_failover.jsonl", "a") as fh:
+            fh.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "role": "reviewer", **failover},
+                                default=str) + "\n")
+        print(f"[independent_review] {failover['asked']} → {failover['used']}: {failover['why']}",
+              file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001 - a record, never a cause of failure
+        pass
+
+
 def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optional[dict] = None) -> dict:
     """One review: collect, render (with the previous round's findings and delivered files when it follows a fix),
     then up to three attempts, stopping at the first reply that can be used (`read_reply`):
@@ -1927,7 +1956,10 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
 
     The record: `model` (the review model), `verdict` ("ok", "findings", or "no_verdict" when every attempt failed),
     `findings`, `malformed_entries` (entries of the findings block that were not findings, when there were any),
-    `verdict_model` (the model whose reply gave the verdict, else None), `attempts` (how many), `attempt_records`
+    `verdict_model` (the model whose reply gave the verdict, else None; the configured one is `model`), `failover`
+    ({"asked", "used", "endpoint", "why"}, when the review model's endpoint was not reached or its breaker was open
+    and the fallback was asked at once; also a line of `logs/model_failover.jsonl`), `breaker_probe` (when this
+    review's call decided whether a not-reached endpoint serves again), `attempts` (how many), `attempt_records`
     (one per attempt, see `_attempt`), `prompt_chars` and `prompt` (the budget and what the prompt shows of every
     part, see `build`: those of the attempt that gave the verdict, else of the first; when the fallback model was
     sent a prompt of its own, every attempt record holds the `prompt` it was sent), `seconds`, `reply` (of the
@@ -1966,9 +1998,9 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
 
     parsed, text = None, ""
 
-    def attempt(kind, model, text_in, no_thinking=False):
+    def attempt(kind, model, text_in, no_thinking=False, fast_failover=False):
         nonlocal text
-        a, got = _attempt(kind, model, text_in, timeout_s, no_thinking=no_thinking)
+        a, got = _attempt(kind, model, text_in, timeout_s, no_thinking=no_thinking, fast_failover=fast_failover)
         text = a.pop("_text", "") or text
         rec["attempt_records"].append(a)
         rec["attempts"] = len(rec["attempt_records"])
@@ -1978,7 +2010,28 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
                   file=sys.stderr, flush=True)
         return a, got
 
-    first, parsed = attempt("configured", model_name, prompt)
+    from cmbagent_lg import llms
+
+    fb_ready = fallback_model(ctx, model_name)
+    gate, info = llms.breaker_admit(model_name, getattr(ctx, "model_breaker_cooldown_s", None)) if fb_ready \
+        else ("closed", {})
+    if gate == "open":
+        # The endpoint was not reached a moment ago: the fallback answers until the cool-down ends.
+        first = {"kind": "configured", "model": model_name, "seconds": 0.0, "requests": 0, "failure": "skipped",
+                 "detail": (f"its endpoint {info['endpoint']} was not reached {info['open_s']:.0f} s ago "
+                            f"({_redact(info.get('error'))[:200]}); not called until the cool-down ends")}
+        rec["attempt_records"].append(first)
+        rec["attempts"] = 1
+        parsed = None
+        rec["failover"] = {"asked": model_name, "used": fb_ready, "endpoint": info["endpoint"],
+                           "why": "circuit open: " + first["detail"]}
+    else:
+        first, parsed = attempt("configured", model_name, prompt, fast_failover=bool(fb_ready))
+        if first.get("unreachable"):
+            rec["failover"] = {"asked": model_name, "used": fb_ready, "endpoint": llms.endpoint_key(model_name),
+                               "why": first.get("not_resent")}
+        if gate == "probe":
+            rec["breaker_probe"] = {"endpoint": info.get("endpoint"), "answered": not first.get("unreachable")}
     if parsed is None and _same_model_again(first, model_name):
         why = _WHY[first["failure"]]
         if first["failure"] == "no_findings_block":
@@ -1999,6 +2052,8 @@ def review_once(work_dir, ctx, model_name: Optional[str] = None, previous: Optio
         if fb_shown:
             a.update(prompt_chars=len(fb_prompt), prompt=fb_shown)
     rec.update(reply=text[-20000:], seconds=round(time.time() - t0, 1))
+    if rec.get("failover"):
+        _log_failover(work_dir, rec["failover"])
     if parsed is not None:
         rec.update(verdict=parsed["verdict"], findings=parsed["findings"],
                    verdict_model=rec["attempt_records"][-1]["model"])
@@ -2385,6 +2440,10 @@ def _review_round(state, ctx):
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"review_round_{k}.json").write_text(json.dumps(
             {"round": k, "after_step": n, "verdict": verdict, "verdict_models": models,
+             # The models the reviews were configured with, and each switch to a fallback (`review_once`).
+             "configured_models": sorted({str(r.get("model")) for r in records if r.get("model")}),
+             **({"failovers": [r["failover"] for r in records if r.get("failover")]}
+                if any(r.get("failover") for r in records) else {}),
              "reviews_failed": len(records) - len(answered), "review_unavailable": verdict == NO_VERDICT,
              **partial,
              "reviews": records, "findings_sent": findings, "delivered": delivered,
@@ -2393,7 +2452,7 @@ def _review_round(state, ctx):
     except OSError:
         pass
     print(f"[independent_review] round {k} after step {n}: {verdict}, {len(findings)} finding(s) from "
-          f"{len(answered)} of {samples} review(s)"
+          f"{len(answered)} of {samples} review(s)" + (f", answered by {', '.join(models)}" if models else "")
           + (f"; PARTIAL REVIEW: {partial['review_partial_note']}" if partial["review_partial"] else "")
           + "".join(f"\n  - {f.get('title')}" for f in findings), file=sys.stderr, flush=True)
     if verdict == NO_VERDICT:

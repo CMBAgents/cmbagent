@@ -84,6 +84,8 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
 from functools import lru_cache
 
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -476,7 +478,12 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
             registry gives them and a note asking for a direct answer. The engineer's six attempts were otherwise
             all lost to the same overlong thinking, at up to five minutes each. A reply that holds tool calls is not
             empty, and a structured call is left to the structured retry (one retry path, not two nested)."""
-            msg = super().invoke(input, config=config, **kwargs)
+            try:
+                msg = super().invoke(input, config=config, **kwargs)
+            except Exception as err:
+                breaker_report(name, err)
+                raise
+            breaker_report(name)
             if _msg_text(msg).strip() or _has_tool_calls(msg) or _is_structured_call(kwargs):
                 return msg
             reason = (getattr(msg, "response_metadata", None) or {}).get("finish_reason")
@@ -488,8 +495,14 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
 
         def invoke_once(self, input, config=None, **kwargs):
             """One request, without the empty-answer retry above: for a caller that makes and records its own
-            attempts (`invoke_once`)."""
-            return ChatOpenAI.invoke(self, input, config=config, **kwargs)
+            attempts (`invoke_once`). Its outcome reaches the endpoint's breaker (`breaker_report`)."""
+            try:
+                msg = ChatOpenAI.invoke(self, input, config=config, **kwargs)
+            except Exception as err:
+                breaker_report(name, err)
+                raise
+            breaker_report(name)
+            return msg
 
         def with_structured_output(self, schema=None, *, method=None, **kwargs):
             base = self
@@ -713,6 +726,127 @@ def resend_reason(err: BaseException) -> str | None:
     if isinstance(err, tuple(types)):
         return "timeout" if "timeout" in type(err).__name__.lower() else "connection"
     return None
+
+
+# ── circuit breaker per endpoint ─────────────────────────────────────────
+#
+# A gateway that is not serving refused every review's configured model with "Connection error.", sent again twice
+# after 30 s pauses before the fallback answered: about 70 s lost per review call, 36 times in three benchmark jobs.
+# The breaker remembers, for the whole process, that an endpoint is not reachable, so that a caller with a fallback
+# goes to it at once; the endpoint stays the primary and is tried again after a cool-down.
+
+BREAKER_COOLDOWN_S = 300.0
+_BREAKERS: dict = {}
+_BREAKER_LOCK = threading.Lock()
+
+
+def endpoint_key(model: str | None) -> str:
+    """The endpoint a model is served by: its registry entry's `base_url` (trailing slash dropped), else its
+    provider (`provider:openai`, `provider:anthropic`, `provider:google`)."""
+    model = model or _DEFAULT_MODEL
+    try:
+        e = endpoints().get(model)
+    except Exception:  # noqa: BLE001 - a broken registry: the model is keyed by its name
+        e = None
+    if e and e.get("base_url"):
+        return str(e["base_url"]).rstrip("/")
+    return f"provider:{_provider(model)}"
+
+
+def connection_failure(err: BaseException) -> str | None:
+    """A short description when `err` says the endpoint was not reached: connection refused or reset, a name that
+    does not resolve, a TLS failure, a connect timeout, the SDKs' connection errors; None for anything else, among
+    them an HTTP error with a status (4xx, 5xx: the endpoint answered) and a read timeout (the endpoint was reached
+    and a long generation ran out of time)."""
+    import socket
+    import ssl
+
+    try:
+        import httpx
+        connect_types = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.UnsupportedProtocol)
+        read_types = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, httpx.ReadError)
+    except ImportError:  # pragma: no cover
+        connect_types, read_types = (), ()
+    chain, seen = [], set()
+    e = err
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        chain.append(e)
+        e = e.__cause__ or e.__context__
+    for x in chain:
+        status = getattr(x, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return None                                   # the endpoint answered with a status
+        if read_types and isinstance(x, read_types):
+            return None
+        if connect_types and isinstance(x, connect_types):
+            return f"{type(x).__name__}: {str(x)[:200]}"
+        if isinstance(x, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, socket.gaierror,
+                          ssl.SSLError)):
+            return f"{type(x).__name__}: {str(x)[:200]}"
+    for x in chain:
+        name = type(x).__name__
+        if name == "APIConnectionError" and type(x).__module__.split(".")[0] in ("openai", "anthropic"):
+            return f"{name}: {str(x)[:200]}"              # no transport error under it: the SDK's own verdict
+    return None
+
+
+def breaker_admit(model: str | None, cooldown_s: float | None = None) -> tuple:
+    """("closed" | "probe" | "open", info) for a call to `model` by a caller that has a fallback. "closed": call it.
+    "open": its endpoint failed to connect less than `cooldown_s` ago (`BREAKER_COOLDOWN_S` when None): go to the
+    fallback. "probe": the cool-down is over and this caller (one at a time) calls the endpoint to decide; every other
+    caller meanwhile gets "open". `info`: {"endpoint", "open_s" (seconds since it opened), "error", "opened"}."""
+    key = endpoint_key(model)
+    cool = BREAKER_COOLDOWN_S if cooldown_s is None else float(cooldown_s)
+    now = time.time()
+    with _BREAKER_LOCK:
+        b = _BREAKERS.get(key)
+        if not b or b.get("open_since") is None:
+            return "closed", {"endpoint": key}
+        info = {"endpoint": key, "open_s": round(now - b["open_since"], 1), "error": b.get("error"),
+                "opened": b.get("opened", 1)}
+        # A probe that never reported (its caller gave up on it) is lost after another cool-down.
+        probing = b.get("probing") and now - b.get("probe_since", now) < cool
+        if now - b["open_since"] < cool or probing:
+            return "open", info
+        b.update(probing=True, probe_since=now)
+        return "probe", info
+
+
+def breaker_report(model: str | None, err: BaseException | None = None) -> str | None:
+    """Tell the endpoint's breaker how a call to `model` ended: `err` None (an answer) or any error that is not a
+    connection failure (the endpoint was reached) closes it; a connection failure (`connection_failure`) opens it, or
+    opens it again after a failed probe. Returns the connection failure's description, else None. Thread-safe."""
+    key = endpoint_key(model)
+    why = connection_failure(err) if err is not None else None
+    with _BREAKER_LOCK:
+        b = _BREAKERS.setdefault(key, {"open_since": None, "opened": 0})
+        if why:
+            if b.get("open_since") is None or b.get("probing"):
+                b["opened"] = b.get("opened", 0) + 1
+            b.update(open_since=time.time(), error=why, probing=False)
+        else:
+            b.update(open_since=None, probing=False)
+    if why:
+        print(f"[llms] {key} not reached ({why}); callers with a fallback use it for the next "
+              f"{BREAKER_COOLDOWN_S:g} s or the run's setting", file=sys.stderr, flush=True)
+    return why
+
+
+def breaker_state(model: str | None = None) -> dict:
+    """{endpoint: {"open", "open_s", "error", "opened"}} of every breaker (or of `model`'s endpoint), for records."""
+    now = time.time()
+    with _BREAKER_LOCK:
+        items = _BREAKERS.items() if model is None else [(endpoint_key(model), _BREAKERS.get(endpoint_key(model)))]
+        return {k: {"open": b.get("open_since") is not None,
+                    "open_s": round(now - b["open_since"], 1) if b.get("open_since") is not None else None,
+                    "error": b.get("error"), "opened": b.get("opened", 0)} for k, b in items if b}
+
+
+def breaker_reset() -> None:
+    """Forget every breaker (tests)."""
+    with _BREAKER_LOCK:
+        _BREAKERS.clear()
 
 
 def client_resends(client) -> bool:
