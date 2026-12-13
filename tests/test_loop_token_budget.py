@@ -143,6 +143,7 @@ def test_the_records_carry_the_token_split_and_the_compaction_setting(tmp_path, 
     assert models[0]["split"] == {"input": 100_000, "fresh_input": 10_000, "cache_read": 90_000, "output": 2000,
                                   "reasoning": 1500}
     assert events[0]["compact_at_tokens"] == 60_000
+    assert events[0]["model"] and end["model"] == events[0]["model"]
 
 
 def test_usage_split_without_details():

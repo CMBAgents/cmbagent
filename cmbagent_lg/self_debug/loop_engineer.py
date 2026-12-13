@@ -1871,6 +1871,16 @@ def _reasoning_note(ctx, model, out_limit) -> str:
         return f"unknown ({type(e).__name__})"
 
 
+def _model_name(ctx, model) -> str:
+    """The engineer model's configured name, with the id its client sends when that differs."""
+    name = getattr(ctx, "engineer_model", None)
+    if not name:
+        from cmbagent_lg.llms import _DEFAULT_MODEL
+        name = _DEFAULT_MODEL
+    sent = getattr(model, "model_name", None) or getattr(model, "model", None)
+    return name if not isinstance(sent, str) or sent in (name, f"models/{name}") else f"{name} ({sent})"
+
+
 def cache_read_weight(ctx) -> float:
     """`engineer_loop_cache_read_weight` between 0 and 1 (`CACHE_READ_WEIGHT` when unset)."""
     w = getattr(ctx, "engineer_loop_cache_read_weight", None)
@@ -1944,7 +1954,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     ]
     agent = create_agent(model, make_tools(box, transcript, notes), system_prompt=system_prompt,
                          middleware=middleware)
-    transcript.add(kind="start", step=step_number, attempt=attempt, window=window, compaction_trigger=trigger,
+    transcript.add(kind="start", step=step_number, attempt=attempt, model=_model_name(ctx, model),
+                   window=window, compaction_trigger=trigger,
                    compact_at_tokens=compact_at,
                    keep=keep, compaction_hard=sizes["hard"], summary_cap=sizes["summary_cap"],
                    system_tokens=system_tokens, max_output=max_out,
@@ -1989,6 +2000,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "compaction_trigger": sizes["trigger"], "compact_at_tokens": compact_at,
            "context_window": window, "system_tokens": system_tokens,
            "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
+           # The model that answered the loop's calls (the loop has no fallback: the configured engineer model).
+           "model": _model_name(ctx, model),
            # Every run of the step's script, for the engine's reading of a step that ran out of budget
            # (`deep_research/exhaustion.py`): exit code, timeout, wall time, the timeout it ran under, a traceback.
            "script_runs": [{k: r.get(k) for k in ("rc", "timed_out", "wall_s", "timeout_s", "traceback", "by")}
