@@ -38,10 +38,11 @@ import re
 from pathlib import Path
 from typing import Optional
 
+# "workflow_deadline" is set by the stop at the workflow deadline (`workflow/deadline.py`), never by `decide`.
 RESOURCE_LIMITS = ("code_execution_timeout", "memory", "cores", "engineer_loop_max_wall_s", "engineer_loop_max_tokens",
-                   "engineer_loop_max_tool_calls")
+                   "engineer_loop_max_tool_calls", "workflow_deadline")
 UNITS = {"code_execution_timeout": "s", "memory": "GB", "cores": "cores", "engineer_loop_max_wall_s": "s",
-         "engineer_loop_max_tokens": "tokens", "engineer_loop_max_tool_calls": "calls"}
+         "engineer_loop_max_tokens": "tokens", "engineer_loop_max_tool_calls": "calls", "workflow_deadline": "s"}
 DEFAULT_MAX_STEP_REDOS = 2
 _REPEATS = 2                      # timeouts or kills that make a pattern
 _EXEC_SHARE = 0.6                 # share of a loop's wall budget spent running commands that makes it a time problem

@@ -51,6 +51,7 @@ from __future__ import annotations
 import bisect
 import contextvars
 import difflib
+import filecmp
 import fnmatch
 import hashlib
 import json
@@ -2131,17 +2132,18 @@ def _covered_files(wd: Path) -> list:
     return files
 
 
-def _backup_outputs(work_dir, k: int) -> dict:
-    """Copy the outputs a review step may change (`_covered_files`) to `logs/pre_review_K/` with the list of them,
-    so the run directory can be made equal to them again if the step fails. {"files": n} or {"skipped": why}
-    (more than `_BACKUP_MAX_BYTES`, or a copy that failed): the step is then not inserted."""
+def backup_outputs(work_dir, name: str) -> dict:
+    """Copy the outputs a step may change (`_covered_files`) to `logs/<name>/` with the list of them, so the run
+    directory can be made equal to them again if the step fails. {"files": n} or {"skipped": why} (more than
+    `_BACKUP_MAX_BYTES`, or a copy that failed)."""
     wd = Path(work_dir)
     files = _covered_files(wd)
     total = sum(p.stat().st_size for p in files)
     if total > _BACKUP_MAX_BYTES:
         return {"skipped": f"the outputs hold {total} bytes, more than the {_BACKUP_MAX_BYTES} a backup may take"}
-    dest = wd / "logs" / f"pre_review_{k}"
+    dest = wd / "logs" / name
     try:
+        dest.mkdir(parents=True, exist_ok=True)
         for p in files:
             target = dest / "files" / p.relative_to(wd)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2153,30 +2155,91 @@ def _backup_outputs(work_dir, k: int) -> dict:
     return {"files": len(files)}
 
 
-def _restore_outputs(work_dir, k: int) -> dict:
-    """Make the outputs equal to the backup taken before review step K: put back every backed-up file and remove
-    every covered file that was not there then. {"restored": n, "removed": [paths]}, or {"error": why}."""
+def _backup_outputs(work_dir, k: int) -> dict:
+    """The backup taken before review step K (`logs/pre_review_K/`, `backup_outputs`); the step is not inserted when
+    it is skipped."""
+    return backup_outputs(work_dir, f"pre_review_{k}")
+
+
+def _same_content(a: Path, b: Path) -> bool:
+    try:
+        return a.is_file() and b.is_file() and a.stat().st_size == b.stat().st_size and filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def restore_outputs(work_dir, name: str) -> dict:
+    """Make the outputs equal to the backup in `logs/<name>/`: put back every backed-up file whose content differs and
+    remove every covered file that was not there then. A file whose content equals the backup is left alone (a caller
+    may have made it read-only), and a file that cannot be written or removed is recorded, not fatal: one read-only
+    task file ended a run's graph with a PermissionError. {"restored": n, "unchanged": n, "removed": [paths],
+    "errors": [{"path", "error"}] when any}, or {"error": why} without a usable backup."""
     wd = Path(work_dir)
-    src = wd / "logs" / f"pre_review_{k}"
+    src = wd / "logs" / name
     try:
         listed = set(json.loads((src / "list.json").read_text()))
     except (OSError, ValueError) as e:
         return {"error": f"no usable backup ({e})"}
-    removed = []
+    removed, errors = [], []
     for p in _covered_files(wd):
         rel = str(p.relative_to(wd))
         if rel not in listed:
-            p.unlink(missing_ok=True)
-            removed.append(rel)
-    n = 0
+            try:
+                p.unlink(missing_ok=True)
+                removed.append(rel)
+            except OSError as e:
+                errors.append({"path": rel, "error": f"{type(e).__name__}: {e}"})
+    n = unchanged = 0
     for rel in sorted(listed):
         b = src / "files" / rel
-        if b.is_file():
-            target = wd / rel
+        if not b.is_file():
+            continue
+        target = wd / rel
+        if _same_content(b, target):
+            unchanged += 1
+            continue
+        try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(b, target)
             n += 1
-    return {"restored": n, "removed": removed}
+        except OSError as e:
+            errors.append({"path": rel, "error": f"{type(e).__name__}: {e}"})
+    out = {"restored": n, "unchanged": unchanged, "removed": removed}
+    if errors:
+        out["errors"] = errors
+        print(f"[independent_review] {len(errors)} file(s) could not be put back from {name}: "
+              + "; ".join(f"{x['path']} ({x['error']})" for x in errors[:5]), file=sys.stderr, flush=True)
+    return out
+
+
+def _restore_outputs(work_dir, k: int) -> dict:
+    """Make the outputs equal to the backup taken before review step K (`restore_outputs`)."""
+    return restore_outputs(work_dir, f"pre_review_{k}")
+
+
+def _deadline_skip(state, ctx, n: int, k: int) -> Optional[dict]:
+    """With a workflow deadline, round K is made only when the time left covers the review call, a minimal fix step
+    and a run of the reviewed step's script (`deadline.review_fits`); otherwise its record says "review skipped:
+    workflow deadline", no further round is made, and the state update saying so is returned; None when it fits."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    step = state["plan"].sub_tasks[n - 1] if 1 <= n <= len(state["plan"].sub_tasks) else None
+    ok, why = _deadline.review_fits(ctx, state.get("work_dir"), n, step)
+    if ok:
+        return None
+    logs = Path(state["work_dir"]) / "logs"
+    try:
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / f"review_round_{k}.json").write_text(json.dumps(
+            {"round": k, "after_step": n, "verdict": "skipped", "skipped": "review skipped: workflow deadline",
+             "why": why}, indent=1))
+    except OSError:
+        pass
+    print(f"[independent_review] round {k} after step {n}: review skipped: workflow deadline ({why})",
+          file=sys.stderr, flush=True)
+    events = list(state.get("deadline_events") or []) + [{"what": "review round", "round": k, "after_step": n,
+                                                          "why": why}]
+    return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2)), "deadline_events": events}
 
 
 def _note_round(logs: Path, k: int, extra: dict) -> None:
@@ -2252,6 +2315,8 @@ def _independent_review(state, runtime):
     plan = state.get("plan")
     outcomes = state.get("step_outcomes") or []
     n_last = state.get("step_index", 1) - 1
+    if outcomes and isinstance(outcomes[-1], dict) and outcomes[-1].get("deadline_cut"):
+        return {}                         # the workflow deadline cut the step: its outputs were already settled
     if (plan is not None and outcomes and not outcomes[-1].get("fulfilled") and state.get("work_dir")
             and 1 <= n_last <= len(plan.sub_tasks) and getattr(plan.sub_tasks[n_last - 1], "kind", None) == "review"):
         return _after_failed_review_step(state, ctx)
@@ -2405,6 +2470,10 @@ def _review_round(state, ctx):
     if n is None:
         return {}
     k = rounds_done(state) + 1
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        skipped = _deadline_skip(state, ctx, n, k)
+        if skipped is not None:
+            return skipped
     samples = max(1, int(getattr(ctx, "review_samples", 1)))
     logs = Path(state["work_dir"]) / "logs"
     previous = None

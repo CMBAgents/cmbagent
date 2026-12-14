@@ -102,6 +102,15 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          that redo a step which ran out of budget; the
                                          failed tries are in `logs/redo_history.json`.
                                          Additive — never changes `status`,
+      "deadline":         present ONLY after a stop at the workflow deadline
+                                         (`PlanContext.workflow_deadline`): {"status": "deadline",
+                                         "deadline", "stopped_at", "why", "completed_steps",
+                                         "cut_step", "skipped", "review_rounds_done",
+                                         "estimate_s", "estimate_parts"}. The status is then
+                                         "needs_resources" with limit "workflow_deadline",
+                                         reason "workflow deadline", `current` the seconds the
+                                         deadline allowed and `suggested` those plus the
+                                         estimate,
       "updated_at":       <ISO-8601 UTC timestamp>
     }
 
@@ -189,6 +198,7 @@ def save_deep_research_summary(
     step_outcomes: list,
     step_summaries: list | None = None,
     data_pack: dict | None = None,
+    deadline: dict | None = None,
 ) -> Path:
     """Write a deep_research run summary to `{work_dir}/logs/deep_research_run.json`.
 
@@ -212,6 +222,8 @@ def save_deep_research_summary(
                 ),
                 "step_summaries": step_summaries or [],
                 **({"data_pack": data_pack} if data_pack is not None else {}),
+                # Only after a stop at the workflow deadline: "status": "deadline" and the stop's record.
+                **({"status": "deadline", "deadline": deadline} if deadline else {}),
             },
             indent=2,
         )
@@ -219,7 +231,8 @@ def save_deep_research_summary(
     return out
 
 
-def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] = None) -> dict:
+def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] = None,
+                    deadline: Optional[dict] = None) -> dict:
     """The status record described in the module docstring, computed from the plan and
     the per-step outcomes (`{"step_number", "fulfilled", "attempts", "reason", ...}`).
     Pure; never raises on malformed outcomes (missing keys read as unfulfilled/None)."""
@@ -234,6 +247,10 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
     all_fulfilled = n_outcomes > 0 and halted is None
     needs = next((o.get("needs_resources") for o in outcomes
                   if isinstance(o, dict) and not o.get("fulfilled") and o.get("needs_resources")), None)
+    if deadline:
+        # The analysis stopped at the workflow deadline (`workflow/deadline.py`): a stop for resources, so that a
+        # caller's needs_resources state picks it up; the stop's record is `deadline`.
+        needs = deadline.get("needs_resources") or {"limit": "workflow_deadline", "reason": "workflow deadline"}
     if needs:
         status = "needs_resources"
     elif halted is not None:
@@ -295,19 +312,21 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
         **({"redone_steps": redone} if redone else {}),
         # Only with a data pack (`PlanContext.data_pack`): its name, version, content hash and use.
         **({"data_pack": data_pack} if data_pack is not None else {}),
+        # Only after a stop at the workflow deadline (`PlanContext.workflow_deadline`): the stop's record.
+        **({"deadline": {k: v for k, v in deadline.items() if k != "needs_resources"}} if deadline else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
 def save_analysis_status(work_dir: str | Path, plan: Plan, step_outcomes: list,
-                         data_pack: Optional[dict] = None) -> Path:
+                         data_pack: Optional[dict] = None, deadline: Optional[dict] = None) -> Path:
     """Write `{work_dir}/logs/analysis_status.json` (see the module docstring for the
     contract). Written atomically (tmp + rename) so a reader never sees a torn file."""
     out_dir = Path(work_dir).expanduser() / "logs"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / ANALYSIS_STATUS_FILENAME
     tmp = out.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes, data_pack), indent=2))
+    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes, data_pack, deadline), indent=2))
     tmp.replace(out)
     return out
 

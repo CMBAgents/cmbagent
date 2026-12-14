@@ -104,6 +104,14 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         and state.get("attempts", 0) >= cap
     )
     attempts = state.get("attempts", 0) + (0 if free_reask else 1)
+    # The workflow deadline (`workflow/deadline.py`): an attempt starts only when the time left covers a useful one
+    # and the run of its script that follows. Without a deadline this is never taken.
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        ok, why = _deadline.can_start(ctx, step, state.get("work_dir"), state.get("step_number", 1) or 1)
+        if not ok:
+            return _deadline_reached(state, why, attempts)
     # A deterministic report this call hands the engineer, for the step evaluator's record.
     check_entries: list = []
     error_history = state.get("error_history", [])
@@ -374,6 +382,16 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
                                                          f"logs/{prev.name}")).strip()
         retry_block = note + "\n\n" + retry_block
     timeout = effective_code_execution_timeout(ctx, step)
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        # The attempt's wall budget is at most the time left less the run of the script that follows
+        # (`workflow/deadline.py`); the prompt states the budget it has.
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        clipped = _deadline.attempt_wall(ctx, float(ctx.engineer_loop_max_wall_s), step, state.get("work_dir"), n)
+        if clipped < float(ctx.engineer_loop_max_wall_s):
+            ctx = dataclasses.replace(ctx, engineer_loop_max_wall_s=clipped)
+            print(f"[engineer] step {n} attempt {attempts}: wall budget {clipped:.0f} s (workflow deadline)",
+                  file=sys.stderr, flush=True)
     tool_facts = {"script_path": f"codebase/step_{n}.py", "scratch_dir": scratch,
                   "shell_timeout": min(300, timeout), "shell_timeout_max": timeout,
                   "max_lines": _loop.MAX_LINES, "max_kb": _loop.MAX_BYTES // 1024,
@@ -396,7 +414,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         system = loop_engineer_instructions(ctx, step, retry_block, tool_facts, **prompt_args)
     # The step's loops share `engineer_loop_step_factor` times one attempt's wall time and tokens.
     factor = float(getattr(ctx, "engineer_loop_step_factor", 3.0) or 3.0)
-    wall_left = factor * float(ctx.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
+    wall_left = factor * float(runtime.context.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
     tokens_left = int(factor * int(ctx.engineer_loop_max_tokens)) - int(state.get("loop_tokens_used") or 0)
     if wall_left < 60 or tokens_left < 1000:
         return _loop_step_budget_spent(state, n, attempts, factor)
@@ -495,6 +513,19 @@ def _loop_internal_error(state: DebugState, n: int, attempts: int, err: BaseExce
             **_checks.extend(state, check_entries)}
 
 
+def _deadline_reached(state: DebugState, why: str, attempts: int) -> DebugState:
+    """The workflow deadline leaves no time for attempt `attempts`: the step ends here, not fulfilled, with the
+    attempt recorded as skipped. The attempt is not counted; the verdict of the last judged attempt, if any, stays."""
+    n = state.get("step_number", 1) or 1
+    print(f"[engineer] step {n}: attempt {attempts} not started ({why})", file=sys.stderr, flush=True)
+    out: DebugState = {"deadline_reached": why,
+                       "deadline_skipped": list(state.get("deadline_skipped") or [])
+                       + [{"what": "attempt", "step": n, "attempt": attempts, "why": why}]}
+    if state.get("current_step_verdict") is None:
+        out["current_step_verdict"] = StepVerdict(fulfilled=False, unmet_requirements=[why], feedback=why)
+    return out
+
+
 def _loop_step_budget_spent(state: DebugState, n: int, attempts: int, factor: float) -> DebugState:
     """The step's loops have used their share (`engineer_loop_step_factor`): the step ends not fulfilled."""
     why = (f"the step's loop-engineer attempts used up their budget ({factor:g} times one attempt's wall time and "
@@ -556,7 +587,8 @@ def _engineer_model_failure(state: DebugState, n: int, attempts: int, err: BaseE
 def route_after_engineer(state: DebugState, runtime: Runtime[PlanContext]) -> str:
     """END when consecutive engineer model failures ended the step (`_engineer_model_failure`), else
     format_engineer."""
-    return END if state.get("engineer_model_failed") or state.get("loop_step_budget_spent") else "format_engineer"
+    return END if (state.get("engineer_model_failed") or state.get("loop_step_budget_spent")
+                   or state.get("deadline_reached")) else "format_engineer"
 
 
 def _input_search_note(state: DebugState, attempts: int) -> str:
@@ -935,6 +967,10 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     n = state.get("step_number", 1)
     # Always a real number — an unset timeout does not mean "unbounded".
     timeout = effective_code_execution_timeout(ctx, step)
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        timeout = _deadline.run_timeout(ctx, timeout)            # at most the time left (`workflow/deadline.py`)
     codebase = _codebase_dir(state)
 
     # Remote backend (opt-in): run on a guest agent so the engine/source stays off the

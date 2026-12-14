@@ -607,6 +607,20 @@ class PlanContext:
     # One install (resolution and download) at most this many seconds.
     engineer_loop_install_timeout_s: int = 900
 
+    # ── workflow deadline (`workflow/deadline.py`) ──────────────────────────────
+    # An absolute UNIX time by which the whole analysis must have ended, set by the caller (a runner's cap less a
+    # margin). None (the default): no deadline, and every prompt, budget, record and behaviour is that of before.
+    # With one, every attempt, redo, replan, executor run and review round checks the time left first, steps share it,
+    # and at the deadline the analysis stops cleanly with a stop for resources (limit "workflow_deadline").
+    workflow_deadline: float | None = None
+    # Seconds before the deadline kept for writing the outputs and the records.
+    deadline_closing_reserve_s: float = 120.0
+    # Seconds an attempt (and so a redo, a replan or a review's fix step) needs to be worth starting, on top of the
+    # expected final run of the step's script.
+    deadline_min_attempt_s: float = 900.0
+    # Seconds kept for each step after the one running, so one step cannot take the time of the steps that follow.
+    deadline_min_step_reserve_s: float = 600.0
+
     # ── workflow (`workflow/`) ───────────────────────────────────────────────
     # "off" (the default): the run is exactly the planner + steps of before; no router call, no review, no change to
     # the planner's prompts. Opting in, by naming a workflow or by `engineer_mode="loop"`, turns on the workflow
@@ -678,6 +692,15 @@ class PlanContext:
         if self.workflow not in ("off", "auto", "single", "staged", "open"):
             raise ValueError("PlanContext.workflow must be 'off', 'auto', 'single', 'staged' or 'open', got %r"
                              % (self.workflow,))
+        d = self.workflow_deadline
+        if d is not None and (isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d)
+                              or d <= 0):
+            raise ValueError("PlanContext.workflow_deadline must be None or an absolute UNIX time in seconds, got %r"
+                             % (d,))
+        for name in ("deadline_closing_reserve_s", "deadline_min_attempt_s", "deadline_min_step_reserve_s"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError("PlanContext.%s must be a finite number of seconds >= 0, got %r" % (name, v))
         if self.engineer_mode not in ("one_shot", "loop"):
             raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))
         # A typo here would otherwise surface only at the first image review, whose model call has no handler, and

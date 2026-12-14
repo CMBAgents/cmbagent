@@ -212,6 +212,10 @@ class DebugState(TypedDict, total=False):
     loop_totals: dict
     # Set when the step's loops used up their share (`engineer_loop_step_factor`): the step ends as exhausted.
     loop_step_budget_spent: Optional[str]
+    # Set when the workflow deadline left no time for the next attempt (`workflow/deadline.py`): the step ends here.
+    deadline_reached: Optional[str]
+    # What the deadline skipped in this step ({"what", "step", "attempt", "why"}).
+    deadline_skipped: List[dict]
     # Run-directory files the last loop wrote (`loop_engineer.run_loop`); the executor lists those its rerun did
     # not rewrite in the step's manifest.
     loop_written: List[str]

@@ -1,0 +1,427 @@
+"""The workflow deadline (`PlanContext.workflow_deadline`, `workflow/deadline.py`).
+
+In a benchmark round all four runs of one long case were killed by the runner's 8 h cap and scored 0, one of them
+holding a solved answer: step budgets bound one step, but redos, replans, review fix steps and executor reruns each
+got fresh budgets. With a deadline one clock decides: an attempt, redo, replan or step starts only when the time left
+covers a useful attempt and its final run; a loop attempt's wall budget and an executor run's timeout are clipped to
+it; a review round starts only when it fits; steps share the time; at the deadline the run stops cleanly with a stop
+for resources (limit "workflow_deadline") and an estimate of the time it would have needed. Without a deadline nothing
+changes. Every rule is tested with a fake clock; no model is called and no network is used.
+
+    PYTHONPATH=. python -m pytest tests/test_workflow_deadline.py
+"""
+
+import json
+import os
+import sys
+import time
+import types
+
+import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from cmbagent_lg import persistence
+from cmbagent_lg.context import PlanContext
+from cmbagent_lg.deep_research import nodes as dr
+from cmbagent_lg.deep_research.graph import build_deep_research_graph
+from cmbagent_lg.planning.schemas import Plan, Step
+from cmbagent_lg.self_debug import nodes as sd
+from cmbagent_lg.self_debug.schemas import EngineerResponse, StepVerdict
+from cmbagent_lg.workflow import deadline as D
+from cmbagent_lg.workflow import review
+
+T0 = 1_000_000.0
+
+
+class Clock:
+    def __init__(self, t=T0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(D, "now", c)
+    return c
+
+
+@pytest.fixture(autouse=True)
+def _local(monkeypatch):
+    monkeypatch.delenv("CMBAGENT_LG_REMOTE_EXECUTOR", raising=False)
+
+
+def ctx(left=None, **kw):
+    """A loop-engineer context whose deadline leaves `left` seconds of work (closing reserve excluded)."""
+    base = dict(main_task="t", engineer_mode="loop", workflow="staged", engineer_loop_max_wall_s=2700.0,
+                code_execution_timeout=1800, final_review=False)
+    if left is not None:
+        base["workflow_deadline"] = T0 + 120.0 + left
+    base.update(kw)
+    return PlanContext(**base)
+
+
+def _step(name="s", agent="engineer"):
+    return Step(sub_task=name, sub_task_agent=agent, bullet_points=[f"do {name}"])
+
+
+# ── the clock and its rules ──────────────────────────────────────────────
+
+
+def test_settings_are_validated():
+    for bad in (float("inf"), -1, "soon", True):
+        with pytest.raises(ValueError):
+            PlanContext(main_task="t", workflow_deadline=bad)
+    with pytest.raises(ValueError):
+        PlanContext(main_task="t", deadline_min_attempt_s=-5)
+    c = PlanContext(main_task="t")
+    assert c.workflow_deadline is None and c.deadline_closing_reserve_s == 120.0
+    assert c.deadline_min_attempt_s == 900.0 and c.deadline_min_step_reserve_s == 600.0
+
+
+def test_remaining_leaves_the_closing_reserve(clock):
+    c = ctx(left=5000)
+    assert D.remaining(c) == 5000
+    clock.t += 1000
+    assert D.remaining(c) == 4000
+    assert D.remaining(PlanContext(main_task="t")) == float("inf")
+
+
+def test_an_attempt_starts_only_when_it_fits_with_its_final_run(clock):
+    # Final-run reserve with no run yet: a tenth of the 2700 s wall budget plus a minute = 330 s; need 900 + 330.
+    assert D.can_start(ctx(left=1230))[0] is True
+    ok, why = D.can_start(ctx(left=1229))
+    assert ok is False and "workflow deadline" in why and "1230 s" in why
+
+
+def test_the_final_run_reserve_follows_the_steps_last_run(clock, tmp_path):
+    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase" / "step_2.log").write_text("# returncode=0 timed_out=False elapsed=1000.0s\n")
+    assert D.final_run_reserve(ctx(left=10), None, tmp_path, 2) == 1.25 * 1000 + 60
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "step_2_final_run.json").write_text(json.dumps({"wall_s": 2000.0}))
+    assert D.final_run_reserve(ctx(left=10), None, tmp_path, 2) == 1800 + 60      # capped at the timeout + 60
+
+
+def test_a_loop_attempts_wall_budget_is_clipped(clock):
+    assert D.attempt_wall(ctx(left=2000), 2700.0) == 2000 - 330
+    assert D.attempt_wall(ctx(left=99999), 2700.0) == 2700.0
+    assert D.attempt_wall(PlanContext(main_task="t"), 2700.0) == 2700.0
+
+
+def test_an_executor_runs_timeout_is_clipped(clock):
+    assert D.run_timeout(ctx(left=500), 1800) == 500
+    assert D.run_timeout(ctx(left=99999), 1800) == 1800
+    assert D.run_timeout(ctx(left=-50), 1800) == 1
+    assert D.run_timeout(PlanContext(main_task="t"), 1800) == 1800
+
+
+def test_steps_share_the_time(clock):
+    c = ctx(left=10000)
+    # Two steps after this one keep 600 s each.
+    d = D.step_deadline(c, 2)
+    assert d - T0 - 120 == 10000 - 2 * 600
+    # Unused time carries over: the next step reads the time left again.
+    clock.t += 3000
+    assert D.step_deadline(c, 1) - clock.t - 120 == 7000 - 600
+    # Never below a useful attempt and its final run when the time left allows them.
+    clock.t = T0 + 8500
+    assert D.remaining(c) == 1500
+    assert D.step_deadline(c, 5) - clock.t - 120 == 900 + 330
+    tight = D.step_context(c, 2)
+    assert tight.workflow_deadline <= c.workflow_deadline and D.remaining(tight) == 1230
+
+
+def test_a_review_round_starts_only_when_it_fits(clock):
+    # The review call 600 s + a minimal fix step 900 s + a run of the script 330 s.
+    assert D.review_fits(ctx(left=1830))[0] is True
+    ok, why = D.review_fits(ctx(left=1829))
+    assert not ok and "review round" in why
+
+
+# ── the self_debug graph ─────────────────────────────────────────────────
+
+
+def test_the_engineer_does_not_start_an_attempt_the_deadline_cannot_hold(clock, tmp_path):
+    st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 1,
+          "current_step_verdict": StepVerdict(fulfilled=False, unmet_requirements=["x"], feedback="fix x")}
+    out = sd.engineer(st, types.SimpleNamespace(context=ctx(left=600)))
+    assert "workflow deadline" in out["deadline_reached"] and "attempts" not in out
+    assert out["deadline_skipped"][0] == {"what": "attempt", "step": 1, "attempt": 2, "why": out["deadline_reached"]}
+    assert "current_step_verdict" not in out                       # the last judged verdict stays
+    assert sd.route_after_engineer({**st, **out}, None) == "__end__"
+
+
+def test_the_loop_attempt_gets_the_clipped_wall_budget(clock, tmp_path, monkeypatch):
+    from cmbagent_lg.self_debug import loop_engineer as L
+
+    seen = {}
+
+    def run_loop(loop_ctx, system, *a, **k):
+        seen["wall"], seen["system"] = loop_ctx.engineer_loop_max_wall_s, system
+        return {"final_text": "", "stop": "done", "tokens": 0, "wall_s": 1.0, "final_run_ok": False}
+
+    monkeypatch.setattr(L, "run_loop", run_loop)
+    st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}
+    sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx(left=2000)), "", 1, None, [])
+    assert seen["wall"] == 2000 - 330 and "28 minutes" in seen["system"]
+    sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx()), "", 1, None, [])
+    assert seen["wall"] == 2700.0 and "45 minutes" in seen["system"]
+
+
+def test_the_executors_timeout_is_the_time_left(clock, tmp_path):
+    code = "import time\nif __name__ == '__main__':\n    time.sleep(10)\n    print('done')\n"
+    st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 1,
+          "current_code": EngineerResponse(python_code=code, code_explanation="x")}
+    t = time.time()
+    out = sd.executor(st, types.SimpleNamespace(context=ctx(left=2, engineer_mode="one_shot")))
+    assert out["execution_timed_out"] is True and time.time() - t < 9
+
+
+# ── review rounds ────────────────────────────────────────────────────────
+
+
+def test_a_review_round_that_cannot_finish_is_skipped_and_recorded(clock, tmp_path):
+    from test_workflow import ENG, _run_dir, _state
+
+    wd = _run_dir(tmp_path)
+    c = ctx(left=1000, final_review=True)
+    out = review.independent_review(_state(wd, [ENG]), types.SimpleNamespace(context=c))
+    assert out["review_rounds_done"] == 2 and out["deadline_events"][0]["what"] == "review round"
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["verdict"] == "skipped" and rec["skipped"] == "review skipped: workflow deadline"
+
+
+# ── restore of a backup ──────────────────────────────────────────────────
+
+
+def test_restore_skips_unchanged_files_and_survives_unwritable_ones(tmp_path):
+    (tmp_path / "data").mkdir()
+    schema = tmp_path / "answer.schema.json"
+    schema.write_text("{}")
+    (tmp_path / "answer.json").write_text('{"q": 1}')
+    (tmp_path / "data" / "a.csv").write_text("1\n")
+    assert review.backup_outputs(tmp_path, "pre_step_1") == {"files": 3}
+    os.chmod(schema, 0o444)                                    # the caller made it read-only; it is unchanged
+    (tmp_path / "answer.json").write_text('{"q": 2}')
+    (tmp_path / "data" / "b.csv").write_text("new\n")
+    res = review.restore_outputs(tmp_path, "pre_step_1")
+    assert res == {"restored": 1, "unchanged": 2, "removed": ["data/b.csv"]}
+    assert (tmp_path / "answer.json").read_text() == '{"q": 1}'
+    # A file that differs and cannot be written is recorded, not raised.
+    os.chmod(tmp_path / "answer.json", 0o444)
+    os.chmod(tmp_path, 0o555)
+    try:
+        (tmp_path / "logs" / "pre_step_1" / "files" / "answer.json").write_text('{"q": 3}')
+        res = review.restore_outputs(tmp_path, "pre_step_1")
+        assert res["errors"] and res["errors"][0]["path"] == "answer.json"
+    finally:
+        os.chmod(tmp_path, 0o755)
+        os.chmod(tmp_path / "answer.json", 0o644)
+        os.chmod(schema, 0o644)
+
+
+def test_the_review_wrappers_keep_their_names(tmp_path):
+    (tmp_path / "x.txt").write_text("1")
+    assert review._backup_outputs(tmp_path, 1) == {"files": 1}
+    assert (tmp_path / "logs" / "pre_review_1" / "list.json").is_file()
+    assert review._restore_outputs(tmp_path, 1)["unchanged"] == 1
+
+
+# ── the deep_research graph ──────────────────────────────────────────────
+
+
+def _graph(monkeypatch, tmp_path, c, behaviour, clock, names=("s1", "s2", "s3")):
+    """Run the deep_research graph with a scripted sub-graph: `behaviour(name, k, wd, n)` returns ("ok" | "cut" |
+    "cut_ok", seconds the step takes on the fake clock)."""
+    seen, executed = {}, []
+
+    def sub_graph(inp, context=None):
+        step, n = inp["step"], inp["step_number"]
+        k = seen[step.sub_task] = seen.get(step.sub_task, 0) + 1
+        executed.append(step.sub_task)
+        how, secs = behaviour(step.sub_task, k, tmp_path, n)
+        clock.t += secs
+        base = {"step_number": n, "current_code": EngineerResponse(python_code="print(1)", code_explanation="x"),
+                "execution_stdout": "ok", "attempts": 1}
+        (tmp_path / "data").mkdir(exist_ok=True)
+        (tmp_path / "data" / f"out_{n}.csv").write_text(f"{step.sub_task} {how}\n")
+        (tmp_path / "codebase").mkdir(exist_ok=True)
+        rc = 0 if how in ("ok", "cut_ok") else 1
+        (tmp_path / "codebase" / f"step_{n}.log").write_text(
+            f"# returncode={rc} timed_out=False elapsed=10.0s\n--- stdout ---\n\n--- stderr ---\n")
+        if how == "ok":
+            return {**base, "current_step_verdict": StepVerdict(fulfilled=True)}
+        return {**base, "deadline_reached": "workflow deadline: no time left",
+                "deadline_skipped": [{"what": "attempt", "step": n, "attempt": 2, "why": "no time"}],
+                "current_step_verdict": StepVerdict(fulfilled=False, unmet_requirements=["x"], feedback="x")}
+
+    def researcher(inp, context=None):
+        executed.append(inp["step"].sub_task)
+        return {"step_number": inp["step_number"], "attempts": 1, "current_report": "r",
+                "current_step_verdict": StepVerdict(fulfilled=True)}
+
+    monkeypatch.setattr(dr, "self_debug_graph", types.SimpleNamespace(invoke=sub_graph))
+    monkeypatch.setattr(dr, "researcher_graph", types.SimpleNamespace(invoke=researcher))
+    monkeypatch.setattr(dr, "adaptive_review", lambda state, runtime: {})
+    plan = Plan(sub_tasks=[_step(n) for n in names])
+    final = build_deep_research_graph().invoke({"plan": plan, "work_dir": str(tmp_path)}, context=c,
+                                               config={"recursion_limit": 60})
+    status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    return final, status, executed
+
+
+def test_a_step_that_cannot_start_stops_the_run_with_a_stop_for_resources(monkeypatch, tmp_path, clock):
+    c = ctx(left=6000)
+    final, status, executed = _graph(monkeypatch, tmp_path, c, lambda name, k, wd, n: ("ok", 2500), clock)
+    # s1 ends at 2500 s (3500 left), s2 at 5000 s (1000 left < 1230): s3 does not start.
+    assert executed == ["s1", "s2"]
+    assert status["status"] == "needs_resources"
+    nr = status["needs_resources"]
+    assert nr["limit"] == "workflow_deadline" and nr["reason"] == "workflow deadline" and nr["step"] == 3
+    assert nr["current"] == 6120 and nr["suggested"] > nr["current"] and nr["unit"] == "s"
+    assert status["deadline"]["status"] == "deadline" and status["deadline"]["completed_steps"] == [1, 2]
+    assert status["deadline"]["skipped"][-1]["what"] == "step" and status["deadline"]["skipped"][-1]["step"] == 3
+    rec = json.loads((tmp_path / "logs" / "deadline.json").read_text())
+    run = json.loads((tmp_path / "logs" / "deep_research_run.json").read_text())
+    assert rec["status"] == "deadline" and run["status"] == "deadline"
+    # The estimate is the step budget of s3: 3 x 2700 s of loops + one 1800 s run.
+    assert rec["estimate_s"] == 3 * 2700 + 1800 and rec["estimate_parts"] == [{"step": 3, "budget_s": 9900}]
+    # The outputs of the completed steps stay.
+    assert (tmp_path / "data" / "out_2.csv").read_text() == "s2 ok\n"
+
+
+def test_a_step_cut_short_is_rolled_back_unless_its_last_run_exited_0(monkeypatch, tmp_path, clock):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "out_2.csv").write_text("before step 2\n")
+    c = ctx(left=50000)
+    final, status, executed = _graph(monkeypatch, tmp_path, c,
+                                     lambda name, k, wd, n: ("cut" if name == "s2" else "ok", 100), clock)
+    assert executed == ["s1", "s2"]
+    cut = final["step_outcomes"][-1]["deadline_cut"]
+    assert cut["kept"] is False and cut["rolled_back_to"] == "pre_step_2"
+    assert (tmp_path / "data" / "out_2.csv").read_text() == "before step 2\n"
+    assert status["status"] == "needs_resources" and status["deadline"]["cut_step"]["step"] == 2
+    assert {"what": "attempt", "step": 2, "attempt": 2, "why": "no time"} in status["deadline"]["skipped"]
+    # The estimate is the step's own budget less the time it used, plus s3's.
+    assert status["deadline"]["estimate_parts"][0] == {"step": 2, "unspent_s": 9900 - 100}
+
+
+def test_a_step_cut_short_after_a_clean_run_keeps_its_outputs(monkeypatch, tmp_path, clock):
+    c = ctx(left=50000)
+    final, status, executed = _graph(monkeypatch, tmp_path, c,
+                                     lambda name, k, wd, n: ("cut_ok" if name == "s2" else "ok", 100), clock)
+    cut = final["step_outcomes"][-1]["deadline_cut"]
+    assert cut["kept"] is True and (tmp_path / "data" / "out_2.csv").read_text() == "s2 cut_ok\n"
+    assert final["step_outcomes"][-1]["fulfilled"] is False
+
+
+def test_a_redo_that_cannot_start_stops_at_the_deadline(monkeypatch, tmp_path, clock):
+    import test_step_redo as R
+
+    c = ctx(left=3000, max_n_attempts=3)
+
+    def sub_graph(inp, context=None):
+        n = inp["step_number"]
+        if inp["step"].sub_task == "s2":
+            R._write_loop(tmp_path, n, 1, compactions=12)            # going in circles: a redo is decided
+            clock.t += 2000
+            return {"step_number": n, "attempts": 3, "current_code": EngineerResponse(python_code="x",
+                                                                                      code_explanation="x"),
+                    "execution_stdout": "", "current_step_verdict": StepVerdict(
+                        fulfilled=False, unmet_requirements=["x"], feedback="x")}
+        return {"step_number": n, "attempts": 1, "current_step_verdict": StepVerdict(fulfilled=True),
+                "current_code": EngineerResponse(python_code="x", code_explanation="x"), "execution_stdout": "ok"}
+
+    monkeypatch.setattr(dr, "self_debug_graph", types.SimpleNamespace(invoke=sub_graph))
+    monkeypatch.setattr(dr, "adaptive_review", lambda state, runtime: {})
+    calls = {"n": 0}
+    monkeypatch.setattr(dr, "chat_model", lambda *a, **k: calls.__setitem__("n", calls["n"] + 1))
+    plan = Plan(sub_tasks=[_step("s1"), _step("s2"), _step("s3")])
+    build_deep_research_graph().invoke({"plan": plan, "work_dir": str(tmp_path)}, context=c,
+                                       config={"recursion_limit": 60})
+    status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    assert calls["n"] == 0                                  # the replanner was never asked
+    assert status["status"] == "needs_resources" and status["deadline"]["skipped"][-1]["what"] == "redo"
+
+
+# ── without a deadline ───────────────────────────────────────────────────
+
+
+def _forbid(monkeypatch):
+    for name in ("now", "remaining", "can_start", "attempt_wall", "run_timeout", "step_context", "review_fits",
+                 "stop_record"):
+        monkeypatch.setattr(D, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("deadline used")))
+
+
+def test_without_a_deadline_the_clock_is_never_read(monkeypatch, tmp_path):
+    import test_step_redo as R
+
+    _forbid(monkeypatch)
+    final, status, executed, _ = R._harness(monkeypatch, tmp_path, R._ctx(),
+                                            lambda name, k: "circles" if name == "s2" else "ok")
+    assert status["status"] == "complete" and "deadline" not in status
+    assert not (tmp_path / "logs" / "deadline.json").exists()
+    assert not list((tmp_path / "logs").glob("pre_step_*"))
+    assert all("wall_s" not in o for o in final["step_outcomes"])
+
+
+def test_without_a_deadline_the_prompts_and_budgets_are_those_of_before(monkeypatch, tmp_path):
+    from cmbagent_lg.self_debug import loop_engineer as L
+    from cmbagent_lg.self_debug.prompts import loop_engineer_instructions
+
+    seen = []
+    monkeypatch.setattr(L, "run_loop", lambda loop_ctx, system, *a, **k: (
+        seen.append((loop_ctx, system)), {"final_text": "", "stop": "done", "tokens": 0, "wall_s": 1.0})[1])
+    st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}
+    for c in (PlanContext(main_task="t", engineer_mode="loop"),
+              PlanContext(main_task="t", engineer_mode="loop", workflow_deadline=None)):
+        sd._loop_engineer_attempt(st, types.SimpleNamespace(context=c), "", 1, None, [])
+    (c1, s1), (c2, s2) = seen
+    assert s1 == s2 and c1 == c2
+    facts = {"script_path": "codebase/step_1.py", "scratch_dir": "codebase/step_1_scratch", "shell_timeout": 60,
+             "shell_timeout_max": 120, "max_lines": 2000, "max_kb": 50, "max_tool_calls": 10, "max_wall_min": 5}
+    base = PlanContext(main_task="t", engineer_mode="loop")
+    assert loop_engineer_instructions(base, _step(), "", facts) == loop_engineer_instructions(
+        PlanContext(main_task="t", engineer_mode="loop", workflow_deadline=None), _step(), "", facts)
+
+
+def test_without_a_deadline_the_records_are_those_of_before(tmp_path):
+    outcomes = [{"step_number": 1, "fulfilled": True}]
+    plan = Plan(sub_tasks=[_step()])
+    dr._checkpoint(str(tmp_path / "a"), plan, outcomes, ["a"], ctx=PlanContext(main_task="t"))
+    dr._checkpoint(str(tmp_path / "b"), plan, outcomes, ["a"], ctx=PlanContext(main_task="t"), deadline=None)
+    for name in ("analysis_status.json", "deep_research_run.json"):
+        a = json.loads((tmp_path / "a" / "logs" / name).read_text())
+        b = json.loads((tmp_path / "b" / "logs" / name).read_text())
+        a.pop("updated_at", None), b.pop("updated_at", None)
+        assert a == b and "deadline" not in a
+    s1, s2 = persistence.analysis_status(plan, outcomes), persistence.analysis_status(plan, outcomes, None, None)
+    s1.pop("updated_at"), s2.pop("updated_at")
+    assert s1 == s2
+
+
+def test_a_review_fix_step_cut_short_is_rolled_back_to_the_review_backup(tmp_path, clock):
+    (tmp_path / "answer.json").write_text('{"q": 1}')
+    review.backup_outputs(tmp_path, "pre_review_1")
+    (tmp_path / "answer.json").write_text('{"q": "half-fixed"}')
+    fix = Step(sub_task="check the findings", sub_task_agent="engineer", bullet_points=["x"], kind="review")
+    state = {"plan": Plan(sub_tasks=[_step(), fix]), "work_dir": str(tmp_path), "review_rounds_done": 1}
+    outcome = {"step_number": 2, "fulfilled": False}
+    dr._deadline_fields(state, fix, 2, {"deadline_reached": "workflow deadline"}, outcome, clock.t - 50)
+    assert outcome["deadline_cut"]["rolled_back_to"] == "pre_review_1" and outcome["wall_s"] == 50
+    assert (tmp_path / "answer.json").read_text() == '{"q": 1}'
+    # The independent review leaves a step the deadline cut alone (no second restore, no new round).
+    st = {**state, "step_index": 3, "step_outcomes": [{"step_number": 1, "fulfilled": True}, outcome]}
+    assert review.independent_review(st, types.SimpleNamespace(context=ctx(left=10, final_review=True))) == {}
+
+
+def test_the_adaptive_review_is_not_asked_when_no_step_can_start(clock, monkeypatch):
+    monkeypatch.setattr(dr, "chat_model", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked")))
+    st = {"plan": Plan(sub_tasks=[_step("a"), _step("b")]), "step_index": 2,
+          "step_outcomes": [{"step_number": 1, "fulfilled": True}], "step_summaries": ["a"]}
+    assert "adaptive_review" not in dr.adaptive_review(st, types.SimpleNamespace(context=ctx(left=100)))
+    assert dr.route_after_review(st, types.SimpleNamespace(context=ctx(left=100))) == "deadline_stop"

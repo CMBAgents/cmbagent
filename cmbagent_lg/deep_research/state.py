@@ -46,6 +46,12 @@ class DeepResearchState(TypedDict, total=False):
     # Steps that ran out of budget and were revised (`nodes.redo_step`, workflow layer only): one record per try that
     # failed {step, goal, round, reason, evidence, replaced_by, outcome}; also `logs/redo_history.json`.
     redo_history: List[dict]
+    # The workflow deadline (`workflow/deadline.py`), only with `PlanContext.workflow_deadline`: when the first step
+    # started, what the deadline skipped ({"what", ...}: an attempt, a redo, a replan, a review round, a step), and the
+    # record of the stop at the deadline (`deadline.stop_record`).
+    workflow_started_at: float
+    deadline_events: List[dict]
+    deadline_stop: dict
 
     # The independent review (`workflow/review.py`): reviews done, whether the last one inserted a step, whether
     # a round ended without a verdict from any model (the work then went on unreviewed), and whether the review
