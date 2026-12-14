@@ -2289,7 +2289,7 @@ def _after_failed_review_step(state, ctx):
         summaries[-1] = f"### Step {n} (engineer): review check\n\n({note}; nothing of it is a result)"
     print(f"[independent_review] {note}; the run continues", file=sys.stderr, flush=True)
     try:
-        _checkpoint(state.get("work_dir"), state["plan"], outcomes, summaries)
+        _checkpoint(state.get("work_dir"), state["plan"], outcomes, summaries, ctx=ctx)
     except Exception:  # noqa: BLE001
         pass
     return {"step_outcomes": outcomes, "step_summaries": summaries, "review_rounds_done": rounds}
@@ -2352,13 +2352,13 @@ def _unavailable(state, ctx, why: str) -> dict:
         outcomes[-1].update(review_unavailable=True, review_unavailable_reason=why)
         out["step_outcomes"] = outcomes
         try:
-            _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []))
+            _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []), ctx=ctx)
         except Exception:  # noqa: BLE001
             pass
     return out
 
 
-def _clear_unavailable(state) -> tuple:
+def _clear_unavailable(state, ctx=None) -> tuple:
     """(state update, what was cleared) after a review that gave a verdict. An earlier review of this run may have
     ended without one and flagged a step's outcome (`_unavailable`); a resume that lost the round counter makes the
     review due again, and once it has answered the work is reviewed: the flag and its reason are taken off every
@@ -2375,7 +2375,7 @@ def _clear_unavailable(state) -> tuple:
     if not cleared:
         return ({"review_unavailable": False} if state.get("review_unavailable") else {}), []
     try:
-        _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []))
+        _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []), ctx=ctx)
     except Exception:  # noqa: BLE001
         pass
     return {"step_outcomes": outcomes, "review_unavailable": False}, cleared
@@ -2434,7 +2434,7 @@ def _partial(answered: list) -> dict:
     return out
 
 
-def _record_partial(state, cleared: dict, partial: dict) -> dict:
+def _record_partial(state, cleared: dict, partial: dict, ctx=None) -> dict:
     """The state update after a verdict "ok", for how much the review saw. After a partial review the outcome of
     the reviewed step gets `review_partial`, `review_partial_code`, `review_omitted_code`, `review_task_cut`,
     `review_not_seen`, `review_finding_candidates` (when there are any) and `review_partial_note`, the state
@@ -2457,7 +2457,7 @@ def _record_partial(state, cleared: dict, partial: dict) -> dict:
         if partial["finding_candidates"]:
             outcomes[-1]["review_finding_candidates"] = partial["finding_candidates"]
     try:
-        _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []))
+        _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []), ctx=ctx)
     except Exception:  # noqa: BLE001
         pass
     return {"step_outcomes": outcomes, "review_partial": bool(partial.get("review_partial"))}
@@ -2503,7 +2503,7 @@ def _review_round(state, ctx):
         if m and m not in models:
             models.append(m)
     # A verdict where an earlier review of this run had none: the stale flag goes, the round's record keeps why.
-    cleared, earlier = _clear_unavailable(state) if verdict != NO_VERDICT else ({}, [])
+    cleared, earlier = _clear_unavailable(state, ctx) if verdict != NO_VERDICT else ({}, [])
     partial = _partial(answered)
     try:
         logs.mkdir(parents=True, exist_ok=True)
@@ -2531,7 +2531,7 @@ def _review_round(state, ctx):
         # Nothing to check: no further review either (the work has not changed since). An ok of a review that did
         # not see everything is recorded as that.
         return {**cleared, "review_rounds_done": int(getattr(ctx, "review_rounds", 2)),
-                **_record_partial(state, cleared, partial)}
+                **_record_partial(state, cleared, partial, ctx)}
     backup = _backup_outputs(state["work_dir"], k)
     if "skipped" in backup:
         # Without a backup a failed fix could not be undone: the findings are recorded, not applied.

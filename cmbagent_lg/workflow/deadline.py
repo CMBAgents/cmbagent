@@ -255,7 +255,7 @@ def stop_record(ctx, state: dict, why: str, started_at: Optional[float]) -> dict
              "evidence": (f"stopped at the workflow deadline ({why}); {len(done)} of {len(tasks)} step(s) completed; "
                           f"the step and review budgets left unspent come to about {estimate:.0f} s")}
     return {"status": "deadline", "deadline": float(ctx.workflow_deadline), "stopped_at": round(now(), 1),
-            "why": why, "completed_steps": done, "cut_step": dict(cut.get("deadline_cut") or {},
+            "stopped_at_step": step_at, "why": why, "completed_steps": done, "cut_step": dict(cut.get("deadline_cut") or {},
                                                                   step=cut.get("step_number")) if cut else None,
             "skipped": list(state.get("deadline_events") or []), "review_rounds_done": done_rounds,
             "estimate_s": round(estimate), "estimate_parts": parts, "needs_resources": needs}

@@ -83,8 +83,10 @@ def _checkpoint(work_dir, plan, outcomes, summaries, ctx=None, deadline=None) ->
     except Exception as e:  # noqa: BLE001 — checkpointing must not crash the run
         print(f"[deep_research] checkpoint write failed: {e}", file=sys.stderr, flush=True)
     try:
-        if deadline:
-            save_analysis_status(work_dir, plan, outcomes, data_pack=pack, deadline=deadline)
+        wd_value = getattr(ctx, "workflow_deadline", None) if ctx is not None else None
+        if deadline or wd_value is not None:
+            save_analysis_status(work_dir, plan, outcomes, data_pack=pack, deadline=deadline,
+                                 workflow_deadline=wd_value)
         else:
             save_analysis_status(work_dir, plan, outcomes, data_pack=pack)
     except Exception as e:  # noqa: BLE001

@@ -279,15 +279,19 @@ def test_a_step_that_cannot_start_stops_the_run_with_a_stop_for_resources(monkey
     final, status, executed = _graph(monkeypatch, tmp_path, c, lambda name, k, wd, n: ("ok", 2500), clock)
     # s1 ends at 2500 s (3500 left), s2 at 5000 s (1000 left < 1230): s3 does not start.
     assert executed == ["s1", "s2"]
-    assert status["status"] == "needs_resources"
+    assert status["status"] == "deadline" and status["deadline"] is True
+    assert status["workflow_deadline"] == c.workflow_deadline and status["deadline_reached_at"] == T0 + 5000
+    assert status["stopped_at_step"] == 3 and status["halted_at_step"] == 3 and status["last_completed_step"] == 2
+    assert status["n_steps"] == 3 and status["n_fulfilled"] == 2 and "workflow deadline" in status["reason"]
     nr = status["needs_resources"]
     assert nr["limit"] == "workflow_deadline" and nr["reason"] == "workflow deadline" and nr["step"] == 3
     assert nr["current"] == 6120 and nr["suggested"] > nr["current"] and nr["unit"] == "s"
-    assert status["deadline"]["status"] == "deadline" and status["deadline"]["completed_steps"] == [1, 2]
-    assert status["deadline"]["skipped"][-1]["what"] == "step" and status["deadline"]["skipped"][-1]["step"] == 3
+    stop = status["deadline_stop"]
+    assert stop["status"] == "deadline" and stop["completed_steps"] == [1, 2]
+    assert stop["skipped"][-1]["what"] == "step" and stop["skipped"][-1]["step"] == 3
     rec = json.loads((tmp_path / "logs" / "deadline.json").read_text())
     run = json.loads((tmp_path / "logs" / "deep_research_run.json").read_text())
-    assert rec["status"] == "deadline" and run["status"] == "deadline"
+    assert rec["status"] == "deadline" and run["status"] == "deadline" and run["deadline_stop"]["stopped_at_step"] == 3
     # The estimate is the step budget of s3: 3 x 2700 s of loops + one 1800 s run.
     assert rec["estimate_s"] == 3 * 2700 + 1800 and rec["estimate_parts"] == [{"step": 3, "budget_s": 9900}]
     # The outputs of the completed steps stay.
@@ -304,10 +308,11 @@ def test_a_step_cut_short_is_rolled_back_unless_its_last_run_exited_0(monkeypatc
     cut = final["step_outcomes"][-1]["deadline_cut"]
     assert cut["kept"] is False and cut["rolled_back_to"] == "pre_step_2"
     assert (tmp_path / "data" / "out_2.csv").read_text() == "before step 2\n"
-    assert status["status"] == "needs_resources" and status["deadline"]["cut_step"]["step"] == 2
-    assert {"what": "attempt", "step": 2, "attempt": 2, "why": "no time"} in status["deadline"]["skipped"]
+    assert status["status"] == "deadline" and status["deadline_stop"]["cut_step"]["step"] == 2
+    assert status["stopped_at_step"] == 2 and status["halted_at_step"] == 2 and status["last_completed_step"] == 1
+    assert {"what": "attempt", "step": 2, "attempt": 2, "why": "no time"} in status["deadline_stop"]["skipped"]
     # The estimate is the step's own budget less the time it used, plus s3's.
-    assert status["deadline"]["estimate_parts"][0] == {"step": 2, "unspent_s": 9900 - 100}
+    assert status["deadline_stop"]["estimate_parts"][0] == {"step": 2, "unspent_s": 9900 - 100}
 
 
 def test_a_step_cut_short_after_a_clean_run_keeps_its_outputs(monkeypatch, tmp_path, clock):
@@ -345,7 +350,7 @@ def test_a_redo_that_cannot_start_stops_at_the_deadline(monkeypatch, tmp_path, c
                                        config={"recursion_limit": 60})
     status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
     assert calls["n"] == 0                                  # the replanner was never asked
-    assert status["status"] == "needs_resources" and status["deadline"]["skipped"][-1]["what"] == "redo"
+    assert status["status"] == "deadline" and status["deadline_stop"]["skipped"][-1]["what"] == "redo"
 
 
 # ── without a deadline ───────────────────────────────────────────────────
@@ -425,3 +430,28 @@ def test_the_adaptive_review_is_not_asked_when_no_step_can_start(clock, monkeypa
           "step_outcomes": [{"step_number": 1, "fulfilled": True}], "step_summaries": ["a"]}
     assert "adaptive_review" not in dr.adaptive_review(st, types.SimpleNamespace(context=ctx(left=100)))
     assert dr.route_after_review(st, types.SimpleNamespace(context=ctx(left=100))) == "deadline_stop"
+
+
+def test_with_a_deadline_not_reached_the_status_says_so(tmp_path, clock):
+    outcomes = [{"step_number": 1, "fulfilled": True}, {"step_number": 2, "fulfilled": True}]
+    plan = Plan(sub_tasks=[_step("a"), _step("b"), _step("c")])
+    c = ctx(left=5000)
+    dr._checkpoint(str(tmp_path), plan, outcomes, ["a", "b"], ctx=c)
+    st = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    assert st["status"] == "in_progress" and st["deadline"] is False
+    assert st["workflow_deadline"] == c.workflow_deadline and st["last_completed_step"] == 2
+    assert "deadline_reached_at" not in st and "stopped_at_step" not in st and "deadline_stop" not in st
+
+
+def test_the_reviews_checkpoints_keep_the_deadline_fields(tmp_path, clock):
+    from test_workflow import ENG, _run_dir, _state
+
+    wd = _run_dir(tmp_path)
+    fix = Step(sub_task="check", sub_task_agent="engineer", bullet_points=["x"], kind="review")
+    review.backup_outputs(wd, "pre_review_1")
+    st = {**_state(wd, [ENG, fix]), "step_index": 3, "review_rounds_done": 1,
+          "step_outcomes": [{"step_number": 1, "fulfilled": True}, {"step_number": 2, "fulfilled": False}],
+          "step_summaries": ["a", "b"]}
+    review.independent_review(st, types.SimpleNamespace(context=ctx(left=50000, final_review=True)))
+    status = json.loads((wd / "logs" / "analysis_status.json").read_text())
+    assert status["deadline"] is False and "workflow_deadline" in status

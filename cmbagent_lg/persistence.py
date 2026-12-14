@@ -27,7 +27,7 @@ previously had no such signal: a halted run's step-summary dump was written as
 `results.md` and consumed as if it were a report (298 of 465 iterations of one fleet run).
 
     {
-      "status":           "in_progress" | "halted" | "needs_resources" | "complete",
+      "status":           "in_progress" | "halted" | "needs_resources" | "deadline" | "complete",
       "n_steps":          <int>   number of steps in the plan being executed,
       "n_outcomes":       <int>   number of steps that have finished (any verdict),
       "n_fulfilled":      <int>   number of finished steps judged fulfilled,
@@ -102,15 +102,21 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          that redo a step which ran out of budget; the
                                          failed tries are in `logs/redo_history.json`.
                                          Additive — never changes `status`,
-      "deadline":         present ONLY after a stop at the workflow deadline
-                                         (`PlanContext.workflow_deadline`): {"status": "deadline",
-                                         "deadline", "stopped_at", "why", "completed_steps",
-                                         "cut_step", "skipped", "review_rounds_done",
-                                         "estimate_s", "estimate_parts"}. The status is then
-                                         "needs_resources" with limit "workflow_deadline",
-                                         reason "workflow deadline", `current` the seconds the
-                                         deadline allowed and `suggested` those plus the
-                                         estimate,
+      "deadline":         present ONLY with a workflow deadline (`PlanContext.workflow_deadline`), with
+      "workflow_deadline", "last_completed_step": whether the deadline was reached (bool), the
+                                         value given (UNIX time) and the highest fulfilled step (None
+                                         before one); once it was reached also
+      "deadline_reached_at", "stopped_at_step", "deadline_stop": the UNIX time of the stop, the
+                                         step cut short or not started, and the stop's record
+                                         {"status": "deadline", "deadline", "stopped_at", "why",
+                                         "completed_steps", "cut_step", "skipped",
+                                         "review_rounds_done", "estimate_s", "estimate_parts"}.
+                                         The status is then "deadline", `reason` the stop's reason,
+                                         `halted_at_step` the first unfulfilled step (else
+                                         `stopped_at_step`), and `needs_resources` the stop for
+                                         resources: limit "workflow_deadline", reason "workflow
+                                         deadline", `current` the seconds the deadline allowed,
+                                         `suggested` those plus the estimate,
       "updated_at":       <ISO-8601 UTC timestamp>
     }
 
@@ -136,6 +142,8 @@ previously had no such signal: a halted run's step-summary dump was written as
                   operator must raise before the analysis is run again. It is not a
                   failure to retry as it is. `halted_at_step`, `attempts` and `reason`
                   describe that step as for "halted";
+  * "deadline"    when the analysis stopped at the workflow deadline (`PlanContext.workflow_deadline`,
+                  `workflow/deadline.py`); `needs_resources` names the time it would have needed;
   * "in_progress" otherwise — including a run that crashed or was killed mid-way,
                   since the file is only ever advanced by a checkpoint. A consumer
                   MUST treat anything other than "complete" as not done.
@@ -223,7 +231,7 @@ def save_deep_research_summary(
                 "step_summaries": step_summaries or [],
                 **({"data_pack": data_pack} if data_pack is not None else {}),
                 # Only after a stop at the workflow deadline: "status": "deadline" and the stop's record.
-                **({"status": "deadline", "deadline": deadline} if deadline else {}),
+                **({"status": "deadline", "deadline_stop": deadline} if deadline else {}),
             },
             indent=2,
         )
@@ -232,7 +240,7 @@ def save_deep_research_summary(
 
 
 def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] = None,
-                    deadline: Optional[dict] = None) -> dict:
+                    deadline: Optional[dict] = None, workflow_deadline: Optional[float] = None) -> dict:
     """The status record described in the module docstring, computed from the plan and
     the per-step outcomes (`{"step_number", "fulfilled", "attempts", "reason", ...}`).
     Pure; never raises on malformed outcomes (missing keys read as unfulfilled/None)."""
@@ -248,10 +256,11 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
     needs = next((o.get("needs_resources") for o in outcomes
                   if isinstance(o, dict) and not o.get("fulfilled") and o.get("needs_resources")), None)
     if deadline:
-        # The analysis stopped at the workflow deadline (`workflow/deadline.py`): a stop for resources, so that a
-        # caller's needs_resources state picks it up; the stop's record is `deadline`.
+        # The analysis stopped at the workflow deadline (`workflow/deadline.py`): status "deadline", with the
+        # needs_resources object (limit "workflow_deadline") and the stop's record (`deadline_stop`).
         needs = deadline.get("needs_resources") or {"limit": "workflow_deadline", "reason": "workflow deadline"}
-    if needs:
+        status = "deadline"
+    elif needs:
         status = "needs_resources"
     elif halted is not None:
         status = "halted"
@@ -267,6 +276,9 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
     if halted is not None and halted_step is None:
         halted_step = outcomes.index(halted) + 1
     reason = _get("reason")
+    if deadline:
+        halted_step = halted_step if halted_step is not None else deadline.get("stopped_at_step")
+        reason = deadline.get("why") or "workflow deadline"
     unreviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
                   if isinstance(o, dict) and o.get("review_unavailable")]
     partly_reviewed = [o.get("step_number", i + 1) for i, o in enumerate(outcomes)
@@ -312,21 +324,39 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
         **({"redone_steps": redone} if redone else {}),
         # Only with a data pack (`PlanContext.data_pack`): its name, version, content hash and use.
         **({"data_pack": data_pack} if data_pack is not None else {}),
-        # Only after a stop at the workflow deadline (`PlanContext.workflow_deadline`): the stop's record.
-        **({"deadline": {k: v for k, v in deadline.items() if k != "needs_resources"}} if deadline else {}),
+        # Only with a workflow deadline (`PlanContext.workflow_deadline`): whether it was reached, the value given,
+        # the last completed step, and, once it was reached, when, where and the stop's record.
+        **(_deadline_fields(outcomes, deadline, workflow_deadline)
+           if deadline or workflow_deadline is not None else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
+def _deadline_fields(outcomes: list, deadline: Optional[dict], workflow_deadline: Optional[float]) -> dict:
+    """The status fields of a run with a workflow deadline: `deadline` (reached or not), `workflow_deadline` (the value
+    given), `last_completed_step` (the highest fulfilled step, None before one), and, once reached,
+    `deadline_reached_at` (UNIX time), `stopped_at_step` and `deadline_stop` (the stop's record)."""
+    done = [o.get("step_number", i + 1) for i, o in enumerate(outcomes) if isinstance(o, dict) and o.get("fulfilled")]
+    out = {"deadline": bool(deadline),
+           "workflow_deadline": workflow_deadline if workflow_deadline is not None
+           else (deadline or {}).get("deadline"),
+           "last_completed_step": max(done) if done else None}
+    if deadline:
+        out.update(deadline_reached_at=deadline.get("stopped_at"), stopped_at_step=deadline.get("stopped_at_step"),
+                   deadline_stop={k: v for k, v in deadline.items() if k != "needs_resources"})
+    return out
+
+
 def save_analysis_status(work_dir: str | Path, plan: Plan, step_outcomes: list,
-                         data_pack: Optional[dict] = None, deadline: Optional[dict] = None) -> Path:
+                         data_pack: Optional[dict] = None, deadline: Optional[dict] = None,
+                         workflow_deadline: Optional[float] = None) -> Path:
     """Write `{work_dir}/logs/analysis_status.json` (see the module docstring for the
     contract). Written atomically (tmp + rename) so a reader never sees a torn file."""
     out_dir = Path(work_dir).expanduser() / "logs"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / ANALYSIS_STATUS_FILENAME
     tmp = out.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes, data_pack, deadline), indent=2))
+    tmp.write_text(json.dumps(analysis_status(plan, step_outcomes, data_pack, deadline, workflow_deadline), indent=2))
     tmp.replace(out)
     return out
 
