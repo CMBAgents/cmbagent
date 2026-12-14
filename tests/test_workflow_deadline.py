@@ -12,6 +12,7 @@ changes. Every rule is tested with a fake clock; no model is called and no netwo
 """
 
 import json
+from pathlib import Path
 import os
 import sys
 import time
@@ -279,7 +280,7 @@ def test_a_step_that_cannot_start_stops_the_run_with_a_stop_for_resources(monkey
     final, status, executed = _graph(monkeypatch, tmp_path, c, lambda name, k, wd, n: ("ok", 2500), clock)
     # s1 ends at 2500 s (3500 left), s2 at 5000 s (1000 left < 1230): s3 does not start.
     assert executed == ["s1", "s2"]
-    assert status["status"] == "deadline" and status["deadline"] is True
+    assert status["status"] == "needs_resources" and status["deadline"] is True
     assert status["workflow_deadline"] == c.workflow_deadline and status["deadline_reached_at"] == T0 + 5000
     assert status["stopped_at_step"] == 3 and status["halted_at_step"] == 3 and status["last_completed_step"] == 2
     assert status["n_steps"] == 3 and status["n_fulfilled"] == 2 and "workflow deadline" in status["reason"]
@@ -308,7 +309,7 @@ def test_a_step_cut_short_is_rolled_back_unless_its_last_run_exited_0(monkeypatc
     cut = final["step_outcomes"][-1]["deadline_cut"]
     assert cut["kept"] is False and cut["rolled_back_to"] == "pre_step_2"
     assert (tmp_path / "data" / "out_2.csv").read_text() == "before step 2\n"
-    assert status["status"] == "deadline" and status["deadline_stop"]["cut_step"]["step"] == 2
+    assert status["status"] == "needs_resources" and status["deadline_stop"]["cut_step"]["step"] == 2
     assert status["stopped_at_step"] == 2 and status["halted_at_step"] == 2 and status["last_completed_step"] == 1
     assert {"what": "attempt", "step": 2, "attempt": 2, "why": "no time"} in status["deadline_stop"]["skipped"]
     # The estimate is the step's own budget less the time it used, plus s3's.
@@ -350,7 +351,7 @@ def test_a_redo_that_cannot_start_stops_at_the_deadline(monkeypatch, tmp_path, c
                                        config={"recursion_limit": 60})
     status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
     assert calls["n"] == 0                                  # the replanner was never asked
-    assert status["status"] == "deadline" and status["deadline_stop"]["skipped"][-1]["what"] == "redo"
+    assert status["status"] == "needs_resources" and status["deadline_stop"]["skipped"][-1]["what"] == "redo"
 
 
 # ── without a deadline ───────────────────────────────────────────────────
@@ -455,3 +456,32 @@ def test_the_reviews_checkpoints_keep_the_deadline_fields(tmp_path, clock):
     review.independent_review(st, types.SimpleNamespace(context=ctx(left=50000, final_review=True)))
     status = json.loads((wd / "logs" / "analysis_status.json").read_text())
     assert status["deadline"] is False and "workflow_deadline" in status
+
+
+def _caller_contract():
+    """The caller's `results_contract` module, loaded from the `denario` package found on the path without running
+    the package's own imports (which need the caller's whole environment); the test is skipped without one."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("denario")
+    paths = list(getattr(spec, "submodule_search_locations", None) or []) if spec else []
+    files = [Path(p) / "results_contract.py" for p in paths if (Path(p) / "results_contract.py").is_file()]
+    if not files:
+        pytest.skip("no denario package with results_contract.py on the path")
+    mod_spec = importlib.util.spec_from_file_location("_caller_results_contract", files[0])
+    mod = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_callers_needs_resources_reader_returns_the_deadline_stops_object(monkeypatch, tmp_path, clock):
+    """A caller that stops on status "needs_resources" (Denario's `results_contract.needs_resources`, when it is
+    importable) reads the deadline stop's object from a real deadline-stop analysis_status.json."""
+    contract = _caller_contract()
+    c = ctx(left=6000)
+    _graph(monkeypatch, tmp_path, c, lambda name, k, wd, n: ("ok", 2500), clock)
+    status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    needs = contract.needs_resources(status)
+    assert needs == status["needs_resources"] and needs["limit"] == "workflow_deadline"
+    assert needs["reason"] == "workflow deadline" and needs["step"] == 3 and needs["suggested"] > needs["current"]
+    assert "workflow_deadline" in contract.describe_needs_resources(needs)

@@ -27,7 +27,7 @@ previously had no such signal: a halted run's step-summary dump was written as
 `results.md` and consumed as if it were a report (298 of 465 iterations of one fleet run).
 
     {
-      "status":           "in_progress" | "halted" | "needs_resources" | "deadline" | "complete",
+      "status":           "in_progress" | "halted" | "needs_resources" | "complete",
       "n_steps":          <int>   number of steps in the plan being executed,
       "n_outcomes":       <int>   number of steps that have finished (any verdict),
       "n_fulfilled":      <int>   number of finished steps judged fulfilled,
@@ -111,7 +111,7 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          {"status": "deadline", "deadline", "stopped_at", "why",
                                          "completed_steps", "cut_step", "skipped",
                                          "review_rounds_done", "estimate_s", "estimate_parts"}.
-                                         The status is then "deadline", `reason` the stop's reason,
+                                         The status is then "needs_resources", `reason` the stop's reason,
                                          `halted_at_step` the first unfulfilled step (else
                                          `stopped_at_step`), and `needs_resources` the stop for
                                          resources: limit "workflow_deadline", reason "workflow
@@ -141,9 +141,9 @@ previously had no such signal: a halted run's step-summary dump was written as
                   did not deliver, and the `needs_resources` object names the budget an
                   operator must raise before the analysis is run again. It is not a
                   failure to retry as it is. `halted_at_step`, `attempts` and `reason`
-                  describe that step as for "halted";
-  * "deadline"    when the analysis stopped at the workflow deadline (`PlanContext.workflow_deadline`,
-                  `workflow/deadline.py`); `needs_resources` names the time it would have needed;
+                  describe that step as for "halted". It is also the status of a stop at the workflow deadline
+                  (`PlanContext.workflow_deadline`, `workflow/deadline.py`), with limit
+                  "workflow_deadline", `deadline` true and the stop's record in `deadline_stop`;
   * "in_progress" otherwise — including a run that crashed or was killed mid-way,
                   since the file is only ever advanced by a checkpoint. A consumer
                   MUST treat anything other than "complete" as not done.
@@ -256,11 +256,11 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
     needs = next((o.get("needs_resources") for o in outcomes
                   if isinstance(o, dict) and not o.get("fulfilled") and o.get("needs_resources")), None)
     if deadline:
-        # The analysis stopped at the workflow deadline (`workflow/deadline.py`): status "deadline", with the
-        # needs_resources object (limit "workflow_deadline") and the stop's record (`deadline_stop`).
+        # The analysis stopped at the workflow deadline (`workflow/deadline.py`): a stop for resources (limit
+        # "workflow_deadline"), so a caller that reads status "needs_resources" stops on it as on any other; the
+        # fields `deadline` (true) and `deadline_stop` (the stop's record) say it was the deadline.
         needs = deadline.get("needs_resources") or {"limit": "workflow_deadline", "reason": "workflow deadline"}
-        status = "deadline"
-    elif needs:
+    if needs:
         status = "needs_resources"
     elif halted is not None:
         status = "halted"
