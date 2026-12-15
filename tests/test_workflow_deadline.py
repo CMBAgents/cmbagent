@@ -169,8 +169,13 @@ def test_the_loop_attempt_gets_the_clipped_wall_budget(clock, tmp_path, monkeypa
     st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 0}
     sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx(left=2000)), "", 1, None, [])
     assert seen["wall"] == 2000 - 330 and "28 minutes" in seen["system"]
-    sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx()), "", 1, None, [])
-    assert seen["wall"] == 2700.0 and "45 minutes" in seen["system"]
+    out = sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx(left=2000)), "", 1, None, [])
+    assert out["deadline_clipped"] == [{"step": 1, "attempt": 1, "what": "loop wall budget",
+                                        "clipped_budget_s": 1670, "own_budget_s": 2700}]
+    out = sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx()), "", 1, None, [])
+    assert seen["wall"] == 2700.0 and "45 minutes" in seen["system"] and "deadline_clipped" not in out
+    out = sd._loop_engineer_attempt(st, types.SimpleNamespace(context=ctx(left=99999)), "", 1, None, [])
+    assert "deadline_clipped" not in out                         # the deadline did not shorten it
 
 
 def test_the_executors_timeout_is_the_time_left(clock, tmp_path):
@@ -180,6 +185,8 @@ def test_the_executors_timeout_is_the_time_left(clock, tmp_path):
     t = time.time()
     out = sd.executor(st, types.SimpleNamespace(context=ctx(left=2, engineer_mode="one_shot")))
     assert out["execution_timed_out"] is True and time.time() - t < 9
+    assert out["deadline_clipped"] == [{"step": 1, "attempt": 1, "what": "executor timeout", "clipped_budget_s": 2,
+                                        "own_budget_s": 1800}]
 
 
 # ── review rounds ────────────────────────────────────────────────────────
@@ -194,6 +201,11 @@ def test_a_review_round_that_cannot_finish_is_skipped_and_recorded(clock, tmp_pa
     assert out["review_rounds_done"] == 2 and out["deadline_events"][0]["what"] == "review round"
     rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
     assert rec["verdict"] == "skipped" and rec["skipped"] == "review skipped: workflow deadline"
+    # The skip is on the reviewed step's outcome and in both run records, next to review_unavailable_steps.
+    want = [{"round": 1, "after_step": 1, "reason": "workflow deadline", "seconds_left": 1000, "seconds_needed": 1830}]
+    assert out["step_outcomes"][-1]["review_skipped"] == want
+    for name in ("analysis_status.json", "deep_research_run.json"):
+        assert json.loads((wd / "logs" / name).read_text())["review_skipped"] == want, name
 
 
 # ── restore of a backup ──────────────────────────────────────────────────
@@ -485,3 +497,31 @@ def test_a_callers_needs_resources_reader_returns_the_deadline_stops_object(monk
     assert needs == status["needs_resources"] and needs["limit"] == "workflow_deadline"
     assert needs["reason"] == "workflow deadline" and needs["step"] == 3 and needs["suggested"] > needs["current"]
     assert "workflow_deadline" in contract.describe_needs_resources(needs)
+
+
+def test_the_run_records_list_the_budgets_the_deadline_clipped(monkeypatch, tmp_path, clock):
+    def sub_graph(inp, context=None):
+        n = inp["step_number"]
+        clip = [{"step": n, "attempt": 1, "what": "loop wall budget", "clipped_budget_s": 1000, "own_budget_s": 2700}]
+        return {"step_number": n, "attempts": 1, "current_step_verdict": StepVerdict(fulfilled=True),
+                "current_code": EngineerResponse(python_code="x", code_explanation="x"), "execution_stdout": "ok",
+                **({"deadline_clipped": clip} if n == 2 else {})}
+
+    monkeypatch.setattr(dr, "self_debug_graph", types.SimpleNamespace(invoke=sub_graph))
+    monkeypatch.setattr(dr, "adaptive_review", lambda state, runtime: {})
+    plan = Plan(sub_tasks=[_step("a"), _step("b")])
+    final = build_deep_research_graph().invoke({"plan": plan, "work_dir": str(tmp_path)},
+                                               context=ctx(left=50000), config={"recursion_limit": 30})
+    want = [{"step": 2, "attempt": 1, "what": "loop wall budget", "clipped_budget_s": 1000, "own_budget_s": 2700}]
+    assert final["step_outcomes"][1]["deadline_clipped"] == want
+    for name in ("analysis_status.json", "deep_research_run.json"):
+        rec = json.loads((tmp_path / "logs" / name).read_text())
+        assert rec["deadline_clipped"] == want and "review_skipped" not in rec, name
+    status = json.loads((tmp_path / "logs" / "analysis_status.json").read_text())
+    assert status["status"] == "complete" and status["deadline"] is False
+
+
+def test_without_a_deadline_there_are_no_skip_or_clip_lists():
+    assert persistence.deadline_lists([{"step_number": 1, "fulfilled": True}]) == {}
+    s = persistence.analysis_status(Plan(sub_tasks=[_step()]), [{"step_number": 1, "fulfilled": True}])
+    assert "review_skipped" not in s and "deadline_clipped" not in s

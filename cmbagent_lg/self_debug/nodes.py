@@ -382,6 +382,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
                                                          f"logs/{prev.name}")).strip()
         retry_block = note + "\n\n" + retry_block
     timeout = effective_code_execution_timeout(ctx, step)
+    clip_record = None
     if getattr(ctx, "workflow_deadline", None) is not None:
         # The attempt's wall budget is at most the time left less the run of the script that follows
         # (`workflow/deadline.py`); the prompt states the budget it has.
@@ -389,6 +390,8 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
 
         clipped = _deadline.attempt_wall(ctx, float(ctx.engineer_loop_max_wall_s), step, state.get("work_dir"), n)
         if clipped < float(ctx.engineer_loop_max_wall_s):
+            clip_record = {"step": n, "attempt": attempts, "what": "loop wall budget",
+                           "clipped_budget_s": round(clipped), "own_budget_s": round(float(ctx.engineer_loop_max_wall_s))}
             ctx = dataclasses.replace(ctx, engineer_loop_max_wall_s=clipped)
             print(f"[engineer] step {n} attempt {attempts}: wall budget {clipped:.0f} s (workflow deadline)",
                   file=sys.stderr, flush=True)
@@ -444,7 +447,9 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         run_timing.loop_done(ctx, state.get("work_dir"), n, attempts, res)
     except Exception:  # noqa: BLE001 - timing is a record, never a cause of failure
         pass
+    clip = {"deadline_clipped": list(state.get("deadline_clipped") or []) + [clip_record]} if clip_record else {}
     return {
+        **clip,
         "raw_engineer": explanation,
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
         "loop_final_run": final,
@@ -967,10 +972,15 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     n = state.get("step_number", 1)
     # Always a real number — an unset timeout does not mean "unbounded".
     timeout = effective_code_execution_timeout(ctx, step)
+    exec_clip = None
     if getattr(ctx, "workflow_deadline", None) is not None:
         from cmbagent_lg.workflow import deadline as _deadline
 
+        own = timeout
         timeout = _deadline.run_timeout(ctx, timeout)            # at most the time left (`workflow/deadline.py`)
+        if timeout < own:
+            exec_clip = {"step": n, "attempt": state.get("attempts", 0), "what": "executor timeout",
+                         "clipped_budget_s": int(timeout), "own_budget_s": int(own)}
     codebase = _codebase_dir(state)
 
     # Remote backend (opt-in): run on a guest agent so the engine/source stays off the
@@ -1139,6 +1149,9 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         fact = _initial_input_dir_empty(state, ctx, data_dir, data_baseline)
         if fact is not None:
             out["input_dir_empty"] = fact
+    if exec_clip is not None:
+        # The workflow deadline shortened this run's timeout (`workflow/deadline.py`).
+        out["deadline_clipped"] = list(state.get("deadline_clipped") or []) + [exec_clip]
     return out
 
 

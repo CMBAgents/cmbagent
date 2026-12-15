@@ -814,6 +814,8 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
     outcome["wall_s"] = round(_deadline.now() - started, 1)
     if sub_state.get("deadline_skipped"):
         outcome["deadline_skipped"] = list(sub_state["deadline_skipped"])
+    if sub_state.get("deadline_clipped"):
+        outcome["deadline_clipped"] = list(sub_state["deadline_clipped"])
     if outcome.get("fulfilled") or not sub_state.get("deadline_reached"):
         return
     wd = state.get("work_dir")

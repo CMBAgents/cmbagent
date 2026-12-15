@@ -102,6 +102,14 @@ previously had no such signal: a halted run's step-summary dump was written as
                                          that redo a step which ran out of budget; the
                                          failed tries are in `logs/redo_history.json`.
                                          Additive — never changes `status`,
+      "review_skipped":   present ONLY when it is not empty (workflow deadline): the review
+                        [{"round", "after_step", "reason", "seconds_left", "seconds_needed"}]
+                                         rounds the deadline left no time for, reason "workflow
+                                         deadline". Additive — never changes `status`,
+      "deadline_clipped": present ONLY when it is not empty (workflow deadline): the budgets
+                        [{"step", "attempt", "what", "clipped_budget_s", "own_budget_s"}]
+                                         the deadline shortened ("loop wall budget" of an attempt,
+                                         "executor timeout" of a run). Additive,
       "deadline":         present ONLY with a workflow deadline (`PlanContext.workflow_deadline`), with
       "workflow_deadline", "last_completed_step": whether the deadline was reached (bool), the
                                          value given (UNIX time) and the highest fulfilled step (None
@@ -230,6 +238,7 @@ def save_deep_research_summary(
                 ),
                 "step_summaries": step_summaries or [],
                 **({"data_pack": data_pack} if data_pack is not None else {}),
+                **deadline_lists(step_outcomes),
                 # Only after a stop at the workflow deadline: "status": "deadline" and the stop's record.
                 **({"status": "deadline", "deadline_stop": deadline} if deadline else {}),
             },
@@ -317,6 +326,8 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
         ],
         # Only when a review was due and unavailable: a run without the review writes the record of before.
         **({"review_unavailable_steps": unreviewed} if unreviewed else {}),
+        # Only with a workflow deadline that skipped a review round or shortened a budget (`deadline_lists`).
+        **deadline_lists(outcomes),
         # Only when a review answered "ok" on a prompt that did not show everything.
         **({"review_partial_steps": partly_reviewed} if partly_reviewed else {}),
         # Only with the workflow layer: the budget a step needs raised, and the steps that redo a failed one.
@@ -330,6 +341,19 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
            if deadline or workflow_deadline is not None else {}),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+def deadline_lists(outcomes: list) -> dict:
+    """What the workflow deadline cut back in a run, from the step outcomes, each list present only when not empty:
+    `review_skipped` ([{"round", "after_step", "reason": "workflow deadline", "seconds_left", "seconds_needed"}], the
+    review rounds the deadline left no time for) and `deadline_clipped` ([{"step", "attempt", "what" ("loop wall
+    budget" or "executor timeout"), "clipped_budget_s", "own_budget_s"}], the budgets it shortened)."""
+    skipped, clipped = [], []
+    for o in outcomes or []:
+        if isinstance(o, dict):
+            skipped += [dict(x) for x in o.get("review_skipped") or []]
+            clipped += [dict(x) for x in o.get("deadline_clipped") or []]
+    return {**({"review_skipped": skipped} if skipped else {}), **({"deadline_clipped": clipped} if clipped else {})}
 
 
 def _deadline_fields(outcomes: list, deadline: Optional[dict], workflow_deadline: Optional[float]) -> dict:

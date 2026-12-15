@@ -157,14 +157,18 @@ def step_context(ctx, steps_after: int, step=None, work_dir=None, n: Optional[in
     return dataclasses.replace(ctx, workflow_deadline=min(float(ctx.workflow_deadline), d))
 
 
+def review_need(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
+    """(seconds left, seconds a review round needs): the review call (`review_call_timeout_s`), a minimal fix step
+    (`deadline_min_attempt_s`) and an executor run of the reviewed step's script (`final_run_reserve`)."""
+    call = getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S
+    return remaining(ctx), float(call) + min_attempt(ctx) + final_run_reserve(ctx, step, work_dir, n)
+
+
 def review_fits(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
-    """(True, "") when `remaining` covers a review round: the review call (`review_call_timeout_s`), a minimal fix
-    step (`deadline_min_attempt_s`) and an executor run of the reviewed step's script (`final_run_reserve`)."""
+    """(True, "") when `remaining` covers a review round (`review_need`); else (False, why)."""
     if not on(ctx):
         return True, ""
-    call = getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S
-    need = float(call) + min_attempt(ctx) + final_run_reserve(ctx, step, work_dir, n)
-    left = remaining(ctx)
+    left, need = review_need(ctx, work_dir, n, step)
     if left >= need:
         return True, ""
     return False, (f"workflow deadline: {max(left, 0):.0f} s left, less than the {need:.0f} s a review round needs "

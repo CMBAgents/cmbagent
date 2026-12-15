@@ -2227,6 +2227,9 @@ def _deadline_skip(state, ctx, n: int, k: int) -> Optional[dict]:
     ok, why = _deadline.review_fits(ctx, state.get("work_dir"), n, step)
     if ok:
         return None
+    left, need = _deadline.review_need(ctx, state.get("work_dir"), n, step)
+    skipped = {"round": k, "after_step": n, "reason": "workflow deadline", "seconds_left": round(max(left, 0.0)),
+               "seconds_needed": round(need)}
     logs = Path(state["work_dir"]) / "logs"
     try:
         logs.mkdir(parents=True, exist_ok=True)
@@ -2239,7 +2242,21 @@ def _deadline_skip(state, ctx, n: int, k: int) -> Optional[dict]:
           file=sys.stderr, flush=True)
     events = list(state.get("deadline_events") or []) + [{"what": "review round", "round": k, "after_step": n,
                                                           "why": why}]
-    return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2)), "deadline_events": events}
+    out: dict = {"review_rounds_done": int(getattr(ctx, "review_rounds", 2)), "deadline_events": events}
+    # The reviewed step's outcome carries the skip, so the run records list it (`review_skipped`), whatever the
+    # run's end.
+    outcomes = [dict(o) if isinstance(o, dict) else o for o in (state.get("step_outcomes") or [])]
+    if outcomes and isinstance(outcomes[-1], dict):
+        outcomes[-1]["review_skipped"] = list(outcomes[-1].get("review_skipped") or []) + [skipped]
+        out["step_outcomes"] = outcomes
+        try:
+            from cmbagent_lg.deep_research.nodes import _checkpoint
+
+            _checkpoint(state.get("work_dir"), state["plan"], outcomes, list(state.get("step_summaries") or []),
+                        ctx=ctx)
+        except Exception:  # noqa: BLE001 - a record, never a cause of failure
+            pass
+    return out
 
 
 def _note_round(logs: Path, k: int, extra: dict) -> None:
