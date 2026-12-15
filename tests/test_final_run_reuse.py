@@ -140,30 +140,38 @@ def test_the_setting_reaches_the_loop(tmp_path, monkeypatch):
     assert res["final_runs"] == 2 and "reused_final_runs" not in res
 
 
-LINE = ("    - A check that recomputes the whole result costs as much as the run itself: check a subset, or invariants "
-        "of the\n      outputs, unless recomputing everything is the point of the check.\n")
+LINES = ("- A check that recomputes the whole result costs as much as the run itself: check a subset, or invariants of "
+         "the\n  outputs, unless recomputing everything is the point of the check.\n"
+         "- Put the checks that support the delivered values in the step's script and print their results: checks run "
+         "in\n  separate scripts are not seen by the evaluator of the step.\n")
 
 
-def test_the_prompt_gains_one_line_and_nothing_else(monkeypatch):
+def test_the_prompt_gains_its_lines_and_nothing_else(monkeypatch):
     from cmbagent_lg.planning.schemas import Step
     from cmbagent_lg.self_debug import prompts as P
 
     habits = P.LOOP_ENGINEER_YAML["habits"]
-    assert habits.count("recomputes the whole result") == 1
+    assert habits.count(LINES) == 1
     facts = {"script_path": "codebase/step_1.py", "scratch_dir": "codebase/step_1_scratch", "shell_timeout": 60,
              "shell_timeout_max": 120, "max_lines": 2000, "max_kb": 50, "max_tool_calls": 10, "max_wall_min": 5}
     step = Step(sub_task="s", sub_task_agent="engineer", bullet_points=["b"])
     c = PlanContext(main_task="t", engineer_mode="loop")
     now = P.loop_engineer_instructions(c, step, "", facts)
-    old_habits = habits.replace(LINE.replace("    - ", "- ", 1).replace("\n      ", "\n  "), "")
-    assert old_habits != habits
-    monkeypatch.setitem(P.LOOP_ENGINEER_YAML, "habits", old_habits)
+    monkeypatch.setitem(P.LOOP_ENGINEER_YAML, "habits", habits.replace(LINES, ""))
     before = P.loop_engineer_instructions(c, step, "", facts)
-    added = habits.replace(old_habits, "")
-    assert now.count(added) == 1 and now.replace(added, "", 1) == before
-    # Without the habits section (the ablation) the prompt is that of before.
+    assert now.count(LINES) == 1 and now.replace(LINES, "", 1) == before
+    # Without the habits section (the ablation) the prompt has neither line.
     off = PlanContext(main_task="t", engineer_mode="loop", engineer_loop_habits=False)
-    assert "recomputes the whole result" not in P.loop_engineer_instructions(off, step, "", facts)
+    text = P.loop_engineer_instructions(off, step, "", facts)
+    assert "recomputes the whole result" not in text and "print their results" not in text
+
+
+def test_the_single_session_step_asks_for_printed_checks_in_the_final_script():
+    from cmbagent_lg.workflow.router import WORKFLOW_YAML
+
+    bullets = WORKFLOW_YAML["single_bullets"]
+    assert any("checks run in separate scripts are not seen by the evaluator" in b for b in bullets)
+    assert any("on a subset of the data, or through invariants of the outputs" in b for b in bullets)
 
 
 # ── the command's own stream outputs (`final_run.absorb_stream_outputs`) ──
