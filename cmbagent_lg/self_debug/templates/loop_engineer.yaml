@@ -120,6 +120,8 @@ habits: |
       never a factor fitted to make one result agree with another.
     - A check that recomputes the whole result costs as much as the run itself: check a subset, or invariants of the
       outputs, unless recomputing everything is the point of the check.
+    - Put the checks that support the delivered values in the step's script and print their results: checks run in
+      separate scripts are not seen by the evaluator of the step.
 
 previous_accounts: |
     ----- ACCOUNTS OF THE PREVIOUS STEPS' ENGINEERS -----
