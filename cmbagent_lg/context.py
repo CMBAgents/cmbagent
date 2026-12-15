@@ -582,6 +582,11 @@ class PlanContext:
     # and the run directory are as that run left them. False: the executor always runs the script again. Read only
     # when the loop engineer wrote the step.
     loop_trust_final_run: bool = True
+    # A run of the step's script the loop's model asks for (as the engine runs it, `final_run.final_run_form`) is not
+    # made again when the last one exited 0 and nothing it depends on changed since (the script, `codebase/`, the run
+    # directory): the recorded output is shown with a note, and that run stays the final run. The prefix
+    # `FORCE_RUN=1` runs it anyway (a script that reads state outside the run directory). False: always run.
+    engineer_loop_reuse_unchanged_run: bool = True
     # Packages the loop may add (`loop_engineer.Toolbox.install`). False (the default): the loop has no `install`
     # tool and its prompt forbids installing, as before. True: an `install` tool resolves the requested packages
     # against the installed environment with pip (dry run), installs what is missing, without dependencies and at

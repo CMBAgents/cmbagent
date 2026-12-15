@@ -480,6 +480,12 @@ def _add_loop_totals(totals: Optional[dict], res: dict) -> dict:
     for k, v in (res.get("token_split") or {}).items():
         t["token_split"][k] = t["token_split"].get(k, 0) + int(v or 0)
     t["compaction_triggers"].append(res.get("compaction_trigger"))
+    reused = res.get("reused_final_runs") or []
+    if reused or "reused_final_runs" in t:
+        # Only once a run of the step's script was not made again: how many, and the seconds they would have taken.
+        t["reused_final_runs"] = int(t.get("reused_final_runs", 0)) + len(reused)
+        t["reused_final_run_s"] = round(float(t.get("reused_final_run_s", 0.0))
+                                        + sum(float(r.get("seconds") or 0) for r in reused), 1)
     t["compact_at_tokens"] = res.get("compact_at_tokens")
     use = res.get("data_pack")
     if isinstance(use, dict) and "name" in use:

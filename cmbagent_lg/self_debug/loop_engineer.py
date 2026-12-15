@@ -417,6 +417,10 @@ class Toolbox:
         self._rereads: dict = {}
         self.reread_notes = 0
         self.wall_budget: float = 0.0       # the loop's wall budget (seconds), for the final run's reserve
+        # Runs of the step's script asked for and not made again, because an unchanged earlier run stands for them
+        # (`unchanged_final_run`); `reuse_unchanged` from `engineer_loop_reuse_unchanged_run`.
+        self.reused_final_runs: list = []
+        self.reuse_unchanged = True
 
     # repeated reads
     def forget_reads(self, path: Optional[Path] = None) -> None:
@@ -489,6 +493,9 @@ class Toolbox:
             # (`final_run_form`): run as the executor runs it and recorded, with the shell's default timeout unless
             # more is asked for. A run stopped before the step's execution timeout does not count as the final run
             # (`final_run_state`): the loop then runs the script itself with the full timeout.
+            same = None if form.get("force") else self.unchanged_final_run()
+            if same is not None:
+                return self._reused(command, form, same)
             asked = timeout_s or form.get("timeout_s")
             t = self.shell_timeout if not asked else max(1, min(int(asked), self.shell_timeout_max))
             if self.deadline is not None:
@@ -562,7 +569,42 @@ class Toolbox:
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + ("\n\n" + "\n".join(notes) if notes else "")
 
-    def _as_asked(self, command: str, form: dict, rec: dict) -> str:
+    def unchanged_final_run(self) -> Optional[dict]:
+        """The last final run when it may stand for a new one: reuse is on (`reuse_unchanged`), it exited 0 without
+        timing out, and nothing it depends on changed since (`final_run.still_current`, strict: the script, every
+        file under `codebase/`, so a local module it imports, and the run directory); None otherwise. A full run of
+        a step's script read about 300 GB in one benchmark case, and the loop ran it again unchanged."""
+        if not self.reuse_unchanged or not self.final_runs:
+            return None
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        rec = self.final_runs[-1]
+        if not _fr.succeeded(rec):
+            return None
+        try:
+            current, _ = _fr.still_current(rec, self.root, script=self.script, strict=True)
+        except Exception:  # noqa: BLE001 - when in doubt, run it
+            return None
+        return rec if current else None
+
+    def _reused(self, command: str, form: dict, rec: dict) -> str:
+        """The result of a run of the step's script that was not made again (`unchanged_final_run`): the recorded
+        run's output as the command asks for it, with a note naming the run and the prefix that forces a new one;
+        recorded in `reused_final_runs`."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        with self._lock:
+            self.reused_final_runs.append({"command": command[:300], "seconds": round(float(rec.get("wall_s") or 0), 1),
+                                           "run_ended": rec.get("ended"), "record_sha256": rec.get("record_sha256")})
+        note = (f"(Not run again: neither {self.script_rel} nor anything it depends on in the run directory changed "
+                f"since its run that ended at {rec.get('ended')} (exit 0, {float(rec.get('wall_s') or 0):.0f} s), "
+                f"shown above; that run still counts as the final run. To run it again anyway, for a script that "
+                f"reads state outside the run directory, start the command with {_fr.FORCE_PREFIX}.)")
+        if command.strip() == f"python {self.script_rel}":
+            return self.final_run_text(rec) + "\n" + note
+        return self._as_asked(command, form, rec, note=note)
+
+    def _as_asked(self, command: str, form: dict, rec: dict, note: Optional[str] = None) -> str:
         """The result of a final run the model asked for in a wrapped form (`final_run.final_run_form`): the run's
         output written where the command redirected it, passed through its display filter, followed by what the
         commands after it show (`$?` and `${PIPESTATUS[0]}` read as the run's exit code), and the run's notes."""
@@ -606,8 +648,8 @@ class Toolbox:
             text = text.rstrip("\n") + ("\n" if text.strip() else "") + self.shell(after)
         tail = self.final_run_text(rec).rsplit("\n\n", 1)[-1]
         return ((text.rstrip("\n") if text.strip() else "(no output shown)") + "\n\n" + "\n".join(notes + [tail])
-                + f"\n(This command runs {self.script_rel} as the engine does: it was run and recorded as the step's "
-                "final run, and its output written and shown as the command asks.)")
+                + "\n" + (note or f"(This command runs {self.script_rel} as the engine does: it was run and recorded as "
+                                  "the step's final run, and its output written and shown as the command asks.)"))
 
     def set_inline_cap(self, nbytes: int) -> None:
         """Bound one tool result kept inline to `nbytes` (`inline_cap_bytes`); the rest stays in a saved file."""
@@ -2018,6 +2060,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                   packages=package_path(ctx, work_dir), install=install_settings(ctx), pack=_pack_of(ctx))
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     box.wall_budget = float(ctx.engineer_loop_max_wall_s)
+    box.reuse_unchanged = bool(getattr(ctx, "engineer_loop_reuse_unchanged_run", True))
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
              "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,
@@ -2098,6 +2141,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "compaction_trigger": sizes["trigger"], "compact_at_tokens": compact_at,
            "context_window": window, "system_tokens": system_tokens,
            "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
+           # Only when a run of the step's script was not made again (`Toolbox.unchanged_final_run`).
+           **({"reused_final_runs": list(box.reused_final_runs)} if box.reused_final_runs else {}),
            # The model that answered the loop's calls (the loop has no fallback: the configured engineer model).
            "model": _model_name(ctx, model),
            # Every run of the step's script, for the engine's reading of a step that ran out of budget

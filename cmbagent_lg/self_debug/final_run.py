@@ -255,6 +255,9 @@ def is_final_run_command(command: str, root: Path, script: Path, python: str) ->
         return False
 
 
+# The prefix that asks for a run of the step's script even when an unchanged earlier run could stand for it
+# (`loop_engineer.Toolbox.shell`): for a script that reads state outside the run directory.
+FORCE_PREFIX = "FORCE_RUN=1"
 # What may surround the engine's command in a run that is the same run (`final_run_form`).
 _VIEWER = re.compile(r"^(tail|head|grep|egrep|sed\s+-n|cut|wc|cat|ls|echo|printf|du|stat|nl|sort|uniq|column)\b")
 
@@ -324,6 +327,9 @@ def final_run_form(command: str, root: Path, script: Path, python: str) -> Optio
     except ValueError:
         return None
     timeout_s = None
+    force = bool(parts) and parts[0] == FORCE_PREFIX
+    if force:
+        parts = parts[1:]
     if parts and parts[0] == "time":
         parts = parts[1:]
     if len(parts) >= 2 and parts[0] == "timeout" and re.match(r"^\d+(\.\d+)?s?$", parts[1]):
@@ -349,8 +355,11 @@ def final_run_form(command: str, root: Path, script: Path, python: str) -> Optio
             return None
     if not is_final_run_command(shlex.join(parts[:2]), root, script, python):
         return None
-    return {"timeout_s": timeout_s, "redirect": redirect, "filter": " | ".join(pipes[1:]) or None,
-            "after": "; ".join(after) or None}
+    out = {"timeout_s": timeout_s, "redirect": redirect, "filter": " | ".join(pipes[1:]) or None,
+           "after": "; ".join(after) or None}
+    if force:
+        out["force"] = True
+    return out
 
 
 def walk_to_json(w: "_am.WalkResult") -> dict:

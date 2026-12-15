@@ -1,0 +1,166 @@
+"""A run of the step's script that would repeat an unchanged earlier one is not made again.
+
+A full run of one benchmark case's script read about 300 GB; the loop ran it as a probe, as its own full run, as an
+"independent" recomputation and again as the final run, about 990 s of its 1,338 s. Now, when the model runs the
+step's script as the engine runs it (`final_run.final_run_form`) and the last such run exited 0 and nothing it
+depends on changed since (the script, every file under `codebase/`, the run directory: `final_run.still_current`,
+strict), the recorded output is shown with a note and that run stays the final run; `FORCE_RUN=1` runs it anyway.
+Each reuse is recorded (`reused_final_runs` in the loop's end record, summed in `loop_totals`). The loop's prompt gets
+one generic line on what a full recomputation costs. No network: the model is scripted.
+
+    PYTHONPATH=. python -m pytest tests/test_final_run_reuse.py
+"""
+
+import json
+import os
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from langchain_core.messages import AIMessage
+
+from cmbagent_lg.context import PlanContext
+from cmbagent_lg.self_debug import final_run as _fr
+from cmbagent_lg.self_debug import loop_engineer as L
+
+from test_loop_engineer import Scripted, call, ctx  # noqa: E402
+
+NOTE = "Not run again"
+SCRIPT = ("import os, helper\nif __name__ == '__main__':\n    os.makedirs('data', exist_ok=True)\n"
+          "    open('data/out.txt', 'w').write(str(helper.VALUE))\n    print('value', helper.VALUE)\n")
+
+
+@pytest.fixture(autouse=True)
+def _local(monkeypatch):
+    monkeypatch.delenv("CMBAGENT_LG_REMOTE_EXECUTOR", raising=False)
+
+
+def _setup(tmp_path, script=SCRIPT):
+    (tmp_path / "codebase").mkdir(exist_ok=True)
+    (tmp_path / "codebase" / "helper.py").write_text("VALUE = 7\n")
+    (tmp_path / "codebase" / "step_1.py").write_text(script)
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", shell_timeout=30, shell_timeout_max=60)
+    return b
+
+
+def test_an_unchanged_script_is_not_run_again(tmp_path):
+    b = _setup(tmp_path)
+    first = b.shell("python codebase/step_1.py")
+    assert "value 7" in first and NOTE not in first and len(b.final_runs) == 1
+    time.sleep(0.05)
+    again = b.shell(f"cd {tmp_path.resolve()} && time python codebase/step_1.py 2>&1 | tail -5")
+    assert "value 7" in again and NOTE in again and _fr.FORCE_PREFIX in again
+    assert len(b.final_runs) == 1 and b.final_run_state()[0] == "ok"
+    r = b.reused_final_runs
+    assert len(r) == 1 and r[0]["command"].endswith("tail -5") and r[0]["seconds"] >= 0
+    assert r[0]["run_ended"] == b.final_runs[0]["ended"]
+
+
+@pytest.mark.parametrize("change", ["script", "codebase_module", "run_dir_module", "output"])
+def test_a_change_runs_it_again(tmp_path, change):
+    b = _setup(tmp_path)
+    (tmp_path / "local_mod.py").write_text("X = 1\n")
+    b.shell("python codebase/step_1.py")
+    time.sleep(1.1)                                    # mtimes of the run directory's files
+    if change == "script":
+        (tmp_path / "codebase" / "step_1.py").write_text(SCRIPT + "# edited\n")
+    elif change == "codebase_module":
+        (tmp_path / "codebase" / "helper.py").write_text("VALUE = 8\n")
+    elif change == "run_dir_module":
+        (tmp_path / "local_mod.py").write_text("X = 2\n")
+    else:
+        (tmp_path / "data" / "out.txt").write_text("tampered")
+    out = b.shell("python codebase/step_1.py")
+    assert NOTE not in out and len(b.final_runs) == 2 and b.reused_final_runs == []
+
+
+def test_the_force_prefix_runs_it_again(tmp_path):
+    b = _setup(tmp_path)
+    b.shell("python codebase/step_1.py")
+    form = _fr.final_run_form(f"{_fr.FORCE_PREFIX} python codebase/step_1.py", tmp_path, b.script, sys.executable)
+    assert form["force"] is True
+    out = b.shell(f"{_fr.FORCE_PREFIX} python codebase/step_1.py")
+    assert NOTE not in out and "value 7" in out and len(b.final_runs) == 2
+    assert "force" not in _fr.final_run_form("python codebase/step_1.py", tmp_path, b.script, sys.executable)
+
+
+def test_a_failed_previous_run_runs_it_again(tmp_path):
+    b = _setup(tmp_path, "raise SystemExit(3)\n")
+    b.shell("python codebase/step_1.py")
+    out = b.shell("python codebase/step_1.py")
+    assert NOTE not in out and len(b.final_runs) == 2
+
+
+def test_reuse_off_always_runs(tmp_path):
+    b = _setup(tmp_path)
+    b.reuse_unchanged = False
+    b.shell("python codebase/step_1.py")
+    b.shell("python codebase/step_1.py")
+    assert len(b.final_runs) == 2 and b.reused_final_runs == []
+
+
+def _run(tmp_path, monkeypatch, replies, **kw):
+    model = Scripted(replies=replies, seen=[])
+    monkeypatch.setattr(L, "loop_model", lambda c, m: model)
+    return L.run_loop(ctx(**kw), "SYSTEM", tmp_path, 1, 1)
+
+
+def test_the_loop_records_each_reuse(tmp_path, monkeypatch):
+    _setup(tmp_path)
+    res = _run(tmp_path, monkeypatch, [call("shell", command="python codebase/step_1.py"),
+                                       call("shell", command="python codebase/step_1.py 2>&1 | tail -3"),
+                                       AIMessage("done")])
+    assert res["final_run_ok"] and res["final_runs"] == 1 and len(res["reused_final_runs"]) == 1
+    end = json.loads((tmp_path / "logs" / "step_1_loop_attempt_1.jsonl").read_text().splitlines()[-1])
+    assert end["reused_final_runs"][0]["command"] == "python codebase/step_1.py 2>&1 | tail -3"
+    from cmbagent_lg.self_debug import nodes as sd
+
+    tot = sd._add_loop_totals(None, res)
+    tot = sd._add_loop_totals(tot, res)
+    assert tot["reused_final_runs"] == 2 and tot["reused_final_run_s"] == 2 * res["reused_final_runs"][0]["seconds"]
+
+
+def test_without_a_reuse_the_records_are_those_of_before(tmp_path, monkeypatch):
+    _setup(tmp_path)
+    res = _run(tmp_path, monkeypatch, [call("shell", command="python codebase/step_1.py"), AIMessage("done")])
+    assert "reused_final_runs" not in res
+    from cmbagent_lg.self_debug import nodes as sd
+
+    assert "reused_final_runs" not in sd._add_loop_totals(None, res)
+
+
+def test_the_setting_reaches_the_loop(tmp_path, monkeypatch):
+    _setup(tmp_path)
+    res = _run(tmp_path, monkeypatch, [call("shell", command="python codebase/step_1.py"),
+                                       call("shell", command="python codebase/step_1.py 2>&1 | tail -3"),
+                                       AIMessage("done")], engineer_loop_reuse_unchanged_run=False)
+    assert res["final_runs"] == 2 and "reused_final_runs" not in res
+
+
+LINE = ("    - A check that recomputes the whole result costs as much as the run itself: check a subset, or invariants "
+        "of the\n      outputs, unless recomputing everything is the point of the check.\n")
+
+
+def test_the_prompt_gains_one_line_and_nothing_else(monkeypatch):
+    from cmbagent_lg.planning.schemas import Step
+    from cmbagent_lg.self_debug import prompts as P
+
+    habits = P.LOOP_ENGINEER_YAML["habits"]
+    assert habits.count("recomputes the whole result") == 1
+    facts = {"script_path": "codebase/step_1.py", "scratch_dir": "codebase/step_1_scratch", "shell_timeout": 60,
+             "shell_timeout_max": 120, "max_lines": 2000, "max_kb": 50, "max_tool_calls": 10, "max_wall_min": 5}
+    step = Step(sub_task="s", sub_task_agent="engineer", bullet_points=["b"])
+    c = PlanContext(main_task="t", engineer_mode="loop")
+    now = P.loop_engineer_instructions(c, step, "", facts)
+    old_habits = habits.replace(LINE.replace("    - ", "- ", 1).replace("\n      ", "\n  "), "")
+    assert old_habits != habits
+    monkeypatch.setitem(P.LOOP_ENGINEER_YAML, "habits", old_habits)
+    before = P.loop_engineer_instructions(c, step, "", facts)
+    added = habits.replace(old_habits, "")
+    assert now.count(added) == 1 and now.replace(added, "", 1) == before
+    # Without the habits section (the ablation) the prompt is that of before.
+    off = PlanContext(main_task="t", engineer_mode="loop", engineer_loop_habits=False)
+    assert "recomputes the whole result" not in P.loop_engineer_instructions(off, step, "", facts)
