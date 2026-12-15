@@ -233,7 +233,7 @@ def test_prefixed_forms(tmp_path):
     for c in ok:
         split = _fr.prefixed_final_run(c, tmp_path, b.script, sys.executable)
         assert split is not None and split["form"] is not None, c
-    assert _fr.prefixed_final_run(ok[2], tmp_path, b.script, sys.executable)["form"]["timeout_s"] == 900
+    assert _fr.prefixed_final_run(ok[3], tmp_path, b.script, sys.executable)["form"]["timeout_s"] == 900
     refused = [f"export N=4 && python codebase/step_1.py", f"N=4; python codebase/step_1.py",
                f"cd /tmp && {EDIT} && python codebase/step_1.py", f"{EDIT} || python codebase/step_1.py",
                f"sleep 100 & python codebase/step_1.py", f"{EDIT} && python codebase/step_1.py --fast",
