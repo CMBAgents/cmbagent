@@ -422,6 +422,8 @@ class Toolbox:
         self.reused_final_runs: list = []
         self.reuse_unchanged = True
         self.last_rc, self.last_timed_out = None, False     # of the last plain shell command
+        # With a workflow deadline: snapshot the step's outputs after each clean final run (`deadline.snapshot_clean_run`).
+        self.snapshot_clean_runs = False
 
     # repeated reads
     def forget_reads(self, path: Optional[Path] = None) -> None:
@@ -694,6 +696,14 @@ class Toolbox:
         for g in list(self.groups):
             if not _group_alive(g):
                 self.groups.discard(g)
+        if self.snapshot_clean_runs and _fr.succeeded(rec):
+            from cmbagent_lg.workflow.deadline import snapshot_clean_run
+
+            try:
+                snapshot_clean_run(self.root, self.step_number, self.attempt)
+            except Exception as e:  # noqa: BLE001 - a snapshot is a safeguard, never a cause of failure
+                print(f"[engineer_loop] step {self.step_number}: no snapshot of the clean run ({e})", file=sys.stderr,
+                      flush=True)
         with self._lock:
             self.final_runs.append(rec)
             self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"],
@@ -2084,6 +2094,7 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
     box.wall_budget = float(ctx.engineer_loop_max_wall_s)
     box.reuse_unchanged = bool(getattr(ctx, "engineer_loop_reuse_unchanged_run", True))
+    box.snapshot_clean_runs = getattr(ctx, "workflow_deadline", None) is not None
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
              "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,

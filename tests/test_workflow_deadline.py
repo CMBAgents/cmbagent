@@ -627,3 +627,111 @@ def test_without_a_deadline_every_sample_is_made_and_nothing_is_noted(tmp_path, 
     review.independent_review({**_state(wd, [ENG]), "step_summaries": ["s"]}, types.SimpleNamespace(context=c))
     rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
     assert rev.replies == [] and len(rec["reviews"]) == 2 and "samples_made" not in rec
+
+
+# ── a cut step goes back to its latest clean run (`deadline.snapshot_clean_run`) ──
+
+
+def _ran(wd, n, rc):
+    (wd / "codebase").mkdir(exist_ok=True)
+    (wd / "codebase" / f"step_{n}.log").write_text(f"# returncode={rc} timed_out={rc != 0} elapsed=5.0s\n")
+
+
+def _cut(wd, step, n, state_extra=None, clock=None):
+    state = {"plan": Plan(sub_tasks=[_step("s1"), step] if n == 2 else [step]), "work_dir": str(wd),
+             **(state_extra or {})}
+    outcome = {"step_number": n, "fulfilled": False, "reason": "the evaluator's reason"}
+    dr._deadline_fields(state, step, n, {"deadline_reached": "workflow deadline"}, outcome, D.now() - 10)
+    return outcome
+
+
+def test_a_cut_after_an_earlier_clean_attempt_restores_that_attempts_outputs(tmp_path, clock):
+    from cmbagent_lg.workflow.review import backup_outputs
+
+    (tmp_path / "data").mkdir()
+    backup_outputs(tmp_path, "pre_step_1")                            # before the step: no answer
+    (tmp_path / "answer.json").write_text('{"q": 1}')
+    (tmp_path / "data" / "report.md").write_text("report of attempt 1")
+    assert D.snapshot_clean_run(tmp_path, 1, 1)["name"] == "post_run_1_1"
+    # Attempt 2 edits, its run is killed, and it leaves a half-written answer.
+    (tmp_path / "answer.json").write_text('{"q": "half')
+    (tmp_path / "data" / "partial.tmp").write_text("x")
+    _ran(tmp_path, 1, -15)
+    out = _cut(tmp_path, _step("s1"), 1)
+    cut = out["deadline_cut"]
+    assert cut["kept"] is True and cut["from_attempt"] == 1 and cut["restored_from"] == "post_run_1_1"
+    assert (tmp_path / "answer.json").read_text() == '{"q": 1}' and not (tmp_path / "data" / "partial.tmp").exists()
+    assert (tmp_path / "data" / "report.md").read_text() == "report of attempt 1"
+    assert out["fulfilled"] is False and out["reason"] == "the evaluator's reason"
+
+
+def test_a_cut_without_a_clean_run_rolls_back_to_before_the_step(tmp_path, clock):
+    from cmbagent_lg.workflow.review import backup_outputs
+
+    (tmp_path / "answer.json").write_text("before")
+    backup_outputs(tmp_path, "pre_step_1")
+    (tmp_path / "answer.json").write_text("broken")
+    _ran(tmp_path, 1, 1)
+    cut = _cut(tmp_path, _step("s1"), 1)["deadline_cut"]
+    assert cut["kept"] is False and cut["rolled_back_to"] == "pre_step_1"
+    assert (tmp_path / "answer.json").read_text() == "before"
+
+
+def test_a_cut_whose_current_run_is_clean_keeps_its_outputs(tmp_path, clock):
+    (tmp_path / "answer.json").write_text("attempt 1")
+    D.snapshot_clean_run(tmp_path, 1, 1)
+    (tmp_path / "answer.json").write_text("attempt 2, clean")
+    _ran(tmp_path, 1, 0)
+    cut = _cut(tmp_path, _step("s1"), 1)["deadline_cut"]
+    assert cut["kept"] is True and "restored_from" not in cut
+    assert (tmp_path / "answer.json").read_text() == "attempt 2, clean"
+
+
+def test_a_cut_review_fix_step_goes_back_to_its_own_clean_run_else_to_the_review_backup(tmp_path, clock):
+    from cmbagent_lg.workflow.review import backup_outputs
+
+    fix = Step(sub_task="check the findings", sub_task_agent="engineer", bullet_points=["x"], kind="review")
+    (tmp_path / "answer.json").write_text("before the review")
+    backup_outputs(tmp_path, "pre_review_1")
+    (tmp_path / "answer.json").write_text("fixed once")
+    D.snapshot_clean_run(tmp_path, 2, 1)
+    (tmp_path / "answer.json").write_text("half fixed again")
+    _ran(tmp_path, 2, 1)
+    cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]
+    assert cut["restored_from"] == "post_run_2_1" and (tmp_path / "answer.json").read_text() == "fixed once"
+    D.forget_snapshots(tmp_path, 2)
+    (tmp_path / "answer.json").write_text("half fixed again")
+    cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]
+    assert cut["rolled_back_to"] == "pre_review_1" and (tmp_path / "answer.json").read_text() == "before the review"
+
+
+def test_only_the_latest_snapshot_of_a_step_is_kept(tmp_path):
+    (tmp_path / "answer.json").write_text("1")
+    D.snapshot_clean_run(tmp_path, 1, 1)
+    time.sleep(0.01)
+    D.snapshot_clean_run(tmp_path, 1, 2)
+    D.snapshot_clean_run(tmp_path, 2, 1)
+    assert D.snapshots(tmp_path, 1) == ["post_run_1_2"] and D.snapshots(tmp_path, 2) == ["post_run_2_1"]
+
+
+def test_the_loop_and_the_executor_snapshot_clean_runs_only_with_a_deadline(tmp_path, clock):
+    from cmbagent_lg.self_debug import loop_engineer as L
+
+    (tmp_path / "codebase").mkdir()
+    (tmp_path / "codebase" / "step_1.py").write_text(
+        "import os\nif __name__ == '__main__':\n    open('answer.json', 'w').write('1')\n    print('ok')\n")
+    b = L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", shell_timeout=30, shell_timeout_max=60,
+                  attempt=3)
+    b.shell("python codebase/step_1.py")
+    assert D.snapshots(tmp_path, 1) == []                        # no deadline: no snapshot
+    b.snapshot_clean_runs = True
+    b.shell("FORCE_RUN=1 python codebase/step_1.py")
+    assert D.snapshots(tmp_path, 1) == ["post_run_1_3"]
+    D.forget_snapshots(tmp_path, 1)
+    code = (tmp_path / "codebase" / "step_1.py").read_text()
+    st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 2,
+          "current_code": EngineerResponse(python_code=code, code_explanation="x")}
+    sd.executor(st, types.SimpleNamespace(context=ctx(engineer_mode="one_shot")))
+    assert D.snapshots(tmp_path, 1) == []
+    sd.executor(st, types.SimpleNamespace(context=ctx(left=50000, engineer_mode="one_shot")))
+    assert D.snapshots(tmp_path, 1) == ["post_run_1_2"]

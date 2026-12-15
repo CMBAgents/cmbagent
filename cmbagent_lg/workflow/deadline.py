@@ -213,6 +213,56 @@ def review_fits(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple
                    f"(the review call, a minimal fix step and a run of the script)")
 
 
+# ── snapshots of a step's clean runs ─────────────────────────────────────
+#
+# A step the deadline cuts short is put back to the outputs of its latest clean run when it had one: a benchmark step
+# whose first attempt had delivered a correct answer (its run exited 0; the evaluator rejected it on other grounds)
+# was rolled back to before the step at the deadline, which deleted that answer.
+
+_POST_RUN = re.compile(r"^post_run_(\d+)_(\d+)$")
+
+
+def snapshot_clean_run(work_dir, n: int, attempt: int) -> dict:
+    """After a clean run of step `n`'s script (exit 0, not timed out) in attempt `attempt`, by the loop or by the
+    executor: copy the step's outputs to `logs/post_run_N_A/` (`review.backup_outputs`, with its size limit) and remove
+    the step's older snapshots. {"files": k, "name"} or {"skipped": why}."""
+    from cmbagent_lg.workflow.review import backup_outputs
+
+    if not work_dir:
+        return {"skipped": "no run directory"}
+    name = f"post_run_{int(n)}_{int(attempt)}"
+    res = backup_outputs(work_dir, name)
+    if "skipped" in res:
+        return res
+    for old in snapshots(work_dir, n):
+        if old != name:
+            import shutil
+
+            shutil.rmtree(Path(work_dir) / "logs" / old, ignore_errors=True)
+    return {**res, "name": name}
+
+
+def snapshots(work_dir, n: int) -> list:
+    """Step `n`'s clean-run snapshots (`post_run_N_A`), oldest first by the time they were taken."""
+    logs = Path(work_dir) / "logs" if work_dir else None
+    if logs is None or not logs.is_dir():
+        return []
+    found = []
+    for d in logs.iterdir():
+        m = _POST_RUN.match(d.name)
+        if m and int(m.group(1)) == int(n) and (d / "list.json").is_file():
+            found.append(((d / "list.json").stat().st_mtime_ns, int(m.group(2)), d.name))
+    return [name for _, _, name in sorted(found)]
+
+
+def forget_snapshots(work_dir, n: int) -> None:
+    """Remove step `n`'s snapshots (a new step starts under that number)."""
+    import shutil
+
+    for name in snapshots(work_dir, n):
+        shutil.rmtree(Path(work_dir) / "logs" / name, ignore_errors=True)
+
+
 # ── the stop ─────────────────────────────────────────────────────────────
 
 

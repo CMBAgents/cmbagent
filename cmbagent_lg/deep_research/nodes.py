@@ -488,6 +488,8 @@ def run_step(
         started = _deadline.now()
         if not state.get("workflow_started_at"):
             deadline_out["workflow_started_at"] = started
+        if state.get("work_dir"):
+            _deadline.forget_snapshots(state["work_dir"], n)      # a clean run of an earlier step under this number
         if state.get("work_dir") and not _is_review_step(step):
             from cmbagent_lg.workflow.review import backup_outputs
 
@@ -806,9 +808,10 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=N
 
 def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, started: float) -> None:
     """With a workflow deadline: the step's wall time, what the deadline skipped in it, and, for a step the deadline
-    cut short (`deadline_reached`, not fulfilled), whether its outputs stay: they do when the last run of its script
-    exited 0 (`deadline.last_run_ok`), else the outputs are rolled back to the backup taken before it (`pre_step_N`,
-    or `pre_review_K` for a review's fix step)."""
+    cut short (`deadline_reached`, not fulfilled), what its outputs are: they stay when the last run of its script
+    exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the snapshot
+    taken after it (`post_run_N_A`, `deadline.snapshot_clean_run`), when it had one; else to the backup taken before
+    the step (`pre_step_N`, or `pre_review_K` for a review's fix step). The step stays unfulfilled either way."""
     from cmbagent_lg.workflow import deadline as _deadline
 
     outcome["wall_s"] = round(_deadline.now() - started, 1)
@@ -820,8 +823,15 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         return
     wd = state.get("work_dir")
     cut: dict = {"why": sub_state["deadline_reached"]}
+    clean = _deadline.snapshots(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
     if step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
         cut.update(kept=True, note="its last run of its script exited 0: its outputs stay (not judged)")
+    elif clean:
+        from cmbagent_lg.workflow.review import restore_outputs
+
+        res = restore_outputs(wd, clean[0])
+        cut.update(kept=True, from_attempt=int(clean[0].rsplit("_", 1)[1]), restored_from=clean[0], restore=res,
+                   note="its last run did not end clean: its outputs were put back to those of its latest clean run")
     elif wd:
         from cmbagent_lg.workflow.review import restore_outputs, rounds_done
 
@@ -832,7 +842,8 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         cut.update(kept=False)
     outcome["deadline_cut"] = cut
     print(f"[deep_research] step {n} cut short by the workflow deadline: "
-          + ("its outputs stay (last run exited 0)" if cut.get("kept")
+          + (f"its outputs put back to its clean run of attempt {cut['from_attempt']}" if cut.get("restored_from")
+             else "its outputs stay (last run exited 0)" if cut.get("kept")
              else f"rolled back to {cut.get('rolled_back_to')}"), file=sys.stderr, flush=True)
 
 
