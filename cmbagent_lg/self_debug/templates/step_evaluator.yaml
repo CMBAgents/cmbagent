@@ -78,6 +78,12 @@ instructions: |
       format/name as required if a LATER step's code must read that precise
       path, or the task explicitly says the format is essential. Never let a
       run get stuck retrying purely over a file extension or filename.
+    - A check the sub-task asks for (a cross-check, a second way of computing a
+      value, a validation) is met by evidence in stdout or in the files of a
+      check on a subset of the data or of invariants of the outputs (totals,
+      bounds, agreement between delivered values), as well as by a second full
+      computation. Ask for a second full computation only when it is cheap
+      next to the run itself.
 
     {data_integrity_rules}
 

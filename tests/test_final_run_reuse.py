@@ -215,3 +215,50 @@ def test_another_change_in_the_same_moment_keeps_the_run_stale(tmp_path):
     res = F.absorb_stream_outputs(rec, tmp_path, b.script, b.logs_dir, 1, ["run.log"])
     assert "not_absorbed" in res and "data/other.txt" in res["not_absorbed"]
     assert "stream_outputs" not in rec
+
+
+# ── a run of the step's script after other commands (`final_run.prefixed_final_run`) ──
+
+EDIT = "sed -i.bak 's/VALUE)$/VALUE * 2)/' codebase/step_1.py"
+
+
+def test_prefixed_forms(tmp_path):
+    b = _setup(tmp_path)
+    root = tmp_path.resolve()
+    ok = ["sed -i 's/max_workers=12/max_workers=16/' codebase/step_1.py && time python codebase/step_1.py 2>&1 | tail -60",
+          f"{EDIT} && time python codebase/step_1.py 2>&1 | tail -60",
+          f"cd {root} && {EDIT} && python codebase/step_1.py",
+          f"{EDIT}; timeout 900 python codebase/step_1.py > run.log 2>&1; echo EXIT=$?",
+          f"mkdir -p data/x && cd {root} && python codebase/step_1.py | tail -5"]
+    for c in ok:
+        split = _fr.prefixed_final_run(c, tmp_path, b.script, sys.executable)
+        assert split is not None and split["form"] is not None, c
+    assert _fr.prefixed_final_run(ok[2], tmp_path, b.script, sys.executable)["form"]["timeout_s"] == 900
+    refused = [f"export N=4 && python codebase/step_1.py", f"N=4; python codebase/step_1.py",
+               f"cd /tmp && {EDIT} && python codebase/step_1.py", f"{EDIT} || python codebase/step_1.py",
+               f"sleep 100 & python codebase/step_1.py", f"{EDIT} && python codebase/step_1.py --fast",
+               "python codebase/step_1.py"]
+    for c in refused:
+        assert _fr.prefixed_final_run(c, tmp_path, b.script, sys.executable) is None, c
+
+
+@pytest.mark.parametrize("command", [
+    f"{EDIT} && time python codebase/step_1.py 2>&1 | tail -60",
+    "cd {root} && " + EDIT + " && python codebase/step_1.py",
+    EDIT + " && timeout 120 python codebase/step_1.py 2>&1 | tail -5",
+])
+def test_the_run_after_an_edit_is_the_final_run_and_is_not_repeated(tmp_path, command):
+    b = _setup(tmp_path)
+    out = b.shell(command.format(root=tmp_path.resolve()))
+    assert "value 14" in out and len(b.final_runs) == 1 and b.final_run_state()[0] == "ok"
+    assert b.final_runs[0]["script_sha256"] == _fr.sha256_text((tmp_path / "codebase" / "step_1.py").read_text())
+    later = b.shell("python codebase/step_1.py > codebase/step_1_scratch/final_run.log 2>&1")
+    assert NOTE in later and len(b.final_runs) == 1
+
+
+def test_a_failed_command_before_the_run_stops_it(tmp_path):
+    b = _setup(tmp_path)
+    out = b.shell("false && python codebase/step_1.py")
+    assert b.final_runs == [] and "Exit code: 1" in out
+    b.shell("false; python codebase/step_1.py")
+    assert len(b.final_runs) == 1

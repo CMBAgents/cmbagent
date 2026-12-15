@@ -290,6 +290,79 @@ def _segments(text: str) -> Optional[list]:
     return [x for x in out if x]
 
 
+def _segments_with_ops(text: str) -> Optional[list]:
+    """[(segment, operator before it)] for `text` split at top-level `;`, `&&` and `||` (outside quotes); the first
+    operator is "". None when it cannot be split safely."""
+    out, cur, quote, i, op = [], "", None, 0, ""
+    while i < len(text):
+        c = text[i]
+        if quote:
+            cur += c
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+            cur += c
+        elif c == ";" or text.startswith("&&", i) or text.startswith("||", i):
+            out.append((cur.strip(), op))
+            op = ";" if c == ";" else text[i:i + 2]
+            cur = ""
+            i += 1 if c == ";" else 2
+            continue
+        else:
+            cur += c
+        i += 1
+    if quote:
+        return None
+    out.append((cur.strip(), op))
+    return [(s, o) for s, o in out if s]
+
+
+# Commands before a run of the step's script that would change how that run behaves, not just the files it reads:
+# its environment, its working directory, its shell, a background job.
+_PREFIX_REFUSED = re.compile(r"^(export|unset|source|\.|exec|exit|set|alias|ulimit|umask|pushd|popd)\b|^[A-Za-z_]\w*=\S*$"
+                             r"|&\s*$")
+
+
+def prefixed_final_run(command: str, root: Path, script: Path, python: str) -> Optional[dict]:
+    """A command that makes something and then runs the step's script as the engine runs it, `<commands> && <run>`
+    (or `;`): {"prefix": the commands before, "gate": "&&" or ";", "rest": the run and what follows it, "form":
+    `final_run_form` of the rest}. The commands before are run first, as any command; then the run is made and
+    recorded as the final run, with the script's state after them. None when the command is not of that form, when
+    the run part is not one (`final_run_form`), or when a command before it would change the run itself rather than
+    the files it reads (`_PREFIX_REFUSED`: the environment, a shell setting, a background job, a `cd` away from the
+    run directory). A benchmark loop ran its first full run as `sed -i '...' codebase/step_1.py && time python
+    codebase/step_1.py 2>&1 | tail -60`; it was not recorded as the final run, and the same 309 GB were read again."""
+    text = (command or "").strip()
+    if not text or "\n" in text or "`" in text or "$(" in text:
+        return None
+    segs = _segments_with_ops(text)
+    if not segs or len(segs) < 2:
+        return None
+    for i in range(1, len(segs)):
+        seg, op = segs[i]
+        if op not in ("&&", ";"):
+            continue
+        rest = seg + "".join(f" {o} {s}" for s, o in segs[i + 1:])
+        form = final_run_form(rest, root, script, python)
+        if form is None:
+            continue
+        prefix_parts = segs[:i]
+        for s, o in prefix_parts:
+            if o == "||" or _PREFIX_REFUSED.search(s):
+                return None
+            if s.startswith("cd "):
+                try:
+                    cd = shlex.split(s)
+                    if len(cd) != 2 or (Path(root) / os.path.expanduser(cd[1])).resolve() != Path(root).resolve():
+                        return None
+                except (ValueError, OSError):
+                    return None
+        prefix = prefix_parts[0][0] + "".join(f" {o} {s}" for s, o in prefix_parts[1:])
+        return {"prefix": prefix, "gate": op, "rest": rest, "form": form}
+    return None
+
+
 def final_run_form(command: str, root: Path, script: Path, python: str) -> Optional[dict]:
     """How `command` runs the step's script as the engine runs it, wrapped only in what changes where its output is
     shown or how long it may run; None when it does anything else. Accepted around the engine's command

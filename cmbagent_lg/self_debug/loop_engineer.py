@@ -421,6 +421,7 @@ class Toolbox:
         # (`unchanged_final_run`); `reuse_unchanged` from `engineer_loop_reuse_unchanged_run`.
         self.reused_final_runs: list = []
         self.reuse_unchanged = True
+        self.last_rc, self.last_timed_out = None, False     # of the last plain shell command
 
     # repeated reads
     def forget_reads(self, path: Optional[Path] = None) -> None:
@@ -473,6 +474,7 @@ class Toolbox:
 
     # shell
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
+        self.last_rc, self.last_timed_out = None, False
         if not command or not command.strip():
             return "Error: empty command."
         if self.pack is not None and self.pack.lib_import and not self.lib_in_shell:
@@ -488,6 +490,16 @@ class Toolbox:
         from cmbagent_lg.self_debug import final_run as _fr
 
         form = _fr.final_run_form(command, self.root, self.script, self.python)
+        if form is None:
+            split = _fr.prefixed_final_run(command, self.root, self.script, self.python)
+            if split is not None:
+                # `<commands> && <run of the step's script>`: the commands first, as any command, then the run as the
+                # final run, from the state they left.
+                before = self.shell(split["prefix"], timeout_s=timeout_s)
+                if split["gate"] == "&&" and (self.last_rc != 0 or self.last_timed_out):
+                    return before
+                return (before.rstrip("\n") + "\n" if before.strip() and before.strip() != "(no output)" else "") + \
+                    self.shell(split["rest"], timeout_s=timeout_s)
         if form is not None:
             # The engine's own command, or the same run wrapped in what only changes its display or its time limit
             # (`final_run_form`): run as the executor runs it and recorded, with the shell's default timeout unless
@@ -549,6 +561,7 @@ class Toolbox:
         background = _group_alive(proc.pid)
         if not background:
             self.groups.discard(proc.pid)
+        self.last_rc, self.last_timed_out = rc, timed_out
         if runs_script:
             self.script_runs.append({"mtime": mtime, "rc": rc, "timed_out": timed_out, "wall_s": round(elapsed, 1),
                                      "timeout_s": t, "traceback": "Traceback (most recent call last)" in text,
