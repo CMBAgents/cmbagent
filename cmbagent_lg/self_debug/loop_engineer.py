@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 MAX_LINES = 2000                 # tool output kept inline, as in opencode
+DEFAULT_CONTEXT_TOKENS = 65536   # `PlanContext.engineer_loop_context_tokens`'s default
 MAX_BYTES = 50 * 1024
 _HEAD_SHARE = 0.4                # of a cut output: the first 40 % and the last 60 % (errors come last)
 _GREP_MAX_MATCHES = 200
@@ -87,6 +88,13 @@ _REQUIREMENT = re.compile(r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?
 _INSTALLER_CMD = re.compile(r"(^|[\s;&|(`$])(pip3?(\.\d+)?|uv|conda|mamba|micromamba)\s+(install|download|add|sync)\b"
                             r"|-m\s+pip\s+(install|download)\b|\buv\s+pip\b")
 _INSTALL_TAIL = 6000             # characters of pip's output shown when it fails
+# A page of a file read again with no change to the file and no command run since: from the
+# `_REREAD_NOTE_AFTER`-th such read on, the result carries a note (`Toolbox.read`).
+_REREAD_NOTE_AFTER = 2
+# Shell commands that only show files: they neither change nor run anything, so they do not reset the count above.
+_VIEW_CMD = re.compile(r"^\s*(cat|head|tail|sed\s+-n|less|more|nl|wc|ls|grep|rg|awk|file|stat|du)\b")
+# A script re-attached after a compaction leaves the conversation at most this share of the compaction trigger.
+_ATTACH_SHARE = 0.75
 
 
 def normalise_name(name: str) -> str:
@@ -278,12 +286,13 @@ def package_path(ctx, root) -> Optional[Path]:
     return Path(os.path.expanduser(where)).resolve() if where else Path(root).resolve() / PACKAGE_DIR_NAME
 
 
-def loop_env(root, python: str, home, packages=None) -> dict:
+def loop_env(root, python: str, home, packages=None, lib=None) -> dict:
     """The environment of the loop's shell, and of the executor's run of a loop step's script: the engine's, without
     variables named like secrets, the endpoint registry, the agent socket or values pointing at credentials; the
     interpreter's directory first on PATH; a scratch HOME (`home`), so `~`, however a command spells it, reaches no
     credential, while the user's own site-packages stay importable; unbuffered Python and a non-interactive plotting
-    backend; the run's package directory (`packages`, see `package_path`) first on PYTHONPATH."""
+    backend; the run's package directory (`packages`, see `package_path`) first on PYTHONPATH, and before it the data
+    pack's library directory (`lib`, `datapack.lib_path`), with bytecode writing off so no run writes into the pack."""
     sec = _Secrets.get()
     root = Path(root).resolve()
     env = {k: v for k, v in os.environ.items()
@@ -301,7 +310,23 @@ def loop_env(root, python: str, home, packages=None) -> dict:
     if packages is not None:
         env["PYTHONPATH"] = os.pathsep.join([str(packages)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
                                                                if p and p != str(packages)])
+    if lib is not None:
+        env["PYTHONPATH"] = os.pathsep.join([str(lib)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
+                                                          if p and p != str(lib)])
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def pack_env(env: Optional[dict], lib) -> Optional[dict]:
+    """The environment of an executor's run outside the loop's policy (`env` None: the engine's own) with the data
+    pack's library directory `lib` first on PYTHONPATH and bytecode writing off; `env` itself when `lib` is None."""
+    if lib is None:
+        return env
+    out = dict(os.environ if env is None else env)
+    out["PYTHONPATH"] = os.pathsep.join([str(lib)] + [p for p in out.get("PYTHONPATH", "").split(os.pathsep)
+                                                      if p and p != str(lib)])
+    out["PYTHONDONTWRITEBYTECODE"] = "1"
+    return out
 
 
 def loop_home(logs_dir, step_number: int) -> Path:
@@ -351,8 +376,15 @@ class Toolbox:
 
     def __init__(self, root, outputs_dir, script_path: str, shell_timeout: int, shell_timeout_max: int,
                  deadline: Optional[float] = None, python: Optional[str] = None, logs_dir=None,
-                 step_number: int = 1, attempt: int = 1, packages=None, install: Optional[dict] = None):
+                 step_number: int = 1, attempt: int = 1, packages=None, install: Optional[dict] = None,
+                 pack=None):
         self.root = Path(root).resolve()
+        # The run's data pack (`datapack.DataPack`); None: no `pack_read`/`pack_search` tools, no library on the path.
+        self.pack = pack
+        self.pack_reads: dict = {}          # entry id -> successful reads
+        self.pack_hits: dict = {}           # entry id -> times it was among a search's results
+        self.pack_searches = 0
+        self.lib_in_shell = False           # a shell command line imported the pack's library
         # The run's package directory and the install settings (`install_settings`); None: no `install` tool.
         self.packages = Path(packages) if packages is not None else None
         self.install_cfg = dict(install or {})
@@ -380,6 +412,48 @@ class Toolbox:
         self.inline_bytes = MAX_BYTES       # bytes of one tool result kept inline (`set_inline_cap`)
         self.tool_s = 0.0                   # seconds spent in tool calls (summed; parallel calls overlap)
         self.n_cut = 0
+        # Pages read per file since the file last changed or a command ran, and the re-reads of those pages.
+        self._pages: dict = {}
+        self._rereads: dict = {}
+        self.reread_notes = 0
+        self.wall_budget: float = 0.0       # the loop's wall budget (seconds), for the final run's reserve
+        # Runs of the step's script asked for and not made again, because an unchanged earlier run stands for them
+        # (`unchanged_final_run`); `reuse_unchanged` from `engineer_loop_reuse_unchanged_run`.
+        self.reused_final_runs: list = []
+        self.reuse_unchanged = True
+        self.last_rc, self.last_timed_out = None, False     # of the last plain shell command
+        # With a workflow deadline: copy the step's outputs after each clean final run (`deadline.keep_clean_run`).
+        self.copy_clean_runs = False
+
+    # repeated reads
+    def forget_reads(self, path: Optional[Path] = None) -> None:
+        """Forget the pages read (of `path`, or of every file): after a change or a run, or after a compaction, a
+        read is not a repeat."""
+        with self._lock:
+            if path is None:
+                self._pages.clear()
+                self._rereads.clear()
+            else:
+                self._pages.pop(str(path), None)
+                self._rereads.pop(str(path), None)
+
+    def _reread_note(self, p: Path, offset: int) -> str:
+        """"" for a first read of this page since the file changed or a command ran; from the
+        `_REREAD_NOTE_AFTER`-th re-read on, a note that the text is unchanged. A fleet loop read its own 977-line
+        script page by page between compactions until its budget ran out three times without running it."""
+        key = str(p)
+        with self._lock:
+            pages = self._pages.setdefault(key, set())
+            if offset not in pages:
+                pages.add(offset)
+                return ""
+            self._rereads[key] = n = self._rereads.get(key, 0) + 1
+            if n < _REREAD_NOTE_AFTER:
+                return ""
+            self.reread_notes += 1
+        return (f"\n[Note: you have read pages of {self._show(p)} again {n} times since it last changed or a command "
+                "ran; its text is the same. Work from what you have read: edit it, run it, or write what you need "
+                "into a scratch file, rather than read it again.]")
 
     # paths
     def _path(self, path: str) -> Path:
@@ -397,12 +471,18 @@ class Toolbox:
         return str(p.relative_to(self.root)) if self._inside(p) else str(p)
 
     def _env(self) -> dict:
-        return loop_env(self.root, self.python, self.outputs_dir.parent / "home", self.packages)
+        return loop_env(self.root, self.python, self.outputs_dir.parent / "home", self.packages,
+                        self.pack.lib_dir if self.pack is not None else None)
 
     # shell
     def shell(self, command: str, timeout_s: Optional[int] = None) -> str:
+        self.last_rc, self.last_timed_out = None, False
         if not command or not command.strip():
             return "Error: empty command."
+        if self.pack is not None and self.pack.lib_import and not self.lib_in_shell:
+            from cmbagent_lg.datapack import imports_module
+
+            self.lib_in_shell = imports_module(command, self.pack.lib_import)
         bad = _Secrets.get().named_in(command, self.root)
         if bad:
             return f"Error: the command names {bad}, which holds credentials; it was not run."
@@ -411,22 +491,50 @@ class Toolbox:
                     "importable from the step's script; the command was not run.")
         from cmbagent_lg.self_debug import final_run as _fr
 
-        if _fr.is_final_run_command(command, self.root, self.script, self.python):
-            # The engine's own command: run as the executor runs it and recorded, with the shell's default timeout
-            # unless more is asked for. A run stopped before the step's execution timeout does not count as the
-            # final run (`final_run_state`): the loop then runs the script itself with the full timeout.
-            t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
+        form = _fr.final_run_form(command, self.root, self.script, self.python)
+        if form is None:
+            split = _fr.prefixed_final_run(command, self.root, self.script, self.python)
+            if split is not None:
+                # `<commands> && <run of the step's script>`: the commands first, as any command, then the run as the
+                # final run, from the state they left.
+                before = self.shell(split["prefix"], timeout_s=timeout_s)
+                if split["gate"] == "&&" and (self.last_rc != 0 or self.last_timed_out):
+                    return before
+                return (before.rstrip("\n") + "\n" if before.strip() and before.strip() != "(no output)" else "") + \
+                    self.shell(split["rest"], timeout_s=timeout_s)
+        if form is not None:
+            # The engine's own command, or the same run wrapped in what only changes its display or its time limit
+            # (`final_run_form`): run as the executor runs it and recorded, with the shell's default timeout unless
+            # more is asked for. A run stopped before the step's execution timeout does not count as the final run
+            # (`final_run_state`): the loop then runs the script itself with the full timeout.
+            same = None if form.get("force") else self.unchanged_final_run()
+            if same is not None:
+                return self._reused(command, form, same)
+            asked = timeout_s or form.get("timeout_s")
+            t = self.shell_timeout if not asked else max(1, min(int(asked), self.shell_timeout_max))
             if self.deadline is not None:
                 t = max(1, min(t, int(self.deadline - time.time()) + 1))
-            return self.final_run_text(self.final_run(t, by="model"))
+            rec = self.final_run(t, by="model")
+            if command.strip() == f"python {self.script_rel}":
+                return self.final_run_text(rec)
+            return self._as_asked(command, form, rec)
         t = self.shell_timeout if not timeout_s else max(1, min(int(timeout_s), self.shell_timeout_max))
         if self.deadline is not None:
             t = max(1, min(t, int(self.deadline - time.time()) + 1))
+        cap = self.exploration_cap()
+        capped = cap is not None and t > cap
+        if capped:
+            t = max(1, int(cap))
+        if not _VIEW_CMD.match(command):
+            self.forget_reads()             # a command may change files or show what the code does
         with self._lock:
             self.n_shell += 1
             out_path = self.outputs_dir / f"shell_{self.n_shell:03d}.txt"
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
-        runs_script = self.script_rel in command or str(self.script) in command
+        # A run of the step's script: an interpreter, options other than -c/-m, then the script's path as a word.
+        runs_script = any(re.search(r"python[\d.]*\s+(?:-(?![cm]\b)\S+\s+)*" + re.escape(path) + r"(?=$|[\s;&|)])",
+                                    command)
+                          for path in (self.script_rel, "./" + self.script_rel, str(self.script)))
         mtime = self.script.stat().st_mtime if runs_script and self.script.exists() else None
         t0 = time.time()
         timed_out = False
@@ -455,11 +563,17 @@ class Toolbox:
         background = _group_alive(proc.pid)
         if not background:
             self.groups.discard(proc.pid)
+        self.last_rc, self.last_timed_out = rc, timed_out
         if runs_script:
-            self.script_runs.append({"mtime": mtime, "rc": rc, "timed_out": timed_out})
+            self.script_runs.append({"mtime": mtime, "rc": rc, "timed_out": timed_out, "wall_s": round(elapsed, 1),
+                                     "timeout_s": t, "traceback": "Traceback (most recent call last)" in text,
+                                     "by": "shell"})
         notes = []
         if timed_out:
             notes.append(f"Timed out after {t} s: the command and every process it started were killed.")
+            if capped:
+                notes.append(f"Its time was cut to what is left before the step's final run must start "
+                             f"({self.final_run_reserve():.0f} s are kept for it).")
         elif rc != 0:
             notes.append(f"Exit code: {rc}")
         if background and not timed_out:
@@ -469,6 +583,98 @@ class Toolbox:
             notes.append(f"Wall time: {elapsed:.0f} s")
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + ("\n\n" + "\n".join(notes) if notes else "")
+
+    def unchanged_final_run(self) -> Optional[dict]:
+        """The last final run when it may stand for a new one: reuse is on (`reuse_unchanged`), it exited 0 without
+        timing out, and nothing it depends on changed since (`final_run.still_current`, strict: the script, every
+        file under `codebase/`, so a local module it imports, and the run directory); None otherwise. A full run of
+        a step's script read about 300 GB in one benchmark case, and the loop ran it again unchanged."""
+        if not self.reuse_unchanged or not self.final_runs:
+            return None
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        rec = self.final_runs[-1]
+        if not _fr.succeeded(rec):
+            return None
+        try:
+            current, _ = _fr.still_current(rec, self.root, script=self.script, strict=True)
+        except Exception:  # noqa: BLE001 - when in doubt, run it
+            return None
+        return rec if current else None
+
+    def _reused(self, command: str, form: dict, rec: dict) -> str:
+        """The result of a run of the step's script that was not made again (`unchanged_final_run`): the recorded
+        run's output as the command asks for it, with a note naming the run and the prefix that forces a new one;
+        recorded in `reused_final_runs`."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        with self._lock:
+            self.reused_final_runs.append({"command": command[:300], "seconds": round(float(rec.get("wall_s") or 0), 1),
+                                           "run_ended": rec.get("ended"), "record_sha256": rec.get("record_sha256")})
+        note = (f"(Not run again: neither {self.script_rel} nor anything it depends on in the run directory changed "
+                f"since its run that ended at {rec.get('ended')} (exit 0, {float(rec.get('wall_s') or 0):.0f} s), "
+                f"shown above; that run still counts as the final run. To run it again anyway, for a script that "
+                f"reads state outside the run directory, start the command with {_fr.FORCE_PREFIX}.)")
+        if command.strip() == f"python {self.script_rel}":
+            return self.final_run_text(rec) + "\n" + note
+        return self._as_asked(command, form, rec, note=note)
+
+    def _as_asked(self, command: str, form: dict, rec: dict, note: Optional[str] = None) -> str:
+        """The result of a final run the model asked for in a wrapped form (`final_run.final_run_form`): the run's
+        output written where the command redirected it, passed through its display filter, followed by what the
+        commands after it show (`$?` and `${PIPESTATUS[0]}` read as the run's exit code), and the run's notes."""
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        out = _fr.read_stream(rec["stdout_path"], _MAX_SHELL_CAPTURE)
+        err = _fr.read_stream(rec["stderr_path"], _MAX_SHELL_CAPTURE)
+        both = out + ("" if not err or out.endswith("\n") or not out else "\n") + err
+        merged = "2>&1" in command
+        shown = both if merged or not form.get("redirect") else out
+        notes = []
+        stdout_away = False
+        for op, path in form.get("redirect") or []:
+            body = {"2>": err, "&>": both, "&>>": both}.get(op, both if merged else out)
+            stdout_away = stdout_away or op not in ("2>",)
+            if path == "/dev/null":
+                continue
+            target = self._path(path)
+            if _Secrets.get().denied(target, self.root):
+                notes.append(f"{path} holds credentials; the output was not written there.")
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "a" if op.endswith(">>") else "w") as fh:
+                    fh.write(redact(body))
+            except OSError as e:
+                notes.append(f"The output could not be written to {path}: {e}")
+        text = "" if stdout_away else shown
+        written = [p for op, p in form.get("redirect") or [] if p != "/dev/null"] + _fr.tee_targets(form.get("filter"))
+        if form.get("filter") and text:
+            try:
+                r = subprocess.run(["/bin/bash", "-c", form["filter"]], input=text, capture_output=True, text=True,
+                                   cwd=str(self.root), timeout=60, env=self._env())
+                text = r.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        text = redact(text)
+        text, _ = truncate(text, None, max_bytes=self.inline_bytes)
+        if written:
+            # What the command's own streams wrote is part of the run, not a change after it.
+            try:
+                kept = _fr.absorb_stream_outputs(rec, self.root, self.script, self.logs_dir, self.step_number, written)
+            except Exception as e:  # noqa: BLE001 - the run then reads as changed, as before
+                kept = {"not_absorbed": f"{type(e).__name__}: {e}"}
+            if kept.get("not_absorbed"):
+                print(f"[engineer_loop] step {self.step_number}: the files this run's command wrote are not part of "
+                      f"its record ({kept['not_absorbed']})", file=sys.stderr, flush=True)
+        if form.get("after"):
+            rc = str(rec["returncode"])
+            after = re.sub(r"\$\{PIPESTATUS\[0\]\}|\$PIPESTATUS|\$\?", rc, form["after"])
+            text = text.rstrip("\n") + ("\n" if text.strip() else "") + self.shell(after)
+        tail = self.final_run_text(rec).rsplit("\n\n", 1)[-1]
+        return ((text.rstrip("\n") if text.strip() else "(no output shown)") + "\n\n" + "\n".join(notes + [tail])
+                + "\n" + (note or f"(This command runs {self.script_rel} as the engine does: it was run and recorded as "
+                                  "the step's final run, and its output written and shown as the command asks.)"))
 
     def set_inline_cap(self, nbytes: int) -> None:
         """Bound one tool result kept inline to `nbytes` (`inline_cap_bytes`); the rest stays in a saved file."""
@@ -482,6 +688,7 @@ class Toolbox:
 
         argv = sandboxed([self.python, str(self.script)])
         mtime = self.script.stat().st_mtime if self.script.exists() else None
+        self.forget_reads()
         with self._lock:
             self.n_shell += 1
         rec = _fr.execute(argv, self.root, self.script, self.python, self._env(), self.logs_dir, self.outputs_dir,
@@ -489,9 +696,19 @@ class Toolbox:
         for g in list(self.groups):
             if not _group_alive(g):
                 self.groups.discard(g)
+        if self.copy_clean_runs and _fr.succeeded(rec):
+            from cmbagent_lg.workflow.deadline import keep_clean_run
+
+            try:
+                keep_clean_run(self.root, self.step_number, self.attempt)
+            except Exception as e:  # noqa: BLE001 - the copy is a safeguard, never a cause of failure
+                print(f"[engineer_loop] step {self.step_number}: no copy of the clean run's outputs ({e})", file=sys.stderr,
+                      flush=True)
         with self._lock:
             self.final_runs.append(rec)
-            self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"]})
+            self.script_runs.append({"mtime": mtime, "rc": rec["returncode"], "timed_out": rec["timed_out"],
+                                     "wall_s": rec.get("wall_s"), "timeout_s": rec.get("timeout_s"),
+                                     "traceback": _has_traceback(rec.get("stderr_path")), "by": "final_run"})
         return rec
 
     def final_run_text(self, rec: dict) -> str:
@@ -515,8 +732,40 @@ class Toolbox:
             notes.append(f"Exit code: {rec['returncode']}")
         notes.append(f"Wall time: {rec['wall_s']:.0f} s. Final run of {self.script_rel} as the engine runs it; "
                      f"recorded ({len(rec.get('written') or [])} file(s) written).")
+        silent = self.silent_entry_point(rec)
+        if silent:
+            notes.append(silent)
         body = shown.rstrip("\n") if shown.strip() else "(no output)"
         return body + "\n\n" + "\n".join(notes)
+
+    # the wall reserve
+    def expected_run_s(self) -> float:
+        """How long a full run of the step's script is expected to take: the latest run that ended on its own (not
+        stopped at a timeout), or, when a later run was stopped, the longer of the two. 0 without a run."""
+        done = [float(r.get("wall_s") or 0) for r in self.script_runs if not r.get("timed_out")]
+        cut = [float(r.get("wall_s") or 0) for r in self.script_runs if r.get("timed_out")]
+        last = done[-1] if done else 0.0
+        if self.script_runs and self.script_runs[-1].get("timed_out"):
+            last = max(last, cut[-1])
+        return last
+
+    def final_run_reserve(self) -> float:
+        """Seconds of the wall budget kept for the step's final run: 1.25 times the expected run (`expected_run_s`)
+        plus a minute, at least a tenth of the wall budget, at most the step's execution timeout plus a minute and
+        half the wall budget."""
+        if not self.wall_budget:
+            return 0.0
+        want = max(1.25 * self.expected_run_s(), 0.1 * self.wall_budget) + 60
+        return min(want, self.shell_timeout_max + 60, 0.5 * self.wall_budget)
+
+    def exploration_cap(self) -> Optional[float]:
+        """The longest a command other than the final run may take now: the wall time left less the final run's
+        reserve, while the script exists and has no current successful final run; None otherwise."""
+        if self.deadline is None or not self.wall_budget or not self.script.exists():
+            return None
+        if self.final_runs and self.final_run_state()[0] == "ok":
+            return None
+        return max(1.0, self.deadline - time.time() - self.final_run_reserve())
 
     def final_run_state(self) -> tuple:
         """(state, record, why) of the last final run: "none" (no final run yet), "stale" (the script, another
@@ -527,6 +776,12 @@ class Toolbox:
         if not self.final_runs:
             return "none", None, "the script has not been run as the engine runs it"
         rec = self.final_runs[-1]
+        # A run stopped at the wall budget's end, before the execution timeout, does not replace an earlier
+        # successful run that is still current.
+        if rec.get("timed_out") and int(rec.get("timeout_s") or 0) < self.shell_timeout_max:
+            for older in reversed(self.final_runs[:-1]):
+                if _fr.succeeded(older) and _fr.still_current(older, self.root, script=self.script, strict=False)[0]:
+                    return "ok", older, ""
         current, why = _fr.still_current(rec, self.root, script=self.script, strict=False)
         if not current:
             return "stale", rec, why
@@ -586,7 +841,7 @@ class Toolbox:
             last = i + 1
         head = f"File {self._show(p)}, lines {offset}-{last} of {len(lines)}"
         tail = [f"[more lines: continue with offset {last + 1}]"] if last < len(lines) else []
-        return "\n".join([head] + out + tail)
+        return "\n".join([head] + out + tail) + self._reread_note(p, offset)
 
     def write(self, path: str, content: str) -> str:
         with self._lock:
@@ -600,6 +855,8 @@ class Toolbox:
             return f"Error: {path} is a directory."
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+        self._pages.pop(str(p), None)
+        self._rereads.pop(str(p), None)
         return f"Wrote {content.count(chr(10)) + (0 if content.endswith(chr(10)) or not content else 1)} lines " \
                f"({len(content.encode())} bytes) to {self._show(p)}"
 
@@ -629,6 +886,8 @@ class Toolbox:
             return (f"Error: found {n} matches of old_string in {self._show(p)}, but expected exactly one. Add "
                     "surrounding lines to make it unique, or set replace_all to replace every occurrence.")
         p.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
+        self._pages.pop(str(p), None)
+        self._rereads.pop(str(p), None)
         return f"Edited {self._show(p)} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
     def grep(self, pattern: str, path: str = ".", include: Optional[str] = None) -> str:
@@ -690,6 +949,58 @@ class Toolbox:
         if len(found) > _GLOB_MAX:
             out.append(f"[{len(found) - _GLOB_MAX} more; narrow the pattern]")
         return "\n".join(out) if out else "No file matches."
+
+    # data pack
+    def pack_read(self, id: str) -> str:
+        if self.pack is None:
+            return "Error: this run has no data pack."
+        from cmbagent_lg.datapack import read_entry
+
+        text, got = read_entry(self.pack, id)
+        if got is not None:
+            with self._lock:
+                self.pack_reads[got] = self.pack_reads.get(got, 0) + 1
+        return text
+
+    def pack_search(self, query: str) -> str:
+        if self.pack is None:
+            return "Error: this run has no data pack."
+        from cmbagent_lg.datapack import search_text
+
+        text, ids = search_text(self.pack, query)
+        with self._lock:
+            self.pack_searches += 1
+            for i in ids:
+                self.pack_hits[i] = self.pack_hits.get(i, 0) + 1
+        return text
+
+    def pack_usage(self, written=()) -> Optional[dict]:
+        """The loop's use of the data pack, for its end record: the pack (name, version, content hash), the reads
+        per entry, the searches and how often each entry was among their results, and whether the pack's library
+        was imported, read statically from the shell's command lines, the step's script and the Python files the
+        loop wrote (`lib_imported_in`). None without a pack."""
+        if self.pack is None:
+            return None
+        from cmbagent_lg.datapack import imports_module, record
+
+        where = ["shell"] if self.lib_in_shell else []
+        if self.pack.lib_import:
+            files = [self.script_rel] + [w for w in written if str(w).endswith(".py") and w != self.script_rel]
+            scratch = self.root / "codebase" / f"step_{self.step_number}_scratch"
+            if scratch.is_dir():
+                files += sorted(p.relative_to(self.root).as_posix() for p in scratch.rglob("*.py"))[:200]
+            for rel in files:
+                p = self.root / rel
+                try:
+                    if _is_regular(p) and p.stat().st_size <= _MAX_READ_FILE and imports_module(
+                            p.read_text(errors="replace"), self.pack.lib_import):
+                        where.append(str(rel))
+                except OSError:
+                    continue
+        with self._lock:
+            return {**record(self.pack), "reads": dict(sorted(self.pack_reads.items())),
+                    "searches": self.pack_searches, "search_hits": dict(sorted(self.pack_hits.items())),
+                    "lib_imported": bool(where), "lib_imported_in": where}
 
     # state read by the loop
     # install
@@ -857,6 +1168,21 @@ class Toolbox:
                 + ". The directory is first on PYTHONPATH in the shell and in the run of the step's script.")
         return finish("installed", text, plan=plan, replaced=replaced, size_mb=round(size_mb, 1))
 
+    def silent_entry_point(self, rec: Optional[dict]) -> Optional[str]:
+        """The diagnosis of a final run that exited 0 with empty output because the script's entry point is never
+        called (`static_preflight.silent_entry_point_diagnosis`); None for any other run."""
+        if not rec or not self.script.exists():
+            return None
+        try:
+            from cmbagent_lg.self_debug import final_run as _fr
+            from cmbagent_lg.self_debug.static_preflight import silent_entry_point_diagnosis
+
+            return silent_entry_point_diagnosis(self.script.read_text(errors="replace"), rec.get("returncode"),
+                                                _fr.read_stream(rec["stdout_path"], 4096),
+                                                _fr.read_stream(rec["stderr_path"], 4096), f"`{self.script_rel}`")
+        except Exception:  # noqa: BLE001 - a diagnosis never breaks the loop
+            return None
+
     def script_ran_since_change(self) -> bool:
         """True when the step's script exists and its last run, made after its last change, exited 0."""
         if not self.script.exists() or not self.script_runs:
@@ -873,6 +1199,16 @@ class Toolbox:
                 n += 1
             self.groups.discard(g)
         return n
+
+
+def _has_traceback(path) -> bool:
+    """A Python traceback in the stream file `path` (its last 64 KB); False when it cannot be read."""
+    try:
+        from cmbagent_lg.self_debug import final_run as _fr
+
+        return "Traceback (most recent call last)" in _fr.read_stream(path, 65536)
+    except (OSError, TypeError):
+        return False
 
 
 def _walk(base: Path):
@@ -931,8 +1267,9 @@ class _Transcript:
 
 
 def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
-    """The six tools as LangChain tools. Each call is counted, logged, refused when it repeats the two calls before
-    it or when the tool-call budget is spent."""
+    """The six tools as LangChain tools, with `install` and the data pack's `pack_read` and `pack_search` when the run
+    has them. Each call is counted, logged, refused when it repeats the two calls before it or when the tool-call
+    budget is spent."""
     from langchain_core.tools import StructuredTool
 
     def wrap(name: str, fn: Callable) -> Callable:
@@ -1001,6 +1338,13 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     def glob(pattern: str, path: str = ".") -> str:
         """List the files under `path` that match a glob pattern, e.g. "**/*.py"."""
 
+    def pack_read(id: str) -> str:
+        """Return the text of an entry of the data pack, by its id in the pack's index."""
+
+    def pack_search(query: str) -> str:
+        """Find the entries of the data pack that best match a keyword query (over their titles, tags, when to read
+        them and their text): ids, titles and a snippet of each, best first."""
+
     def install(packages: list[str]) -> str:
         """Install Python packages that are not installed (requirements such as `name` or `name==1.2`) from the
         package index into this run's package directory, which is importable from the shell and from the step's
@@ -1010,6 +1354,8 @@ def make_tools(box: Toolbox, transcript: _Transcript, notes: dict):
     named = (("shell", shell), ("read", read), ("write", write), ("edit", edit), ("grep", grep), ("glob", glob))
     if box.packages is not None:
         named += (("install", install),)
+    if box.pack is not None:
+        named += (("pack_read", pack_read), ("pack_search", pack_search))
     for name, sig in named:
         tools.append(StructuredTool.from_function(func=wrap(name, getattr(box, name)), name=name,
                                                   description=" ".join(sig.__doc__.split()),
@@ -1033,35 +1379,124 @@ def _schema_of(fn: Callable):
 
 
 def loop_model(ctx, max_output: Optional[int]):
-    """The engineer's chat model (the `coder` role) with the loop's output limit and reasoning budget."""
+    """The engineer's chat model (the `coder` role) with the loop's output limit and reasoning budget
+    (`reasoning_control`). The output limit is the client's own field: `max_tokens`, or a Gemini client's
+    `max_output_tokens` (a Gemini engineer called directly ran without the loop's limit: replies of 16,351 tokens
+    under a stated limit of 16,000)."""
     from cmbagent_lg.llms import chat_model
 
     base = chat_model(ctx.engineer_model, "coder")
     update: dict = {}
-    if max_output and hasattr(base, "max_tokens"):
-        update["max_tokens"] = int(max_output)
-    budget = getattr(ctx, "engineer_loop_reasoning_budget", None)
-    if budget is not None and hasattr(base, "extra_body"):
-        body = dict(getattr(base, "extra_body", None) or {})
-        if int(budget) <= 0:
-            body.pop("reasoning_budget_tokens", None)
-            body.pop("reasoning_budget_message", None)
-        else:
-            body["reasoning_budget_tokens"] = int(budget)
-        update["extra_body"] = body or None
+    fields = getattr(type(base), "model_fields", {}) or {}
+    if max_output:
+        if hasattr(base, "max_tokens") or "max_tokens" in fields:
+            update["max_tokens"] = int(max_output)
+        elif "max_output_tokens" in fields:
+            update["max_output_tokens"] = int(max_output)
+    limit = int(max_output or getattr(base, "max_tokens", None) or getattr(base, "max_output_tokens", None) or 0)
+    more, _how = reasoning_control(ctx, base, limit)
+    update.update(more)
     return base.model_copy(update=update) if update else base
 
 
-def context_window(ctx, model: Optional[str] = None) -> int:
-    """The context window of `model` (default: the engineer's): its registry entry's `context_tokens`, else
-    `engineer_loop_context_tokens`."""
-    from cmbagent_lg.llms import endpoints
+# Request fields that hold a reasoning budget in an OpenAI-compatible server's `extra_body`: llama.cpp's, and the
+# nested `reasoning.max_tokens` of gateways that take the unified reasoning parameter.
+_BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget_message")
 
+
+def _set_path(body: dict, path: str, value) -> dict:
+    """`body` with the dotted `path` set to `value` (None: removed); nested dicts are copied, never shared."""
+    keys = path.split(".")
+    out = dict(body)
+    node = out
+    for k in keys[:-1]:
+        nxt = node.get(k)
+        nxt = dict(nxt) if isinstance(nxt, dict) else {}
+        node[k] = nxt
+        node = nxt
+    if value is None:
+        node.pop(keys[-1], None)
+    else:
+        node[keys[-1]] = value
+    return out
+
+
+def reasoning_control(ctx, base, max_output: int = 0) -> tuple:
+    """(client fields to update, what was done) for `engineer_loop_reasoning_budget` through the client's own
+    thinking control. None: nothing changes. N > 0: the budget, at most the output limit less a quarter of it (at
+    least 1024 tokens), so that a reply cannot spend the whole limit reasoning: an OpenAI-compatible server's
+    `extra_body` gets it at the registry entry's `reasoning_budget_field` (a dotted path), else at a budget field the
+    coder's request fields already carry (`reasoning.max_tokens`), else as `reasoning_budget_tokens`; a Gemini client
+    gets `thinking_budget` (its `thinking_level` dropped: the API takes one or the other); an Anthropic client gets
+    extended thinking with that `budget_tokens` (at least 1024, the API's minimum; temperature left to the API,
+    which requires its default with thinking); OpenAI's own API has no token budget and is left as it is, said so.
+    0: the budget fields an OpenAI-compatible request carries are removed (thinking bounded by the output limit
+    only); other clients are left as they are."""
+    budget = getattr(ctx, "engineer_loop_reasoning_budget", None)
+    if budget is None:
+        return {}, "none"
+    budget = int(budget)
+    if budget > 0 and max_output:
+        budget = max(1, min(budget, max_output - max(1024, max_output // 4)))
+    kind = type(base).__name__
+    fields = getattr(type(base), "model_fields", {}) or {}
+    if "extra_body" in fields and (getattr(base, "openai_api_base", None) or getattr(base, "extra_body", None)):
+        from cmbagent_lg.llms import endpoints
+
+        try:
+            entry = endpoints().get(getattr(ctx, "engineer_model", None) or "") or {}
+        except Exception:  # noqa: BLE001 - a registry problem surfaces at the model call
+            entry = {}
+        body = dict(getattr(base, "extra_body", None) or {})
+        named = entry.get("reasoning_budget_field")
+        nested = isinstance(body.get("reasoning"), dict) and "max_tokens" in body["reasoning"]
+        if budget <= 0:
+            for k in _BUDGET_KEYS:
+                body.pop(k, None)
+            for path in filter(None, (named, "reasoning.max_tokens" if nested else None)):
+                body = _set_path(body, path, None)
+            return {"extra_body": body or None}, "budget fields removed"
+        path = named or ("reasoning.max_tokens" if nested else "reasoning_budget_tokens")
+        return {"extra_body": _set_path(body, path, budget)}, f"extra_body {path}={budget}"
+    if "thinking_budget" in fields:
+        if budget <= 0:
+            return {}, "left as it is"
+        return {"thinking_budget": budget, "thinking_level": None}, f"thinking_budget={budget}"
+    if kind.startswith("ChatAnthropic") and "thinking" in fields:
+        if budget <= 0:
+            return {}, "left as it is"
+        b = max(1024, budget)
+        return {"thinking": {"type": "enabled", "budget_tokens": b}, "temperature": None}, f"thinking budget_tokens={b}"
+    return {}, f"not applied: {kind} has no reasoning token budget"
+
+
+def context_window(ctx, model: Optional[str] = None) -> int:
+    """The context window of `model` (default: the engineer's): its registry entry's `context_tokens`; else, for a
+    model outside the registry, `engineer_loop_context_tokens` when it was set to another value than its default,
+    then the provider's window by family name (`llms.known_context_window`), then `engineer_loop_context_tokens`."""
+    from cmbagent_lg.llms import endpoints, known_context_window
+
+    name = model or getattr(ctx, "engineer_model", None) or ""
     try:
-        e = endpoints().get(model or ctx.engineer_model or "") or {}
+        e = endpoints().get(name) or {}
     except Exception:  # noqa: BLE001 - a registry problem surfaces at the model call, not here
         e = {}
-    return int(e.get("context_tokens") or getattr(ctx, "engineer_loop_context_tokens", 65536))
+    if e.get("context_tokens"):
+        return int(e["context_tokens"])
+    setting = getattr(ctx, "engineer_loop_context_tokens", None) or DEFAULT_CONTEXT_TOKENS
+    if int(setting) != DEFAULT_CONTEXT_TOKENS:
+        return int(setting)
+    try:
+        known = None if e else known_context_window(name or _default_model())
+    except Exception:  # noqa: BLE001
+        known = None
+    return int(known or setting)
+
+
+def _default_model() -> str:
+    from cmbagent_lg.llms import _DEFAULT_MODEL
+
+    return _DEFAULT_MODEL
 
 
 def estimate_tokens(messages) -> int:
@@ -1069,6 +1504,43 @@ def estimate_tokens(messages) -> int:
     from langchain_core.messages.utils import count_tokens_approximately
 
     return count_tokens_approximately(messages, chars_per_token=3.0)
+
+
+# What a cache read costs the loop's token budget, per token, when the run context does not say
+# (`engineer_loop_cache_read_weight`): the providers bill a cached input token at about a tenth of an uncached one.
+CACHE_READ_WEIGHT = 0.1
+
+
+TOKEN_SPLIT_KEYS = ("input", "fresh_input", "cache_read", "output", "reasoning")
+
+
+def usage_split(usage: Optional[dict]) -> dict:
+    """One call's tokens as the provider reported them, split: `input` (the whole prompt), `fresh_input` (the part
+    not read from the provider's cache), `cache_read`, `output` (reasoning included, as providers count it) and
+    `reasoning` (the part of `output` spent reasoning, 0 when the provider does not say)."""
+    usage = usage or {}
+    inp, out = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+    cached = max(0, min(int(((usage.get("input_token_details") or {}).get("cache_read")) or 0), inp))
+    reasoning = int(((usage.get("output_token_details") or {}).get("reasoning")) or 0)
+    return {"input": inp, "fresh_input": inp - cached, "cache_read": cached, "output": out, "reasoning": reasoning}
+
+
+def count_usage(stats: dict, usage: Optional[dict], weight: float) -> dict:
+    """Add one call's usage to the loop's counts and return its split (`usage_split`): `tokens`, input plus output
+    as reported; `cache_read_tokens`; `token_split`, the sums of the split over every call of the loop (compaction
+    summaries and the closing account included); `budget_tokens`, what the token budget is charged, in which a
+    prompt token read from the provider's cache counts `weight` of an uncached one, so the budget measures the work
+    a loop asks for rather than how often its prompt is resent (a loop of 73 calls on a 70k-token prompt reported
+    6M tokens, 95 % of them cache reads)."""
+    split = usage_split(usage)
+    stats["tokens"] += split["input"] + split["output"]
+    stats["cache_read_tokens"] = stats.get("cache_read_tokens", 0) + split["cache_read"]
+    total = stats.setdefault("token_split", dict.fromkeys(TOKEN_SPLIT_KEYS, 0))
+    for k in TOKEN_SPLIT_KEYS:
+        total[k] += split[k]
+    stats["budget_tokens"] = stats.get("budget_tokens", 0) + split["fresh_input"] + \
+        int(round(weight * split["cache_read"])) + split["output"]
+    return split
 
 
 def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
@@ -1085,14 +1557,19 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 why = "tool-call"
             elif time.time() >= limits["deadline"]:
                 why = "wall-time"
-            elif stats["tokens"] >= limits["tokens"]:
+            elif stats["budget_tokens"] >= limits["tokens"]:
                 why = "token"
+            elif stats["model_calls"] + stats["summary_calls"] >= limits["model_calls"]:
+                why = "model-call"
             elif box.refusals >= _MAX_REPEAT_REFUSALS:
                 why = "repeated-call"
             if why:
                 stats["stop"] = f"{why} budget"
                 transcript.add(kind="stop", reason=stats["stop"])
                 return {"jump_to": "end"}
+            reserve = _reserve_check(box, transcript, notes, limits, stats)
+            if reserve is not None:
+                return reserve
             if not stats["nudged_half"] and not box.script.exists() and _half_spent(box, limits, stats):
                 # Three loops of a benchmark pilot ended on their 90-minute wall budget without any script: past
                 # half the budget, the model is told once to write and run it now.
@@ -1112,14 +1589,14 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
                 return None
             stats["model_calls"] += 1
             usage = msg.usage_metadata or {}
-            stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            split = count_usage(stats, usage, limits["cache_weight"])
             stats["output_tokens"] += int(usage.get("output_tokens") or 0)
             meta = msg.response_metadata or {}
             finish = meta.get("finish_reason") or meta.get("stop_reason")
             if str(finish).lower() in ("length", "max_tokens"):
                 finish = "length"         # the output limit, as OpenAI-compatible, Anthropic and Gemini name it
             transcript.add(kind="model", text=msg.text[:8000], tool_calls=[
-                {"name": c["name"], "args": c["args"]} for c in msg.tool_calls], finish=finish, usage=usage,
+                {"name": c["name"], "args": c["args"]} for c in msg.tool_calls], finish=finish, usage=usage, split=split,
                 invalid=[str(c.get("error"))[:300] for c in (msg.invalid_tool_calls or [])])
             if finish == "length":
                 stats["length_cuts"] += 1
@@ -1153,19 +1630,74 @@ def _control_middleware(box: Toolbox, transcript: _Transcript, notes: dict, limi
     return LoopControl()
 
 
+_RESERVE_NOTICE_S = 300          # seconds before the final run's reserve at which the model is told to make it
+
+
+def _reserve_check(box: Toolbox, transcript: _Transcript, notes: dict, limits: dict, stats: dict):
+    """The wall budget's reserve for the step's final run (`Toolbox.final_run_reserve`), checked before each model
+    call while the script exists and has no current successful final run: within `_RESERVE_NOTICE_S` (or a tenth of
+    the budget, if more) of the reserve the model is told once to make its final run now; at the reserve the loop
+    stops calling the model and runs the script itself (`run_loop`), so the step does not end on its wall budget
+    with the run that would have been its final run cut short. Four loops of a benchmark ended so, and the executor
+    then ran the script once more."""
+    from langchain_core.messages import HumanMessage
+
+    if not box.wall_budget or not box.script.exists():
+        return None
+    left = limits["deadline"] - time.time()
+    reserve = box.final_run_reserve()
+    notice = min(max(_RESERVE_NOTICE_S, 0.1 * box.wall_budget), 0.25 * box.wall_budget)
+    if left > reserve + notice:
+        return None
+    if box.final_runs and box.final_run_state()[0] == "ok":
+        return None
+    if left <= reserve:
+        stats["stop"] = "wall-time reserve"
+        transcript.add(kind="stop", reason=stats["stop"], left_s=round(left), reserve_s=round(reserve),
+                       expected_run_s=round(box.expected_run_s()))
+        return {"jump_to": "end"}
+    if stats.get("reserve_noted"):
+        return None
+    stats["reserve_noted"] = True
+    transcript.add(kind="reminder", reason="the final run's reserve is near", left_s=round(left),
+                   reserve_s=round(reserve), expected_run_s=round(box.expected_run_s()))
+    return {"messages": [HumanMessage(notes["final_run_reserve"].format(
+        script_path=box.script_rel, left_min=max(1, int(left // 60)), expected_s=int(box.expected_run_s()),
+        reserve_min=max(1, int(reserve // 60)), timeout_s=int(box.shell_timeout_max)).strip())]}
+
+
 def _half_spent(box: Toolbox, limits: dict, stats: dict) -> bool:
     """Half of the loop's wall time, tool calls or tokens is used."""
     wall = limits["deadline"] - limits["start"]
     return (time.time() - limits["start"] >= 0.5 * wall or box.calls >= 0.5 * limits["tool_calls"]
-            or stats["tokens"] >= 0.5 * limits["tokens"])
+            or stats["budget_tokens"] >= 0.5 * limits["tokens"])
 
 
 class _SummaryFailed(Exception):
     pass
 
 
+def _script_message(script: Optional[Path], script_rel: str, note: str, room: int, ratio: float):
+    """(message or None, why) for the step's script re-attached after a compaction: its current text verbatim when
+    it exists and its estimated tokens (scaled by the observed `ratio`) fit in `room`."""
+    from langchain_core.messages import HumanMessage
+
+    if script is None or not _is_regular(script):
+        return None, "no script yet"
+    try:
+        code = redact(script.read_text(errors="replace"))
+    except OSError as e:
+        return None, f"not readable: {e}"
+    msg = HumanMessage(note.format(script_path=script_rel, n_lines=code.count("\n") + 1, code=code.rstrip()).strip())
+    need = int(ratio * estimate_tokens([msg]))
+    if need > room:
+        return None, f"does not fit ({need} tokens, room {max(room, 0)})"
+    return msg, f"attached ({need} tokens)"
+
+
 def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_prompt: str, dropped_note: str,
-                           transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None):
+                           transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None,
+                           box: Optional["Toolbox"] = None, script_note: str = ""):
     """Compaction: LangChain's `SummarizationMiddleware` (its cutoff that keeps tool calls with their results, its
     summary message) with the loop's own rule for when and how far it compacts.
 
@@ -1188,6 +1720,9 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
       fits.
     - Its time and its summary call's tokens count in the loop's budgets (failed calls included); each compaction,
       failure and drop is written to the transcript when it happens, with the size before and after.
+    - After a summary or a drop, the step's script is attached verbatim (`box.script`, `script_note`) when it leaves
+      the conversation under `_ATTACH_SHARE` of the trigger, and the pages the model had read are forgotten
+      (`Toolbox.forget_reads`), so that the loop does not spend its next calls reading the script back.
     """
     from langchain.agents.middleware import SummarizationMiddleware
     from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
@@ -1255,7 +1790,8 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
                 raise _SummaryFailed(f"{type(e).__name__}: {str(e)[:300]}") from e
             usage = getattr(reply, "usage_metadata", None) or {}
             used = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-            stats["tokens"] += used
+            stats["summary_calls"] += 1
+            count_usage(stats, usage, stats["cache_weight"])
             stats["compaction_tokens"] += used
             text = (reply.text or "").strip()
             if not text:
@@ -1316,6 +1852,13 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
                 new = self._build_new_messages(summary)
                 stats["compactions"] += 1
                 action = "summarised"
+            attached = None
+            if box is not None and script_note:
+                room = int(_ATTACH_SHARE * trigger) - int(ratio * estimate_tokens(new + kept))
+                msg, attached = _script_message(box.script, box.script_rel, script_note, room, ratio)
+                if msg is not None:
+                    new = new + [msg]
+                box.forget_reads()
             new = new + kept
             stats["last_compaction_at"] = calls
             stats["stale_usage"].update(m.id for m in messages if isinstance(m, AIMessage))
@@ -1323,7 +1866,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             transcript.add(kind="compaction", at_model_call=calls + 1, action=action, error=error,
                            tokens_before=size, tokens_after=int(after * ratio), ratio=round(ratio, 2),
                            trigger=trigger, hard=hard, seconds=round(dt, 1), messages_before=len(messages),
-                           messages_after=len(new), summary=(summary or "")[:6000])
+                           messages_after=len(new), script=attached, summary=(summary or "")[:6000])
             return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *new]}
 
     return LoopCompaction(model, trigger=("tokens", trigger), keep=("tokens", keep), token_counter=estimate_tokens,
@@ -1346,10 +1889,17 @@ def inline_cap_bytes(ctx, system_prompt: str) -> int:
 def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int) -> dict:
     """The compaction thresholds, in estimated tokens of the conversation (the system prompt excluded):
     `hard`, past which the next call would not fit the window with its output limit; `trigger`, 85 % of that or
-    `compact_at` less the system prompt, whichever is lower; `keep`, the recent part kept verbatim (30 % of
-    `trigger`, at most 12000); `summary_cap` (15 % of `trigger`). A compaction thus ends at about half the trigger."""
+    `compact_at` less the system prompt, whichever is lower, but never below half of `compact_at` while the window
+    allows it; `keep`, the recent part kept verbatim (30 % of `trigger`, at most 12000); `summary_cap` (15 % of
+    `trigger`). A compaction thus ends at about half the trigger.
+
+    The floor: the system prompt grows with the run (the accounts and summaries of earlier steps), and `compact_at`
+    less it left a late step of a fleet run 19k tokens of conversation, less than its own 977-line script; the loop
+    read the script in pages, compacted every four or five calls, read it again, and spent three attempts (18M
+    tokens) without running it once."""
     hard = max(2000, window - int(max_output or 16000) - system_tokens - 1000)
-    trigger = max(min(4000, hard), min(int(0.85 * hard), int(compact_at) - system_tokens))
+    conversation = max(int(compact_at) - system_tokens, int(compact_at) // 2)
+    trigger = max(min(4000, hard), min(int(0.85 * hard), conversation))
     keep = max(1000, min(12000, int(0.30 * trigger)))
     summary_cap = max(800, int(0.15 * trigger))
     return {"hard": hard, "trigger": trigger, "keep": keep, "summary_cap": summary_cap}
@@ -1367,7 +1917,15 @@ def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits:
 
     state, rec, why = box.final_run_state()
     if state == "ok":
-        return None
+        silent = box.silent_entry_point(rec)
+        if not silent or stats.get("sent_back_silent") == rec.get("record_sha256") \
+                or stats["final_run_turns"] >= _MAX_FINAL_RUN_TURNS:
+            return None
+        # Exit 0 with no output because the script's entry point is never called: the step would deliver nothing.
+        stats["sent_back_silent"] = rec.get("record_sha256")
+        stats["final_run_turns"] += 1
+        transcript.add(kind="final_run", action="sent back: the entry point is never called", why=silent)
+        return {"messages": [HumanMessage(silent)], "jump_to": "model"}
     if stats["final_run_turns"] >= _MAX_FINAL_RUN_TURNS:
         transcript.add(kind="final_run", action="ended without a successful final run", state=state, why=why)
         return None
@@ -1406,6 +1964,24 @@ def _final_run_check(box: Toolbox, transcript: _Transcript, notes: dict, limits:
     return {"messages": [HumanMessage(notes["final_run_by_loop"].format(
         script_path=box.script_rel, why=why, output=box.final_run_text(rec),
         next=nxt.format(script_path=box.script_rel).strip()).strip())], "jump_to": "model"}
+
+
+def _reserve_final_run(box: Toolbox, transcript: _Transcript, limits: dict, stats: dict) -> None:
+    """The final run the loop makes when it stopped the model at the wall budget's reserve, within the time left
+    and the step's execution timeout."""
+    from cmbagent_lg.self_debug import final_run as _fr
+
+    left = limits["deadline"] - time.time()
+    if left < _MIN_FINAL_RUN_S:
+        transcript.add(kind="final_run", action="not run: no time left at the reserve", left_s=round(left))
+        return
+    t0 = time.time()
+    rec = box.final_run(min(float(box.shell_timeout_max), left), by="loop")
+    stats["final_run_s"] += time.time() - t0
+    transcript.add(kind="final_run", action="run by the loop at the wall budget's reserve", **(_fr.summary(rec) or {}))
+    print(f"[engineer_loop] step {box.step_number} attempt {box.attempt}: stopped at the final run's reserve; the "
+          f"loop ran {box.script_rel}: exit {rec['returncode']}{' (timed out)' if rec['timed_out'] else ''}, "
+          f"{rec['wall_s']:.0f} s", file=sys.stderr, flush=True)
 
 
 _ENGINE_DIRS = {"codebase", "logs", "planning", "reports", "chats", ".git", "__pycache__", PACKAGE_DIR_NAME}
@@ -1447,11 +2023,48 @@ def _wrap_up(model, system_prompt: str, messages: list, note: str, stats: dict, 
         transcript.add(kind="wrap_up", error=f"{type(e).__name__}: {str(e)[:300]}")
         return ""
     stats["model_calls"] += 1
-    usage = getattr(reply, "usage_metadata", None) or {}
-    stats["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+    count_usage(stats, getattr(reply, "usage_metadata", None), stats["cache_weight"])
     text = (reply.text or "").strip()
     transcript.add(kind="wrap_up", text=text[:8000])
     return text
+
+
+def _reasoning_note(ctx, model, out_limit) -> str:
+    """What `reasoning_control` does for this loop's model, for the transcript; never raises."""
+    try:
+        return reasoning_control(ctx, model, int(out_limit or 0))[1]
+    except Exception as e:  # noqa: BLE001
+        return f"unknown ({type(e).__name__})"
+
+
+def _model_name(ctx, model) -> str:
+    """The engineer model's configured name, with the id its client sends when that differs."""
+    name = getattr(ctx, "engineer_model", None)
+    if not name:
+        from cmbagent_lg.llms import _DEFAULT_MODEL
+        name = _DEFAULT_MODEL
+    sent = getattr(model, "model_name", None) or getattr(model, "model", None)
+    return name if not isinstance(sent, str) or sent in (name, f"models/{name}") else f"{name} ({sent})"
+
+
+def cache_read_weight(ctx) -> float:
+    """`engineer_loop_cache_read_weight` between 0 and 1 (`CACHE_READ_WEIGHT` when unset)."""
+    w = getattr(ctx, "engineer_loop_cache_read_weight", None)
+    return CACHE_READ_WEIGHT if w is None else min(1.0, max(0.0, float(w)))
+
+
+def max_model_calls(ctx) -> int:
+    """The loop's hard ceiling on model calls, compaction summaries included: `engineer_loop_max_model_calls`, else
+    twice the tool-call budget. The token budget discounts cache reads, so it no longer bounds the number of calls."""
+    n = getattr(ctx, "engineer_loop_max_model_calls", None)
+    return int(n) if n else 2 * int(ctx.engineer_loop_max_tool_calls)
+
+
+def _pack_of(ctx):
+    """The run's data pack (`datapack.pack_of`), or None."""
+    from cmbagent_lg.datapack import pack_of
+
+    return pack_of(ctx)
 
 
 def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
@@ -1477,20 +2090,25 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                   shell_timeout=min(300, effective_code_execution_timeout(ctx, step)),
                   shell_timeout_max=effective_code_execution_timeout(ctx, step), deadline=deadline,
                   logs_dir=logs, step_number=step_number, attempt=attempt,
-                  packages=package_path(ctx, work_dir), install=install_settings(ctx))
+                  packages=package_path(ctx, work_dir), install=install_settings(ctx), pack=_pack_of(ctx))
     box.max_calls = int(ctx.engineer_loop_max_tool_calls)
+    box.wall_budget = float(ctx.engineer_loop_max_wall_s)
+    box.reuse_unchanged = bool(getattr(ctx, "engineer_loop_reuse_unchanged_run", True))
+    box.copy_clean_runs = getattr(ctx, "workflow_deadline", None) is not None
     transcript = _Transcript(logs / f"step_{step_number}_loop_attempt_{attempt}.jsonl")
     stats = {"tokens": 0, "output_tokens": 0, "model_calls": 0, "length_cuts": 0, "bad_calls": 0,
              "nudged_missing": False, "nudged_half": False, "stop": None, "final_run_turns": 0, "model_s": 0.0,
              "model_t0": None, "final_run_s": 0.0, "compactions": 0, "compactions_deferred": 0, "compaction_s": 0.0,
              "compaction_tokens": 0, "last_compaction_at": None, "compactions_failed": 0, "dropped": 0,
              "summary_failed_at": None, "stale_usage": set(), "ratio": 1.0, "summary_failures_in_row": 0,
-             "shrunk": 0}
+             "shrunk": 0, "budget_tokens": 0, "cache_read_tokens": 0, "summary_calls": 0,
+             "cache_weight": cache_read_weight(ctx)}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
-              "tokens": int(ctx.engineer_loop_max_tokens), "start": t0}
+              "tokens": int(ctx.engineer_loop_max_tokens), "start": t0, "cache_weight": stats["cache_weight"],
+              "model_calls": max_model_calls(ctx)}
     notes = {k: Y[k] for k in ("budget_reached", "repeated_call", "continue_after_output_limit", "missing_script",
                                "final_run_failed", "final_run_by_loop", "final_run_ok_next", "final_run_fix_next",
-                               "half_budget_no_script")}
+                               "half_budget_no_script", "final_run_reserve")}
 
     max_out = getattr(ctx, "engineer_loop_max_output_tokens", None)
     model = loop_model(ctx, max_out)
@@ -1498,23 +2116,26 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     system_tokens = estimate_tokens([HumanMessage(system_prompt)])
     # The output limit the requests carry: the loop's setting, else the model's own.
     out_limit = max_out or getattr(model, "max_tokens", None) or 16000
-    sizes = compaction_sizes(window, out_limit, system_tokens,
-                             int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000)))
+    compact_at = int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000))
+    sizes = compaction_sizes(window, out_limit, system_tokens, compact_at)
     trigger, keep = sizes["trigger"], sizes["keep"]
     box.set_inline_cap(inline_bytes or inline_cap_bytes(ctx, system_prompt))
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
         _compaction_middleware(model, sizes, system_tokens, Y["summary_prompt"], Y["dropped_history"],
-                               transcript, stats, box.outputs_dir),
+                               transcript, stats, box.outputs_dir, box=box, script_note=Y["script_after_compaction"]),
         ModelRetryMiddleware(max_retries=3, retry_on=transient_model_errors() or (Exception,),
                              on_failure="error", initial_delay=5.0, max_delay=60.0),
     ]
     agent = create_agent(model, make_tools(box, transcript, notes), system_prompt=system_prompt,
                          middleware=middleware)
-    transcript.add(kind="start", step=step_number, attempt=attempt, window=window, compaction_trigger=trigger,
+    transcript.add(kind="start", step=step_number, attempt=attempt, model=_model_name(ctx, model),
+                   window=window, compaction_trigger=trigger,
+                   compact_at_tokens=compact_at,
                    keep=keep, compaction_hard=sizes["hard"], summary_cap=sizes["summary_cap"],
                    system_tokens=system_tokens, max_output=max_out,
                    reasoning_budget=getattr(ctx, "engineer_loop_reasoning_budget", None),
+                   reasoning_control=_reasoning_note(ctx, model, out_limit),
                    habits=getattr(ctx, "engineer_loop_habits", True))
     final_text, error = "", None
     try:
@@ -1522,6 +2143,9 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                            config={"recursion_limit": 6 * limits["tool_calls"] + 50, "tags": ["engineer_loop"]})
         last_ai = next((m for m in reversed(out.get("messages", [])) if isinstance(m, AIMessage)), None)
         final_text = (last_ai.text if last_ai is not None else "") or ""
+        if stats["stop"] == "wall-time reserve":
+            # The model was stopped to keep the time the final run needs: the loop runs the script itself.
+            _reserve_final_run(box, transcript, limits, stats)
         if stats["stop"] and stats["stop"].endswith("budget"):
             # As opencode's last allowed step: one more call, without tools, for what was done and what remains,
             # which the next attempt is given.
@@ -1544,6 +2168,21 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     res = {"final_text": redact(final_text.strip()), "stop": stats["stop"], "script_exists": box.script.exists(),
            "script_path": script_rel, "script_ran_ok": box.script_ran_since_change(), "tool_calls": box.calls,
            "model_calls": stats["model_calls"], "tokens": stats["tokens"], "output_tokens": stats["output_tokens"],
+           "budget_tokens": stats["budget_tokens"], "cache_read_tokens": stats["cache_read_tokens"],
+           # Every call's tokens split (`usage_split`), summed over the loop's calls, compaction summaries and the
+           # closing account included; and the compaction setting and trigger the loop ran with.
+           "token_split": dict(stats.get("token_split") or dict.fromkeys(TOKEN_SPLIT_KEYS, 0)),
+           "compaction_trigger": sizes["trigger"], "compact_at_tokens": compact_at,
+           "context_window": window, "system_tokens": system_tokens,
+           "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
+           # Only when a run of the step's script was not made again (`Toolbox.unchanged_final_run`).
+           **({"reused_final_runs": list(box.reused_final_runs)} if box.reused_final_runs else {}),
+           # The model that answered the loop's calls (the loop has no fallback: the configured engineer model).
+           "model": _model_name(ctx, model),
+           # Every run of the step's script, for the engine's reading of a step that ran out of budget
+           # (`deep_research/exhaustion.py`): exit code, timeout, wall time, the timeout it ran under, a traceback.
+           "script_runs": [{k: r.get(k) for k in ("rc", "timed_out", "wall_s", "timeout_s", "traceback", "by")}
+                           for r in box.script_runs],
            "wall_s": round(time.time() - t0, 1), "background_killed": killed, "written": written,
            "compactions": stats["compactions"],
            "compactions_deferred": stats["compactions_deferred"], "compaction_s": round(stats["compaction_s"], 1),
@@ -1554,9 +2193,15 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "final_run_state": fr_state, "final_run_why": fr_why, "final_run": _fr.summary(fr_rec),
            "final_run_ok": fr_state == "ok",
            "error": f"{type(error).__name__}: {str(error)[:300]}" if error else None}
+    if box.pack is not None:
+        # Only with a data pack: a run without one keeps the end record of before.
+        try:
+            res["data_pack"] = box.pack_usage(written)
+        except Exception as e:  # noqa: BLE001 - the record is a saving, not a condition of the step
+            res["data_pack"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     transcript.add(kind="end", **{k: v for k, v in res.items() if k != "final_text"})
     print(f"[engineer_loop] step {step_number} attempt {attempt}: stop={res['stop']} tool_calls={res['tool_calls']} "
-          f"model_calls={res['model_calls']} tokens={res['tokens']} wall={res['wall_s']}s "
+          f"model_calls={res['model_calls']} tokens={res['tokens']} (budget {res['budget_tokens']}) wall={res['wall_s']}s "
           f"model={res['model_s']}s tools={res['tool_s']}s compactions={res['compactions']} "
           f"({res['compaction_s']}s) final_run={fr_state} "
           f"script={'yes' if res['script_exists'] else 'no'} background_killed={killed}"

@@ -201,6 +201,16 @@ def _hints_block(hints: Optional[List[str]]) -> str:
             "---------------------------------------------")
 
 
+def fresh_round_policy(ctx) -> bool:
+    """`claim_audit_fresh_round`, or, left at None, whether the workflow layer is on."""
+    v = getattr(ctx, "claim_audit_fresh_round", None)
+    if v is None:
+        from cmbagent_lg.workflow import layer_on
+
+        return layer_on(ctx)
+    return bool(v)
+
+
 @timed_node("researcher_claim_auditor")
 def claim_auditor(
     state: ResearcherState, runtime: Runtime[PlanContext]
@@ -208,7 +218,17 @@ def claim_auditor(
     """Grade every result-claim in the (already goal-fulfilled) report against
     the run's clear signal, then let deterministic grounding settle presence.
     Returns the audit + budget bookkeeping; on exhaustion annotates the report
-    and — for a deterministically absent claim — flags the step failed."""
+    and — for a deterministically absent claim — flags the step failed. With
+    `fresh_round_policy`, grounding reads no section anchor or arXiv identifier
+    as a quantity (`grounding.SKIP_REFERENCES`)."""
+    token = G.SKIP_REFERENCES.set(fresh_round_policy(runtime.context))
+    try:
+        return _claim_auditor(state, runtime)
+    finally:
+        G.SKIP_REFERENCES.reset(token)
+
+
+def _claim_auditor(state: ResearcherState, runtime: Runtime[PlanContext]) -> ResearcherState:
     ctx = runtime.context
     report = state.get("current_report", "") or ""
     n = state.get("step_number", 1)
@@ -296,11 +316,20 @@ def claim_auditor(
         and new_attempts < int(getattr(ctx, "max_claim_audit_attempts", 2))
         and state.get("attempts", 0) < ctx.max_n_attempts
     )
+    policy = fresh_round_policy(ctx)
+    # Every hard claim left is new: none has had a revision round yet, so one more is allowed past the audit's own
+    # ceiling, within the step's attempts. A fleet step failed on a claim first charged by its last audit.
+    extended = bool(policy and needs_revision and not can_revise and not stale
+                    and state.get("attempts", 0) < ctx.max_n_attempts)
+    can_revise = can_revise or extended
     terminal = bool(hard) and not can_revise
     absent = [c for c in hard if _absent(c)] if terminal else []
     advisory = [c for c in hard if not _absent(c)] if terminal else []
     halts = bool(G.knob(ctx, "claim_audit_halts"))
-    failed = terminal and bool(absent) and halts
+    # With the policy the step fails only for an absent claim charged by an earlier audit, i.e. one that survived a
+    # revision; a claim first charged when no round is left is annotated and flagged, not halted on.
+    survived = [c for c in absent if _fp(c) in accused] if policy else absent
+    failed = terminal and bool(survived) and halts
 
     # Audit log (monotonic seq so a trailing clean pass can't overwrite the last
     # revision's record), plus the grounding record that explains every override.
@@ -323,6 +352,8 @@ def claim_auditor(
                 "surviving_hard": [{"statement": c.statement, "absent": _absent(c),
                                     "repeat": _fp(c) in accused} for c in hard],
                 "terminal": terminal, "failed": failed, "halts": halts,
+                "fresh_round_policy": policy, "extended": extended,
+                "failed_on": [c.statement for c in survived] if failed else [],
             })
 
     out: ResearcherState = {
@@ -331,6 +362,7 @@ def claim_auditor(
         "claim_audits_logged": seq,
         "claim_audit_failed": failed,
         "claim_audit_revise": can_revise,
+        "claim_audit_extended": extended,
         "claim_accusations": accused + [_fp(c) for c in fresh],
     }
     if input_sourced:
@@ -365,7 +397,8 @@ def claim_auditor(
     print(f"[claim_auditor] step {n}: {len(audit.claims)} claim(s), "
           f"{len(hard)} unsupported-hard ({len(stale)} repeat), {len(audit.weak())} advisory, "
           f"{overridden} grounding override(s) → "
-          f"{'FAIL (annotated)' if failed else ('revise' if can_revise else ('flagged' if terminal else 'pass'))}",
+          f"{'FAIL (annotated)' if failed else ('revise' if can_revise else ('flagged' if terminal else 'pass'))}"
+          + (" (one more round: every hard claim is new)" if extended else ""),
           file=sys.stderr, flush=True)
     return out
 
@@ -384,7 +417,8 @@ def route_after_claim_auditor(
         return END
     if not state.get("claim_audit_revise", False):
         return END
-    if state.get("claim_audit_attempts", 0) >= int(getattr(ctx, "max_claim_audit_attempts", 2)):
+    if (state.get("claim_audit_attempts", 0) >= int(getattr(ctx, "max_claim_audit_attempts", 2))
+            and not state.get("claim_audit_extended", False)):
         return END
     if state.get("attempts", 0) >= ctx.max_n_attempts:
         return END

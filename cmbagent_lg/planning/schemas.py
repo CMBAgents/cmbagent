@@ -34,6 +34,11 @@ class Step(BaseModel):
     # Set by the engine: "review" for the step that checks an independent review's findings (`workflow/review.py`).
     kind: Optional[str] = Field(
         default=None, description="Kind of step set by the engine.", json_schema_extra={"internal": True})
+    # Set by the engine when a step ran out of budget and was revised (`deep_research.nodes.redo_step`): the goal of the
+    # step it replaces ({"goal", "round", "of_step", "part", "parts"}), so its outcome and the status file say so.
+    redo_of: Optional[dict] = Field(
+        default=None, description="The failed step this one redoes, set by the engine.",
+        json_schema_extra={"internal": True})
 
 
 class Plan(BaseModel):

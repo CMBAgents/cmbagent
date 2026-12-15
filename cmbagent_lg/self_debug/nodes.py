@@ -104,6 +104,14 @@ def engineer(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         and state.get("attempts", 0) >= cap
     )
     attempts = state.get("attempts", 0) + (0 if free_reask else 1)
+    # The workflow deadline (`workflow/deadline.py`): an attempt starts only when the time left covers a useful one
+    # and the run of its script that follows. Without a deadline this is never taken.
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        ok, why = _deadline.can_start(ctx, step, state.get("work_dir"), state.get("step_number", 1) or 1)
+        if not ok:
+            return _deadline_reached(state, why, attempts)
     # A deterministic report this call hands the engineer, for the step evaluator's record.
     check_entries: list = []
     error_history = state.get("error_history", [])
@@ -291,8 +299,26 @@ def _warn_remote_loop_once() -> None:
               "run on the engine host, not on the executor; the one-shot engineer is used", file=sys.stderr, flush=True)
 
 
-_ACCOUNT_CHARS = 6000          # per previous step
-_ACCOUNTS_CHARS = 18000        # all previous steps together (the most recent kept whole first)
+# The accounts of earlier steps' loops in a loop's system prompt, which is resent at every call: the most recent
+# step's account up to `_ACCOUNT_CHARS_RECENT`, each earlier one up to `_ACCOUNT_CHARS`, all together at most
+# `_ACCOUNTS_CHARS`; a cut account names its file. (Before: 6000 each and 18000 together, which with the earlier
+# steps' code left a late step of a fleet run 19k tokens of conversation under its compaction trigger.)
+_ACCOUNT_CHARS_RECENT = 5000
+_ACCOUNT_CHARS = 2000
+_ACCOUNTS_CHARS = 9000
+# The previous attempt's account in a retry's prompt (before: 12000 characters).
+_PREVIOUS_REPORT_CHARS = 6000
+
+
+def _cut_account(text: str, limit: int, path) -> str:
+    """`text` cut to `limit` characters at a line end, with a note naming the file that holds it whole."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    nl = cut.rfind("\n")
+    if nl > limit // 2:
+        cut = cut[:nl]
+    return cut.rstrip() + f"\n[account cut at {limit} characters; the whole account is `{path}`]"
 
 
 def _previous_step_accounts(logs: Optional[Path], n: int) -> str:
@@ -308,12 +334,14 @@ def _previous_step_accounts(logs: Optional[Path], n: int) -> str:
             if k not in found or j > found[k][0]:
                 found[k] = (j, p)
     blocks, total = [], 0
-    for k in sorted(found, reverse=True):
-        text = found[k][1].read_text(errors="replace").strip()
-        if len(text) > _ACCOUNT_CHARS:
-            text = text[:_ACCOUNT_CHARS] + "\n[account cut]"
+    for i, k in enumerate(sorted(found, reverse=True)):
+        p = found[k][1]
+        rel = f"logs/{p.name}"
+        text = _cut_account(p.read_text(errors="replace").strip(), _ACCOUNT_CHARS_RECENT if i == 0 else _ACCOUNT_CHARS,
+                            rel)
         if total + len(text) > _ACCOUNTS_CHARS:
-            break
+            blocks.append((k, f"Step {k}: account not shown here (`{rel}`)"))
+            continue
         blocks.append((k, f"Step {k}:\n{text}"))
         total += len(text)
     return "\n\n".join(b for _, b in sorted(blocks))
@@ -350,9 +378,23 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         prev = logs / f"step_{n}_loop_attempt_{attempts - 1}_report.md" if logs is not None else None
         if prev is not None and prev.exists() and prev.read_text().strip():
             note += "\n\n" + LOOP_ENGINEER_YAML["previous_report"].format(
-                scratch_dir=scratch, report=prev.read_text().strip()[:12000]).strip()
+                scratch_dir=scratch, report=_cut_account(prev.read_text().strip(), _PREVIOUS_REPORT_CHARS,
+                                                         f"logs/{prev.name}")).strip()
         retry_block = note + "\n\n" + retry_block
     timeout = effective_code_execution_timeout(ctx, step)
+    clip_record = None
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        # The attempt's wall budget is at most the time left less the run of the script that follows
+        # (`workflow/deadline.py`); the prompt states the budget it has.
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        clipped = _deadline.attempt_wall(ctx, float(ctx.engineer_loop_max_wall_s), step, state.get("work_dir"), n)
+        if clipped < float(ctx.engineer_loop_max_wall_s):
+            clip_record = {"step": n, "attempt": attempts, "what": "loop wall budget",
+                           "clipped_budget_s": round(clipped), "own_budget_s": round(float(ctx.engineer_loop_max_wall_s))}
+            ctx = dataclasses.replace(ctx, engineer_loop_max_wall_s=clipped)
+            print(f"[engineer] step {n} attempt {attempts}: wall budget {clipped:.0f} s (workflow deadline)",
+                  file=sys.stderr, flush=True)
     tool_facts = {"script_path": f"codebase/step_{n}.py", "scratch_dir": scratch,
                   "shell_timeout": min(300, timeout), "shell_timeout_max": timeout,
                   "max_lines": _loop.MAX_LINES, "max_kb": _loop.MAX_BYTES // 1024,
@@ -375,7 +417,7 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         system = loop_engineer_instructions(ctx, step, retry_block, tool_facts, **prompt_args)
     # The step's loops share `engineer_loop_step_factor` times one attempt's wall time and tokens.
     factor = float(getattr(ctx, "engineer_loop_step_factor", 3.0) or 3.0)
-    wall_left = factor * float(ctx.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
+    wall_left = factor * float(runtime.context.engineer_loop_max_wall_s) - float(state.get("loop_wall_used") or 0.0)
     tokens_left = int(factor * int(ctx.engineer_loop_max_tokens)) - int(state.get("loop_tokens_used") or 0)
     if wall_left < 60 or tokens_left < 1000:
         return _loop_step_budget_spent(state, n, attempts, factor)
@@ -405,13 +447,18 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         run_timing.loop_done(ctx, state.get("work_dir"), n, attempts, res)
     except Exception:  # noqa: BLE001 - timing is a record, never a cause of failure
         pass
+    clip = {"deadline_clipped": list(state.get("deadline_clipped") or []) + [clip_record]} if clip_record else {}
     return {
+        **clip,
         "raw_engineer": explanation,
         "loop_engineer_code": EngineerResponse(python_code=body, code_explanation=explanation),
         "loop_final_run": final,
         "loop_written": list(res.get("written") or []),
+        "loop_totals": _add_loop_totals(state.get("loop_totals"), res),
         "loop_wall_used": float(state.get("loop_wall_used") or 0.0) + float(res.get("wall_s") or 0.0),
-        "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("tokens") or 0),
+        # The step's share is charged as each loop's token budget is (cache reads discounted, `count_usage`).
+        "loop_tokens_used": int(state.get("loop_tokens_used") or 0) + int(res.get("budget_tokens", res.get("tokens"))
+                                                                          or 0),
         "attempts": attempts,
         "api_preflight_report": None,
         "bypass_after_fault_report": None,
@@ -419,6 +466,37 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
         "engineer_model_failures": 0,
         **_checks.extend(state, check_entries),
     }
+
+
+def _add_loop_totals(totals: Optional[dict], res: dict) -> dict:
+    """The step's loop totals (`DebugState.loop_totals`) with one more loop's result added."""
+    t = {"loops": 0, "model_calls": 0, "summary_calls": 0, "tool_calls": 0, "compactions": 0, "budget_tokens": 0,
+         "token_split": {}, "compaction_triggers": [], "compact_at_tokens": None}
+    t.update({k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+              for k, v in (totals or {}).items()})
+    t["loops"] += 1
+    for k in ("model_calls", "summary_calls", "tool_calls", "compactions", "budget_tokens"):
+        t[k] += int(res.get(k) or 0)
+    for k, v in (res.get("token_split") or {}).items():
+        t["token_split"][k] = t["token_split"].get(k, 0) + int(v or 0)
+    t["compaction_triggers"].append(res.get("compaction_trigger"))
+    reused = res.get("reused_final_runs") or []
+    if reused or "reused_final_runs" in t:
+        # Only once a run of the step's script was not made again: how many, and the seconds they would have taken.
+        t["reused_final_runs"] = int(t.get("reused_final_runs", 0)) + len(reused)
+        t["reused_final_run_s"] = round(float(t.get("reused_final_run_s", 0.0))
+                                        + sum(float(r.get("seconds") or 0) for r in reused), 1)
+    t["compact_at_tokens"] = res.get("compact_at_tokens")
+    use = res.get("data_pack")
+    if isinstance(use, dict) and "name" in use:
+        # Only with a data pack: the step's totals of before otherwise.
+        t["pack_reads"] = dict(t.get("pack_reads") or {})
+        for k, v in (use.get("reads") or {}).items():
+            t["pack_reads"][k] = t["pack_reads"].get(k, 0) + int(v or 0)
+        t["pack_reads"] = dict(sorted(t["pack_reads"].items()))
+        t["pack_searches"] = int(t.get("pack_searches") or 0) + int(use.get("searches") or 0)
+        t["pack_lib_imported"] = bool(t.get("pack_lib_imported")) or bool(use.get("lib_imported"))
+    return t
 
 
 def _is_model_error(err: BaseException) -> bool:
@@ -444,6 +522,19 @@ def _loop_internal_error(state: DebugState, n: int, attempts: int, err: BaseExce
             "loop_engineer_code": _failing_script(reason, "The loop engineer failed on an internal error."),
             "api_preflight_report": None, "bypass_after_fault_report": None, "engineer_model_error": None,
             **_checks.extend(state, check_entries)}
+
+
+def _deadline_reached(state: DebugState, why: str, attempts: int) -> DebugState:
+    """The workflow deadline leaves no time for attempt `attempts`: the step ends here, not fulfilled, with the
+    attempt recorded as skipped. The attempt is not counted; the verdict of the last judged attempt, if any, stays."""
+    n = state.get("step_number", 1) or 1
+    print(f"[engineer] step {n}: attempt {attempts} not started ({why})", file=sys.stderr, flush=True)
+    out: DebugState = {"deadline_reached": why,
+                       "deadline_skipped": list(state.get("deadline_skipped") or [])
+                       + [{"what": "attempt", "step": n, "attempt": attempts, "why": why}]}
+    if state.get("current_step_verdict") is None:
+        out["current_step_verdict"] = StepVerdict(fulfilled=False, unmet_requirements=[why], feedback=why)
+    return out
 
 
 def _loop_step_budget_spent(state: DebugState, n: int, attempts: int, factor: float) -> DebugState:
@@ -507,7 +598,8 @@ def _engineer_model_failure(state: DebugState, n: int, attempts: int, err: BaseE
 def route_after_engineer(state: DebugState, runtime: Runtime[PlanContext]) -> str:
     """END when consecutive engineer model failures ended the step (`_engineer_model_failure`), else
     format_engineer."""
-    return END if state.get("engineer_model_failed") or state.get("loop_step_budget_spent") else "format_engineer"
+    return END if (state.get("engineer_model_failed") or state.get("loop_step_budget_spent")
+                   or state.get("deadline_reached")) else "format_engineer"
 
 
 def _input_search_note(state: DebugState, attempts: int) -> str:
@@ -886,6 +978,15 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     n = state.get("step_number", 1)
     # Always a real number — an unset timeout does not mean "unbounded".
     timeout = effective_code_execution_timeout(ctx, step)
+    exec_clip = None
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        own = timeout
+        timeout = _deadline.run_timeout(ctx, timeout)            # at most the time left (`workflow/deadline.py`)
+        if timeout < own:
+            exec_clip = {"step": n, "attempt": state.get("attempts", 0), "what": "executor timeout",
+                         "clipped_budget_s": int(timeout), "own_budget_s": int(own)}
     codebase = _codebase_dir(state)
 
     # Remote backend (opt-in): run on a guest agent so the engine/source stays off the
@@ -1054,6 +1155,18 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
         fact = _initial_input_dir_empty(state, ctx, data_dir, data_baseline)
         if fact is not None:
             out["input_dir_empty"] = fact
+    if (getattr(ctx, "workflow_deadline", None) is not None and codebase is not None and returncode == 0
+            and not timed_out):
+        # A clean run: the outputs a cut at the deadline would put back (`deadline.keep_clean_run`).
+        from cmbagent_lg.workflow.deadline import keep_clean_run
+
+        try:
+            keep_clean_run(codebase.parent, n, state.get("attempts", 0) or 0)
+        except Exception as e:  # noqa: BLE001
+            print(f"[executor] step {n}: no copy of the clean run's outputs ({e})", file=sys.stderr, flush=True)
+    if exec_clip is not None:
+        # The workflow deadline shortened this run's timeout (`workflow/deadline.py`).
+        out["deadline_clipped"] = list(state.get("deadline_clipped") or []) + [exec_clip]
     return out
 
 
@@ -1069,15 +1182,20 @@ def _run_policy(ctx: PlanContext, state: DebugState, n: int, code_path: Path, ru
     (`loop_engineer.loop_env` and `sandboxed`: no secret variables, the scratch HOME of the step's loop, the
     interpreter first on PATH, the credential sandbox where it works), the policy under which the loop ran and
     checked it, so the executor's run and the loop's recorded final run are the same run. Any other step: the
-    engine's own environment, as before (env None)."""
+    engine's own environment, as before (env None), with the data pack's library first on PYTHONPATH when the run
+    has a pack (`loop_engineer.pack_env`)."""
     argv = [sys.executable, str(code_path)]
-    if not _loop_step(ctx, codebase):
-        return argv, None
+    from cmbagent_lg.datapack import lib_path
     from cmbagent_lg.self_debug import loop_engineer as _loop
 
+    # The data pack's library directory first on PYTHONPATH (`PlanContext.data_pack`); None without a pack, and the
+    # environment is then exactly that of before.
+    lib = lib_path(ctx)
+    if not _loop_step(ctx, codebase):
+        return argv, _loop.pack_env(None, lib)
     logs = _logs_dir(state)
     return _loop.sandboxed(argv), _loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
-                                                 _loop.package_path(ctx, Path(codebase).parent))
+                                                 _loop.package_path(ctx, Path(codebase).parent), lib)
 
 
 def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int, step, run_cwd: Path,
@@ -1100,8 +1218,11 @@ def _reuse_loop_final_run(state: DebugState, ctx: PlanContext, code: str, n: int
     if _loop_step(ctx, _codebase_dir(state)):
         from cmbagent_lg.self_debug import loop_engineer as _loop
 
+        from cmbagent_lg.datapack import lib_path
+
         env = _final_run.env_digest(_loop.loop_env(run_cwd, sys.executable, _loop.loop_home(logs, n),
-                                                   _loop.package_path(ctx, _codebase_dir(state).parent)))
+                                                   _loop.package_path(ctx, _codebase_dir(state).parent),
+                                                   lib_path(ctx)))
     ok, why = _final_run.reusable(rec, run_cwd, code, sys.executable, offer=offered, record_digest=digest,
                                   env=env) if env is not None else (False, "the step was not run by the loop engineer")
     if not ok:
@@ -1381,14 +1502,24 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
     attempt = state.get("attempts", 0)
     structured = _critic(runtime.context).with_structured_output(ExecutionVerdict)
     fallbacks = {}
+    silent = _silent_entry_point(state, ctx)
     # Only an unusable answer, a timeout or a 5xx falls back (`llms.model_failure_types`); a wrong key or model name,
     # a server that is gone or a quota error still ends the run rather than failing every later step quietly.
     try:
-        verdict: ExecutionVerdict = structured.invoke(
-            [SystemMessage(system), HumanMessage(user)],
-            config={"tags": ["execution_evaluator"]},
-        )
-        mode = answer_mode(verdict)
+        if silent:
+            # Decided without a model: the script exited 0 with no output because its entry point is never called.
+            verdict = ExecutionVerdict(status="failure", failure_kind="other", error_summary=silent,
+                                       fix_suggestion="Call the entry point at module level, under "
+                                                      "`if __name__ == \"__main__\":`.")
+            mode = "deterministic_entry_point"
+            print(f"[execution_evaluator] step {n} attempt {attempt}: {silent.splitlines()[0]}", file=sys.stderr,
+                  flush=True)
+        else:
+            verdict = structured.invoke(
+                [SystemMessage(system), HumanMessage(user)],
+                config={"tags": ["execution_evaluator"]},
+            )
+            mode = answer_mode(verdict)
     except model_failure_types() as err:  # the run itself is judged below
         verdict = deterministic_execution_verdict(state)
         mode = "deterministic_fallback"
@@ -1465,6 +1596,25 @@ def execution_evaluator(state: DebugState, runtime: Runtime[PlanContext]) -> Deb
     return {"current_execution_verdict": verdict, "error_history": history,
             **bypass_update, **infeasible_update, **search_update, **fallbacks,
             **_checks.extend(state, check_entries)}
+
+
+def _silent_entry_point(state: DebugState, ctx: PlanContext) -> Optional[str]:
+    """With the workflow layer on: the diagnosis of a run that exited 0 with no output because the script defines a
+    `main()` (or a run function) that nothing at module level calls (`static_preflight.uncalled_entry_point`); None
+    otherwise, and always None with the layer off (the code gate is then the model's, as before)."""
+    from cmbagent_lg.workflow import layer_on
+
+    if not layer_on(ctx) or state.get("execution_timed_out") or state.get("static_preflight_rejected"):
+        return None
+    try:
+        from cmbagent_lg.self_debug.static_preflight import silent_entry_point_diagnosis
+
+        code = getattr(state.get("current_code"), "python_code", "") or ""
+        n = state.get("step_number", 1) or 1
+        return silent_entry_point_diagnosis(code, state.get("execution_returncode"), state.get("execution_stdout", ""),
+                                            state.get("execution_stderr", ""), f"`codebase/step_{n}.py`")
+    except Exception:  # noqa: BLE001 - a diagnosis never breaks the gate
+        return None
 
 
 def _missing_input_search_update(state: DebugState, ctx: PlanContext, verdict) -> dict:

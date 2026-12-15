@@ -88,6 +88,11 @@ class PlanContext:
     # Max tail re-plans per run. With `maximum_number_of_steps_in_plan` (which
     # bounds the merged plan length) this makes the adaptive loop terminate.
     max_adaptations: int = 3
+    # With the workflow layer on, a step that runs out of budget is revised (the same goal, smaller steps or a simpler
+    # approach) and run again, the later steps kept, at most this many times per step goal; the run stops with
+    # `needs_resources` when the evidence says a budget is too small (`deep_research/exhaustion.py`). Without the
+    # layer it is not read.
+    max_step_redos: int = 2
     # Per-step summaries are injected into every later step's prompt, so an
     # unbounded carryover costs O(steps²) tokens. Only the most recent N steps
     # are carried verbatim; older ones collapse to their one-line header (their
@@ -273,6 +278,12 @@ class PlanContext:
     claim_audit_enabled: bool = True
     claim_audit_model: str | None = None      # None → evaluator/critic model
     max_claim_audit_attempts: int = 2         # own ceiling (shares max_n_attempts too)
+    # The audit policy of the workflow layer (None: on exactly when `workflow.layer_on`): when every unsupported hard
+    # claim left is new (never charged by an earlier audit of the step), the writer gets one more revision round past
+    # `max_claim_audit_attempts`, bounded by the step's attempts; the step fails only for an absent claim that
+    # survived a revision; section anchors (`#4.3.p2`, `§2.1`) and arXiv identifiers are not read as quantities.
+    # Off: the audit of before.
+    claim_audit_fresh_round: bool | None = None
     # The input-sourced envelope (`researcher/grounding.py`): a claim whose numbers were
     # located ONLY in a file the run was GIVEN stays hard unless it carries no
     # result-assertion marker AND a forced-choice classification, quoting a verified
@@ -352,6 +363,15 @@ class PlanContext:
     # the empty-input guards (`input_dir_empty`, the intent gate's do-not-fabricate directive) stand
     # down, and the engineer is told where the inputs are and that `data/` is for its outputs only.
     input_roots: List[str] = field(default_factory=list)
+
+    # A data pack (`datapack/`, format v1): the directory of a versioned pack of knowledge about the run's data (its
+    # entries, an optional helper library, its known issues). When set, the pack is validated when the context is
+    # built (a malformed pack raises `datapack.DataPackError`, a ValueError, naming every problem); its index goes
+    # into the system prompts of the planner, the loop engineer and the researcher; the loop engineer and the
+    # tool-using researcher get `pack_read(id)` and `pack_search(query)`; the library's directory goes first on the
+    # module search path of the loop's shell and of the executor's runs; the run's records carry the pack's name,
+    # version and content hash and what was read. None (the default, or an empty string): nothing changes.
+    data_pack: str | None = None
 
     # ── data-loader fixer ────────────────────────────────────────────────
     # When True (nothing below fires when it is False):
@@ -524,10 +544,18 @@ class PlanContext:
     engineer_mode: str = "one_shot"
     engineer_loop_max_tool_calls: int = 100
     engineer_loop_max_wall_s: float = 2700.0
-    # Input plus output tokens summed over the loop's model calls.
+    # Input plus output tokens summed over the loop's model calls, a prompt token read from the provider's cache
+    # counting `engineer_loop_cache_read_weight` of one (the step's share, `engineer_loop_step_factor`, likewise).
     engineer_loop_max_tokens: int = 6_000_000
-    # The model's context window, used when its registry entry gives no `context_tokens`; compaction starts when the
-    # estimated prompt reaches the window minus the output limit minus a margin.
+    # What one cache-read prompt token costs the token budget, between 0 and 1 (None: 0.1, about what the providers
+    # charge for it). 1 counts every token as reported, as before.
+    engineer_loop_cache_read_weight: float | None = None
+    # A hard ceiling on the loop's model calls, compaction summaries included (None: twice the tool-call budget).
+    engineer_loop_max_model_calls: int | None = None
+    # The model's context window, used when its registry entry gives no `context_tokens`: set to another value than
+    # 65536 it is the window of such a model; left at 65536, a model called directly by a known family name (Gemini,
+    # GPT, Claude) takes its provider's window (`llms.KNOWN_CONTEXT_WINDOWS`), any other 65536. Compaction starts
+    # when the estimated prompt reaches the window minus the output limit minus a margin.
     engineer_loop_context_tokens: int = 65536
     # Compaction starts at the latest at this many estimated prompt tokens, whatever the window: a loop's prompt
     # resent at every call costs its length each time (one laptop Kimi loop spent 6M tokens in 100 calls with a
@@ -535,9 +563,13 @@ class PlanContext:
     engineer_loop_compact_at_tokens: int = 90000
     # `max_tokens` of each loop call (None: the registry's).
     engineer_loop_max_output_tokens: int | None = 16000
-    # The reasoning budget of each loop call, for servers whose registry entry sets one per role
-    # (`reasoning_budget_tokens`): None keeps the registry's coder setting, 0 removes it (thinking bounded only by the
-    # output limit), N sets it to N tokens.
+    # The reasoning budget of each loop call, through the model client's own thinking control
+    # (`loop_engineer.reasoning_control`): an OpenAI-compatible server's request field (the registry entry's
+    # `reasoning_budget_field`, a dotted path, else `reasoning.max_tokens` when the coder's fields carry it, else
+    # `reasoning_budget_tokens`), a Gemini client's `thinking_budget`, an Anthropic client's extended-thinking
+    # `budget_tokens`. None (the default) changes nothing; 0 removes an OpenAI-compatible request's budget fields
+    # (thinking bounded only by the output limit); N sets it to N tokens, at most the output limit less a quarter of
+    # it, so that a reply cannot spend the whole limit reasoning. OpenAI's own API has no token budget.
     engineer_loop_reasoning_budget: int | None = None
     # False drops the working-habits section of the loop's system prompt (an ablation); the tools, the deliverable and
     # the step context stay.
@@ -550,6 +582,11 @@ class PlanContext:
     # and the run directory are as that run left them. False: the executor always runs the script again. Read only
     # when the loop engineer wrote the step.
     loop_trust_final_run: bool = True
+    # A run of the step's script the loop's model asks for (as the engine runs it, `final_run.final_run_form`) is not
+    # made again when the last one exited 0 and nothing it depends on changed since (the script, `codebase/`, the run
+    # directory): the recorded output is shown with a note, and that run stays the final run. The prefix
+    # `FORCE_RUN=1` runs it anyway (a script that reads state outside the run directory). False: always run.
+    engineer_loop_reuse_unchanged_run: bool = True
     # Packages the loop may add (`loop_engineer.Toolbox.install`). False (the default): the loop has no `install`
     # tool and its prompt forbids installing, as before. True: an `install` tool resolves the requested packages
     # against the installed environment with pip (dry run), installs what is missing, without dependencies and at
@@ -574,6 +611,20 @@ class PlanContext:
     engineer_loop_install_max_mb: int = 3000
     # One install (resolution and download) at most this many seconds.
     engineer_loop_install_timeout_s: int = 900
+
+    # ── workflow deadline (`workflow/deadline.py`) ──────────────────────────────
+    # An absolute UNIX time by which the whole analysis must have ended, set by the caller (a runner's cap less a
+    # margin). None (the default): no deadline, and every prompt, budget, record and behaviour is that of before.
+    # With one, every attempt, redo, replan, executor run and review round checks the time left first, steps share it,
+    # and at the deadline the analysis stops cleanly with a stop for resources (limit "workflow_deadline").
+    workflow_deadline: float | None = None
+    # Seconds before the deadline kept for writing the outputs and the records.
+    deadline_closing_reserve_s: float = 120.0
+    # Seconds an attempt (and so a redo, a replan or a review's fix step) needs to be worth starting, on top of the
+    # expected final run of the step's script.
+    deadline_min_attempt_s: float = 900.0
+    # Seconds kept for each step after the one running, so one step cannot take the time of the steps that follow.
+    deadline_min_step_reserve_s: float = 600.0
 
     # ── workflow (`workflow/`) ───────────────────────────────────────────────
     # "off" (the default): the run is exactly the planner + steps of before; no router call, no review, no change to
@@ -605,6 +656,11 @@ class PlanContext:
     # gave a verdict is recorded as "no_verdict", the run continues, and the reviewed step's outcome carries
     # `review_unavailable`.
     review_fallback_model: str | None = None
+    # Seconds a model's endpoint is left alone after a connection to it failed (refused, reset, name or TLS failure,
+    # connect timeout): meanwhile a call that has a fallback model (the review's `review_fallback_model`) goes to the
+    # fallback at once, with no resend; then one call probes the endpoint, and an answer makes it the primary again
+    # (`llms.breaker_admit`). The breaker is shared by the whole process. Without a fallback nothing changes.
+    model_breaker_cooldown_s: float = 300.0
     # Seconds one attempt of a review may take before it is abandoned as failed (None or 0: no bound). One review
     # makes at most three attempts. Anything but None or a finite number >= 0 is refused when the context is built.
     review_call_timeout_s: float | None = 600.0
@@ -625,9 +681,31 @@ class PlanContext:
     review_exclude_files: List[str] = field(default_factory=list)
 
     def __post_init__(self):
+        # A malformed pack is an error here, at the start of the analysis, not a silent no-op in the middle of it.
+        if isinstance(self.data_pack, os.PathLike):
+            self.data_pack = os.fspath(self.data_pack)
+        if self.data_pack is not None:
+            if not isinstance(self.data_pack, str):
+                raise ValueError("PlanContext.data_pack must be the path of a data pack directory or None, got %r"
+                                 % (self.data_pack,))
+            if not self.data_pack.strip():
+                self.data_pack = None
+            else:
+                from cmbagent_lg.datapack import cached_pack
+
+                cached_pack(self.data_pack)
         if self.workflow not in ("off", "auto", "single", "staged", "open"):
             raise ValueError("PlanContext.workflow must be 'off', 'auto', 'single', 'staged' or 'open', got %r"
                              % (self.workflow,))
+        d = self.workflow_deadline
+        if d is not None and (isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(d)
+                              or d <= 0):
+            raise ValueError("PlanContext.workflow_deadline must be None or an absolute UNIX time in seconds, got %r"
+                             % (d,))
+        for name in ("deadline_closing_reserve_s", "deadline_min_attempt_s", "deadline_min_step_reserve_s"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError("PlanContext.%s must be a finite number of seconds >= 0, got %r" % (name, v))
         if self.engineer_mode not in ("one_shot", "loop"):
             raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))
         # A typo here would otherwise surface only at the first image review, whose model call has no handler, and

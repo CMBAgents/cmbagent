@@ -49,6 +49,7 @@ class ResearcherState(TypedDict, total=False):
     # evaluator's `suspected_fabrications` to the auditor. `source_index_key`
     # identifies the shared per-step index (work_dir + step + source digest).
     claim_audit_revise: bool       # the auditor asks for a writer round-trip (fresh hard claim + budget)
+    claim_audit_extended: bool     # that round-trip is past `max_claim_audit_attempts`: every hard claim was new
     claim_accusations: List[str]
     claim_hints: List[str]
     source_index_key: str

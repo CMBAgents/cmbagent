@@ -1,0 +1,44 @@
+# The data pack's block in the system prompts (`datapack/`, PlanContext.data_pack): the pack's index (each entry's
+# id, title and when to read it, and the helper library's summary), never the entries themselves. Rendered only
+# when the run names a pack, so a run without one keeps its prompts byte for byte.
+name: "datapack"
+
+header: |
+    ----- DATA PACK: {name} {version} -----
+    {description}
+    The data pack holds tested knowledge about the data of this task: how to read it, its conventions and its
+    pitfalls{lib_clause}. Its entries (id: title; when to read it):
+
+lib_clause: ", and helper code"
+
+entry_line: "- `{id}`: {title}; when: {when}"
+
+known_issues_line: "- `{id}`: problems seen in earlier runs, with their date and status; when: something behaves unexpectedly, or before relying on an entry for a result"
+
+lib: |
+    Helper library: `import {module}` works in the shell and in the step's script (its directory is first on the
+    module search path; read-only, never write there). {summary}
+
+lib_summary_ref: "Its functions are documented in entry `{id}`."
+
+footer: "---------------------------------------------"
+
+# How each agent reaches the entries.
+how_tools: |
+    Read an entry with `pack_read(id)` when your work reaches what its "when" names, before you write code for it;
+    `pack_search(query)` finds entries by keyword (titles, tags, "when" and text). What an entry states about the
+    data is tested; prefer it over a guess, and check it against the data where your result depends on it.
+
+how_planner: |
+    The engineers and researchers of the steps can read these entries (`pack_read(id)`) and search them
+    (`pack_search(query)`). When a step depends on an entry, name its id in that step's bullet points.
+
+how_no_tools: |
+    The entries are read by the steps that run code; state in the report which entry a convention you rely on
+    comes from when an earlier step names it.
+
+researcher_tools_guidance: |
+    - `pack_read(id)`: the text of an entry of the data pack listed above.
+    - `pack_search(query)`: the entries of the data pack that best match a keyword query, with a snippet of each.
+    Attribute a convention or a fact you take from an entry to that entry by its id; an entry is knowledge about
+    the data, never a result of this analysis.

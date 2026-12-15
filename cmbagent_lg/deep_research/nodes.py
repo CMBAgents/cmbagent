@@ -51,7 +51,7 @@ _SUMMARY_STDOUT_HEAD, _SUMMARY_STDOUT_TAIL = 6000, 2000
 _SUMMARY_CODE_HEAD, _SUMMARY_CODE_TAIL = 12000, 4000
 
 
-def _checkpoint(work_dir, plan, outcomes, summaries) -> None:
+def _checkpoint(work_dir, plan, outcomes, summaries, ctx=None, deadline=None) -> None:
     """Persist `logs/deep_research_run.json` + `logs/analysis_status.json` after every
     step (best-effort).
 
@@ -61,16 +61,34 @@ def _checkpoint(work_dir, plan, outcomes, summaries) -> None:
     fulfilled — so a consumer (Denario's results stage) never has to infer it from
     the run summary or from the shape of a downstream file; the contract is in
     `cmbagent_lg.persistence`. A failed write must never break the run, so swallow
-    errors, but write the status even when the summary write failed.
+    errors, but write the status even when the summary write failed. With a data pack (`ctx.data_pack`) both
+    files carry its name, version, content hash and the reads of its entries so far (`datapack.run_record`); after a
+    stop at the workflow deadline both carry the stop's record (`deadline`, `workflow/deadline.py`).
     """
     if not work_dir:
         return
+    pack = None
+    if ctx is not None and getattr(ctx, "data_pack", None):
+        from cmbagent_lg.datapack import run_record
+
+        try:
+            pack = run_record(ctx, outcomes)
+        except Exception as e:  # noqa: BLE001 — the pack was validated at the start; a record is no cause to stop
+            pack = {"path": str(ctx.data_pack), "error": f"{type(e).__name__}: {str(e)[:300]}"}
     try:
-        save_deep_research_summary(work_dir, plan, outcomes, summaries)
+        if deadline:
+            save_deep_research_summary(work_dir, plan, outcomes, summaries, data_pack=pack, deadline=deadline)
+        else:
+            save_deep_research_summary(work_dir, plan, outcomes, summaries, data_pack=pack)
     except Exception as e:  # noqa: BLE001 — checkpointing must not crash the run
         print(f"[deep_research] checkpoint write failed: {e}", file=sys.stderr, flush=True)
     try:
-        save_analysis_status(work_dir, plan, outcomes)
+        wd_value = getattr(ctx, "workflow_deadline", None) if ctx is not None else None
+        if deadline or wd_value is not None:
+            save_analysis_status(work_dir, plan, outcomes, data_pack=pack, deadline=deadline,
+                                 workflow_deadline=wd_value)
+        else:
+            save_analysis_status(work_dir, plan, outcomes, data_pack=pack)
     except Exception as e:  # noqa: BLE001
         print(f"[deep_research] analysis_status write failed: {e}", file=sys.stderr, flush=True)
 
@@ -300,6 +318,63 @@ def _render_previous_steps(summaries: list, manifest: str,
     return "\n".join(parts).rstrip() + "\n"
 
 
+_CODE_MARK = "**Executed code:**"
+_OUTPUT_MARK = "**Execution output:**"
+_NOT_DELIVERED_MARK = "**NOT DELIVERED"
+
+
+def _without_code(block: str) -> str:
+    """An engineer step's summary block with its executed code replaced by the script's path: the loop engineer
+    works in the run directory and reads `codebase/step_K.py` when it needs it, so the code is not resent at every
+    call of every later loop. Any other block is returned unchanged."""
+    start = block.find(_CODE_MARK)
+    end = block.rfind("\n" + _OUTPUT_MARK)
+    m = re.match(r"### Step (\d+) \((\w+)\)", block)
+    if start < 0 or end < start or not m:
+        return block
+    n = m.group(1)
+    pointer = (f"**Script:** `codebase/step_{n}.py` (on disk; read it there when this step depends on its code; "
+               f"its complete output is `codebase/step_{n}.log`).\n")
+    return block[:start] + pointer + block[end + 1:]
+
+
+def _render_previous_steps_for_loop(summaries: list, manifest: str) -> str:
+    """`_render_previous_steps` for a step written by the loop engineer: no executed code (the scripts are on disk,
+    their paths are given), the most recent step's summary in full, every earlier one condensed to its header and
+    the paths of its files, keeping what it did not deliver. The loop's system prompt is resent at every call and
+    the compaction trigger is what is left of `engineer_loop_compact_at_tokens` after it; a late step of a fleet run
+    carried 75k characters of earlier steps' code and output there (68k tokens of prompt in all)."""
+    if not summaries and not manifest:
+        return ""
+    parts = []
+    if summaries:
+        parts += ["----- PREVIOUS STEPS -----", ""]
+        older = summaries[:-1]
+        if older:
+            parts += [f"_({len(older)} earlier step(s) condensed to headers; their scripts, outputs and reports are "
+                      "on disk at the paths given and in the manifest.)_", ""]
+        for block in older:
+            short = _compact_summary(_without_code(block))
+            k = block.find("\n" + _NOT_DELIVERED_MARK)
+            if k >= 0 and _NOT_DELIVERED_MARK not in short:
+                short = short.rstrip() + "\n" + block[k + 1:].rstrip()
+            parts += [short, ""]
+        parts.append(_without_code(summaries[-1]))
+    if manifest:
+        if parts:
+            parts.append("")
+        parts.append(manifest)
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _loop_step(ctx, step) -> bool:
+    """The step is written by the loop engineer (`engineer_mode = "loop"` in the step's context, run locally)."""
+    from cmbagent_lg.workflow import remote_execution
+
+    return (getattr(step, "sub_task_agent", None) == "engineer" and getattr(ctx, "engineer_mode", "one_shot") == "loop"
+            and not remote_execution())
+
+
 # ── run_step node ───────────────────────────────────────────────────────
 
 
@@ -356,8 +431,9 @@ def run_step(
 
     # Before the first step runs, leave an `in_progress` status on disk: a run that
     # crashes or is killed inside step 1 must not look like "no run" or "complete".
-    if not state.get("step_outcomes"):
-        _checkpoint(state.get("work_dir"), plan, [], [])
+    # A step redone after it ran out of budget (`redo_step`) may leave no outcome behind it: that is not a fresh run.
+    if not state.get("step_outcomes") and not state.get("redo_history"):
+        _checkpoint(state.get("work_dir"), plan, [], [], ctx=_context(runtime))
         from cmbagent_lg.workflow import layer_on, review_on
 
         if layer_on(runtime.context):
@@ -381,11 +457,17 @@ def run_step(
         flush=True,
     )
 
-    summary_block = _render_previous_steps(
-        state.get("step_summaries", []),
-        _build_workspace_manifest(state.get("work_dir")),
-        recent_full=getattr(runtime.context, "carryover_recent_full", None),
-    )
+    from cmbagent_lg.workflow.budgets import step_context
+
+    if _loop_step(step_context(runtime.context, plan, step), step):
+        summary_block = _render_previous_steps_for_loop(
+            state.get("step_summaries", []), _build_workspace_manifest(state.get("work_dir")))
+    else:
+        summary_block = _render_previous_steps(
+            state.get("step_summaries", []),
+            _build_workspace_manifest(state.get("work_dir")),
+            recent_full=getattr(runtime.context, "carryover_recent_full", None),
+        )
 
     # Both sub-graphs return a StepVerdict-shaped `current_step_verdict`, so the
     # downstream outcome-building logic stays uniform.
@@ -396,6 +478,25 @@ def run_step(
         "previous_steps_execution_summary": summary_block,
     }
     reassigned = None
+    started = None
+    deadline_out: dict = {}
+    if getattr(runtime.context, "workflow_deadline", None) is not None:
+        # The workflow deadline (`workflow/deadline.py`): when the run began, and a backup of the outputs the step may
+        # change, so a step the deadline cuts short can be rolled back (a review's fix step has its own backup).
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        started = _deadline.now()
+        if not state.get("workflow_started_at"):
+            deadline_out["workflow_started_at"] = started
+        if state.get("work_dir"):
+            _deadline.forget_clean_runs(state["work_dir"], n)      # a clean run of an earlier step under this number
+        if state.get("work_dir") and not _is_review_step(step):
+            from cmbagent_lg.workflow.review import backup_outputs
+
+            res = backup_outputs(state["work_dir"], f"pre_step_{n}")
+            if "skipped" in res:
+                print(f"[deep_research] step {n}: no backup before it ({res['skipped']}); a cut at the deadline "
+                      "cannot roll it back", file=sys.stderr, flush=True)
     try:
         sub_state, step, plan, reassigned = _run_sub_graph(state, runtime, plan, step, n, invoke_input)
     except ModelCallFailed as err:
@@ -406,7 +507,7 @@ def run_step(
         new_summaries = state.get("step_summaries", []) + [
             f"### Step {n} ({step.sub_task_agent}): {step.sub_task}\n\n(not completed: {err})"]
         new_outcomes = state.get("step_outcomes", []) + [outcome]
-        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
         return {"step_summaries": new_summaries, "step_outcomes": new_outcomes, "step_index": n + 1}
     if sub_state is None:
         outcome = {
@@ -426,13 +527,15 @@ def run_step(
         )
         new_summaries = state.get("step_summaries", []) + [placeholder]
         new_outcomes = state.get("step_outcomes", []) + [outcome]
-        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+        _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
         return {
             "step_summaries": new_summaries,
             "step_outcomes": new_outcomes,
             "step_index": n + 1,
         }
-    return _step_result(state, runtime, plan, step, n, sub_state, reassigned)
+    out = _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=started)
+    out.update(deadline_out)
+    return out
 
 
 def _write_workflow_record(work_dir, plan, ctx) -> None:
@@ -490,6 +593,11 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
     from cmbagent_lg.workflow.budgets import step_context
 
     ctx = step_context(runtime.context, plan, step)
+    if getattr(ctx, "workflow_deadline", None) is not None:
+        # The step runs under its own deadline: the time left less a reserve for each step after it.
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        ctx = _deadline.step_context(ctx, len(plan.sub_tasks) - n, step, state.get("work_dir"), n)
     reassigned = None
     if step.sub_task_agent == "engineer":
         sub_state = self_debug_graph.invoke(invoke_input, context=ctx)
@@ -523,7 +631,7 @@ def _run_sub_graph(state, runtime, plan, step, n, invoke_input):
     return sub_state, step, plan, reassigned
 
 
-def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
+def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=None):
     """The outcome, summary and checkpoint of a step whose sub-graph ran."""
     step_verdict = sub_state.get("current_step_verdict")
     fulfilled = bool(getattr(step_verdict, "fulfilled", False))
@@ -582,6 +690,10 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
     # attempt (a conflict between the post-run check and the step evaluator settled on
     # the last allowed attempt); `attempts` is then `max_n_attempts + 1` at most.
     outcome.update(grace_outcome_fields(sub_state))
+    if sub_state.get("loop_totals"):
+        # The step's loop-engineer sessions together: calls, the token split (fresh input, cache reads, output,
+        # reasoning), compactions and the compaction trigger of each session.
+        outcome["loop_totals"] = dict(sub_state["loop_totals"])
     if sub_state.get("engineer_model_failures_total"):
         # Engineer calls that timed out or got a 5xx after their retry (each failed its attempt).
         outcome["engineer_model_errors"] = sub_state["engineer_model_failures_total"]
@@ -673,11 +785,17 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
             signal = sub_state.get("execution_infeasible_signal")
             if signal:
                 outcome["data_infeasible"] = signal
+            # With the workflow layer: redo the step, stop for resources, or halt (`exhaustion.py`).
+            _assess_exhaustion(state, runtime, plan, step, n, outcome)
+    if getattr(step, "redo_of", None):
+        outcome["redo_of"] = dict(step.redo_of)
+    if started is not None:
+        _deadline_fields(state, step, n, sub_state, outcome, started)
 
     new_summaries = state.get("step_summaries", []) + [_build_step_summary(step, sub_state)]
     new_outcomes = state.get("step_outcomes", []) + [outcome]
     # Checkpoint after every completed step so a later crash is recoverable.
-    _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries)
+    _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
     out = {
         "step_summaries": new_summaries,
         "step_outcomes": new_outcomes,
@@ -686,6 +804,90 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned):
     if reassigned:
         out["plan"] = plan          # the step now names the agent that ran it
     return out
+
+
+def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, started: float) -> None:
+    """With a workflow deadline: the step's wall time, what the deadline skipped in it, and, for a step the deadline
+    cut short (`deadline_reached`, not fulfilled), what its outputs are: they stay when the last run of its script
+    exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the copy
+    taken after it (`post_run_N_A`, `deadline.keep_clean_run`), when it had one; else to the backup taken before
+    the step (`pre_step_N`, or `pre_review_K` for a review's fix step). The step stays unfulfilled either way."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    outcome["wall_s"] = round(_deadline.now() - started, 1)
+    if sub_state.get("deadline_skipped"):
+        outcome["deadline_skipped"] = list(sub_state["deadline_skipped"])
+    if sub_state.get("deadline_clipped"):
+        outcome["deadline_clipped"] = list(sub_state["deadline_clipped"])
+    if outcome.get("fulfilled") or not sub_state.get("deadline_reached"):
+        return
+    wd = state.get("work_dir")
+    cut: dict = {"why": sub_state["deadline_reached"]}
+    clean = _deadline.clean_runs(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
+    if step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
+        cut.update(kept=True, note="its last run of its script exited 0: its outputs stay (not judged)")
+    elif clean:
+        from cmbagent_lg.workflow.review import restore_outputs
+
+        res = restore_outputs(wd, clean[0])
+        cut.update(kept=True, from_attempt=int(clean[0].rsplit("_", 1)[1]), restored_from=clean[0], restore=res,
+                   note="its last run did not end clean: its outputs were put back to those of its latest clean run")
+    elif wd:
+        from cmbagent_lg.workflow.review import restore_outputs, rounds_done
+
+        name = f"pre_review_{rounds_done(state)}" if _is_review_step(step) else f"pre_step_{n}"
+        res = restore_outputs(wd, name)
+        cut.update(kept=False, rolled_back_to=name, restore=res)
+    else:
+        cut.update(kept=False)
+    outcome["deadline_cut"] = cut
+    print(f"[deep_research] step {n} cut short by the workflow deadline: "
+          + (f"its outputs put back to its clean run of attempt {cut['from_attempt']}" if cut.get("restored_from")
+             else "its outputs stay (last run exited 0)" if cut.get("kept")
+             else f"rolled back to {cut.get('rolled_back_to')}"), file=sys.stderr, flush=True)
+
+
+def _assess_exhaustion(state, runtime, plan, step, n: int, outcome: dict) -> None:
+    """With the workflow layer on, what follows a step that ran out of budget (`deep_research/exhaustion.py`):
+    `needs_resources` on the outcome when the engine's records show a budget too small for the step, `redo` when the
+    step is to be revised and run again, else nothing (the run halts). The decision and its evidence go to
+    `logs/step_N_exhaustion_K.json` and, in short, to the outcome's `exhaustion`. Never raises."""
+    from cmbagent_lg.workflow import layer_on
+
+    ctx = runtime.context
+    if not layer_on(ctx) or step.sub_task_agent != "engineer" or _is_review_step(step):
+        return
+    try:
+        from cmbagent_lg.deep_research import exhaustion as X
+        from cmbagent_lg.workflow.budgets import step_context
+
+        sctx = step_context(ctx, plan, step)
+        redo = dict(getattr(step, "redo_of", None) or {})
+        goal = redo.get("goal") or step.sub_task
+        rnd = int(redo.get("round") or 0)
+        ev = X.step_evidence(state.get("work_dir"), n, step, sctx)
+        tries = [h.get("evidence") or {} for h in state.get("redo_history") or [] if h.get("goal") == goal]
+        d = X.decide(n, ev, tries, sctx, rnd, outcome)
+        if d["decision"] == "redo" and not X.redo_on(ctx):
+            d = {"decision": "halt", "why": "adaptive planning is off, so the step is not revised",
+                 "needs_resources": None}
+        path = X.write_record(state.get("work_dir"), n, {"step": n, "goal": goal, "try": rnd + 1,
+                                                         "outcome_reason": outcome.get("reason"), **d,
+                                                         "evidence": ev})
+        outcome["exhaustion"] = {"decision": d["decision"], "why": d["why"], "try": rnd + 1,
+                                 "record": f"logs/{path.name}" if path else None}
+        outcome["exhaustion_evidence"] = ev
+        if d["decision"] == "needs_resources":
+            outcome["needs_resources"] = d["needs_resources"]
+        elif d["decision"] == "redo":
+            outcome["redo"] = True
+        print(f"[deep_research] step {n} ran out of budget (try {rnd + 1} of its goal): {d['decision']} — {d['why']}"
+              + (f"; raise {d['needs_resources']['limit']} from {d['needs_resources']['current']} to "
+                 f"{d['needs_resources']['suggested']} ({d['needs_resources']['evidence']})"
+                 if d.get("needs_resources") else ""), file=sys.stderr, flush=True)
+    except Exception as e:  # noqa: BLE001 - the assessment never breaks the run; the step then halts as it is
+        print(f"[deep_research] step {n}: the out-of-budget assessment failed ({type(e).__name__}: {e}); the run "
+              "halts here", file=sys.stderr, flush=True)
 
 
 def _reassignment_and_input_fields(step: Step, sub_state: dict, reassigned: Optional[dict]) -> dict:
@@ -894,6 +1096,10 @@ def _replannable_exhaustion(state: DeepResearchState, runtime) -> bool:
     ctx = _context(runtime)
     if not getattr(ctx, "adaptive_planning", True):
         return False
+    from cmbagent_lg.workflow import layer_on
+
+    if ctx is not None and layer_on(ctx):
+        return False                  # the step itself is redone (`redo_step`), never routed around
     outcomes = state.get("step_outcomes", [])
     if not outcomes or outcomes[-1].get("fulfilled", False):
         return False
@@ -988,6 +1194,8 @@ def adaptive_review(
         return {"adaptive_review": None, "review_inserted": False}
 
     exhausted = _replannable_exhaustion(state, runtime)
+    if getattr(ctx, "workflow_deadline", None) is not None and _deadline_gate(state, runtime, "run_step") != "run_step":
+        return {}                       # no step can start before the workflow deadline: nothing to review
     if not getattr(ctx, "adaptive_planning", True) or (   # disabled → zero-overhead
         not exhausted
         and (
@@ -1303,7 +1511,7 @@ def merge_plan(
         # The plan changed after the last step's checkpoint: write the records again, or a run that
         # ends here leaves a status computed on the plan of before the merge.
         _checkpoint(state.get("work_dir"), merged, list(outcomes),
-                    list(state.get("step_summaries") or []))
+                    list(state.get("step_summaries") or []), ctx=_context(runtime))
     return {"plan": merged, "adaptive_history": history}
 
 
@@ -1333,10 +1541,227 @@ def _free_slots(ctx, n_done: int, plan: Optional[Plan] = None) -> Optional[tuple
     return cap, max(cap - done, 0)
 
 
+# ── redo a step that ran out of budget (workflow layer) ────────────────────
+
+
+def _redo_brief(outcome: dict) -> str:
+    """What the replanner is told about the failed try: the reason, the unmet requirements and what the engine
+    recorded of its runs and loops (`exhaustion.step_evidence`)."""
+    bits = []
+    if outcome.get("reason"):
+        bits.append(f"Why it stopped: {outcome['reason']}")
+    unmet = outcome.get("unmet_requirements") or []
+    if unmet:
+        bits.append("Requirements still unmet:\n" + "\n".join(f"  - {u}" for u in unmet))
+    ev = outcome.get("exhaustion_evidence") or {}
+    if ev:
+        bits.append(f"Runs of the step's script: {ev.get('n_runs', 0)}; stopped at the execution timeout: "
+                    f"{ev.get('timeouts_at_limit', 0)}.")
+        for i, lp in enumerate(ev.get("loops") or [], 1):
+            bits.append(f"Engineer session {i}: ended by {lp.get('stop')}, {lp.get('model_calls')} model calls, "
+                        f"{lp.get('runs')} run(s) of the script ({lp.get('runs_ok')} clean), files written: "
+                        + (", ".join(lp.get("written") or []) or "none")
+                        + (f"; went in circles: {'; '.join(lp['circles'])}" if lp.get("circles") else ""))
+    if outcome.get("data_infeasible"):
+        bits.append(f"The data could not support the design ({outcome['data_infeasible']}): ask for what it supports.")
+    findings = outcome.get("api_preflight_findings") or []
+    if findings:
+        bits.append("Names proven absent from the installed environment: " + ", ".join(findings))
+    return "\n".join(bits) or "(no record)"
+
+
+def _set_aside_try(work_dir, n: int, rnd: int) -> None:
+    """Move what step `n`'s failed try left under its step number (its scripts and run logs in `codebase/`, its loop
+    transcripts, accounts, verdicts and records in `logs/`) to `codebase/step_N_try_K*` and `logs/step_N_try_K/`, so
+    the step that redoes it starts clean under the same number and the failed try stays on disk. Data files stay."""
+    if not work_dir:
+        return
+    import shutil
+
+    wd = Path(work_dir)
+    cb, logs = wd / "codebase", wd / "logs"
+    for p in list(cb.glob(f"step_{n}.*")) + list(cb.glob(f"step_{n}_failure_*")) + list(cb.glob(f"step_{n}_bypassed_*")):
+        try:
+            p.rename(cb / p.name.replace(f"step_{n}", f"step_{n}_try_{rnd}", 1))
+        except OSError:
+            pass
+    dest = logs / f"step_{n}_try_{rnd}"
+    for p in list(logs.glob(f"step_{n}_*")) if logs.is_dir() else []:
+        if p == dest or re.match(rf"step_{n}_(try_\d+|exhaustion_\d+\.json)$", p.name):
+            continue
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), str(dest / p.name))
+        except OSError:
+            pass
+
+
+@timed_node("redo_step")
+def redo_step(state: DeepResearchState, runtime: Runtime[PlanContext]) -> DeepResearchState:
+    """Revise the step that just ran out of budget and run it again (workflow layer; `exhaustion.py`, rule A).
+
+    The replanner writes a replacement for THAT step (the same goal: one step, or a few smaller ones within the plan's
+    free slots, at least one), the formatter structures it, and the plan becomes the completed steps, the
+    replacement, then the later steps unchanged. The failed try's outcome and summary leave the run's records (it is
+    not done, and the replacement must do it) and go to `redo_history` and `logs/redo_history.json`; its files under
+    its step number are set aside (`_set_aside_try`). A replacement that cannot be written or structured is the failed
+    step itself with a note to take a simpler approach. Bounded by `max_step_redos` per goal (`exhaustion.decide`)."""
+    ctx = _context(runtime)
+    plan = state["plan"]
+    n = state.get("step_index", 1) - 1
+    failed = plan.sub_tasks[n - 1]
+    outcomes = list(state.get("step_outcomes") or [])
+    summaries = list(state.get("step_summaries") or [])
+    outcome = outcomes[-1] if outcomes else {}
+    redo = dict(getattr(failed, "redo_of", None) or {})
+    goal = redo.get("goal") or failed.sub_task
+    rnd = int(redo.get("round") or 0) + 1
+    cap = getattr(ctx, "maximum_number_of_steps_in_plan", None) if ctx else None
+    room = 3 if cap is None else max(1, min(3, cap - _own_count(plan.sub_tasks) + 1))
+    brief = _redo_brief(outcome)
+    parts: list = []
+    try:
+        from cmbagent_lg.deep_research.prompts import step_redo_instructions, step_redo_user
+
+        done, _ = _bound_summaries(summaries[:-1], getattr(ctx, "carryover_recent_full", None))
+        later = plan.sub_tasks[n:]
+        msg = chat_model(_planner_model(ctx), "generator").invoke(
+            [SystemMessage(step_redo_instructions(ctx)),
+             HumanMessage(step_redo_user("\n".join(done) or "(none)", Plan(sub_tasks=[failed]).format(),
+                                         Plan(sub_tasks=later).format() if later else "(none)", brief, room))],
+            config={"tags": ["redo_step"]})
+        raw = msg.text
+        if raw:
+            DynPlan = _build_dynamic_plan_model(ctx.available_agents)
+            dyn = _formatter(ctx).with_structured_output(DynPlan).invoke(
+                [SystemMessage(_FORMATTER_SYS_TAIL), HumanMessage(raw)], config={"tags": ["format_redo_step"]})
+            names = _available_agent_names(runtime)
+            parts = [st for st in Plan(**dyn.model_dump()).sub_tasks if st.sub_task_agent in names][:room]
+    except Exception as e:  # noqa: BLE001 - a failed revision runs the step again with a note
+        print(f"[redo_step] the revision failed ({type(e).__name__}: {e}); the step runs again as it is, with a "
+              "note", file=sys.stderr, flush=True)
+        parts = []
+    if not parts:
+        parts = [failed.model_copy(update={"bullet_points": list(failed.bullet_points) + [
+            f"An earlier try of this step ran out of its budget ({_one_line(str(outcome.get('reason') or ''), 300)}). "
+            "Take a simpler approach: compute and save the results in smaller parts, and reuse what is on disk."]})]
+    parts = [s.model_copy(update={"redo_of": {"goal": goal, "round": rnd, "of_step": n, "part": i, "parts": len(parts),
+                                              "reason": _one_line(str(outcome.get("reason") or ""), 300)}})
+             for i, s in enumerate(parts, 1)]
+    _set_aside_try(state.get("work_dir"), n, rnd)
+    record = {"step": n, "goal": goal, "round": rnd, "failed_step": failed.sub_task,
+              "reason": outcome.get("reason"), "evidence": outcome.get("exhaustion_evidence") or {},
+              "replaced_by": [s.sub_task for s in parts], "outcome": outcome,
+              "set_aside": {"codebase": f"codebase/step_{n}_try_{rnd}*", "logs": f"logs/step_{n}_try_{rnd}/"}}
+    history = list(state.get("redo_history") or []) + [record]
+    new_plan = plan.model_copy(update={"sub_tasks": list(plan.sub_tasks[:n - 1]) + parts + list(plan.sub_tasks[n:])})
+    if state.get("work_dir"):
+        try:
+            logs = Path(state["work_dir"]) / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / "redo_history.json").write_text(json.dumps(history, indent=1, default=str))
+        except OSError:
+            pass
+    print(f"[redo_step] step {n} ran out of budget: revised (round {rnd} of its goal) into {len(parts)} step(s): "
+          + "; ".join(_one_line(s.sub_task, 100) for s in parts), file=sys.stderr, flush=True)
+    _checkpoint(state.get("work_dir"), new_plan, outcomes[:-1], summaries[:-1], ctx=_context(runtime))
+    return {"plan": new_plan, "step_index": n, "step_outcomes": outcomes[:-1], "step_summaries": summaries[:-1],
+            "redo_history": history, "adaptive_review": None}
+
+
+def route_after_redo(state: DeepResearchState, runtime: Runtime[PlanContext]) -> str:
+    """The revised step runs next (unless the workflow deadline leaves no time for it: `_deadline_gate`)."""
+    return _deadline_gate(state, runtime, "run_step")
+
+
+# ── workflow deadline (`workflow/deadline.py`) ─────────────────────────────
+
+
+def _deadline_gate(state, runtime, target: str) -> str:
+    """`target`, or "deadline_stop" when the run has a workflow deadline and either the last step was cut short by it
+    or `target` (a step, a redo, a replan) cannot start in the time left (`deadline.can_start`). Without a deadline,
+    `target` always."""
+    ctx = _context(runtime)
+    if getattr(ctx, "workflow_deadline", None) is None:
+        return target
+    outcomes = state.get("step_outcomes") or []
+    if outcomes and isinstance(outcomes[-1], dict) and outcomes[-1].get("deadline_cut"):
+        return "deadline_stop"
+    if state.get("deadline_review_unapplied"):
+        return "deadline_stop"                  # a review's findings with no time to fix them
+    if target == END:
+        return target
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    plan = state["plan"]
+    n = state.get("step_index", 1) - (1 if target in ("redo_step", "replan_tail") else 0)
+    step = plan.sub_tasks[n - 1] if 1 <= n <= len(plan.sub_tasks) else None
+    ok, _ = _deadline.can_start(ctx, step, state.get("work_dir"), n)
+    return target if ok else "deadline_stop"
+
+
+@timed_node("deadline_stop")
+def deadline_stop(state: DeepResearchState, runtime: Runtime[PlanContext]) -> DeepResearchState:
+    """The stop at the workflow deadline: the outputs of the completed steps stay (a step cut short was kept or
+    rolled back when it ended, `_deadline_fields`); what the deadline skipped is recorded (the step, redo or replan
+    that could not start, with every attempt and review round skipped before); `logs/deadline.json`,
+    `deep_research_run.json` and `analysis_status.json` get the stop's record (`deadline.stop_record`), the last as a
+    stop for resources with limit "workflow_deadline" and the estimate of the time the analysis would have needed."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    ctx = _context(runtime)
+    plan = state["plan"]
+    outcomes = list(state.get("step_outcomes") or [])
+    events = list(state.get("deadline_events") or [])
+    for o in outcomes:
+        if isinstance(o, dict):
+            events += [e for e in o.get("deadline_skipped") or [] if e not in events]
+    last = outcomes[-1] if outcomes and isinstance(outcomes[-1], dict) else None
+    unapplied = state.get("deadline_review_unapplied")
+    if unapplied:
+        why = (f"review findings, no time to fix: review round {unapplied.get('round')} after step "
+               f"{unapplied.get('after_step')} found {len(unapplied.get('findings') or [])} and "
+               f"{unapplied.get('seconds_left')} s were left, less than a fix step needs")
+        events.append({"what": "review fix step", "round": unapplied.get("round"),
+                       "after_step": unapplied.get("after_step"), "why": why})
+    elif last is not None and last.get("deadline_cut"):
+        why = str(last["deadline_cut"].get("why") or "workflow deadline")
+    else:
+        n_next = state.get("step_index", 1)
+        if last is not None and not last.get("fulfilled") and last.get("redo"):
+            what, n_at = "redo", n_next - 1
+        elif last is not None and not last.get("fulfilled"):
+            what, n_at = "replan", n_next - 1
+        else:
+            what, n_at = "step", n_next
+        step = plan.sub_tasks[n_at - 1] if 1 <= n_at <= len(plan.sub_tasks) else None
+        why = _deadline.can_start(ctx, step, state.get("work_dir"), n_at)[1] or "workflow deadline"
+        events.append({"what": what, "step": n_at, "why": why})
+    rec = _deadline.stop_record(ctx, {**state, "deadline_events": events}, why, state.get("workflow_started_at"))
+    if state.get("work_dir"):
+        try:
+            logs = Path(state["work_dir"]) / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / "deadline.json").write_text(json.dumps(rec, indent=1, default=str))
+        except OSError as e:
+            print(f"[deep_research] deadline record not written: {e}", file=sys.stderr, flush=True)
+    _checkpoint(state.get("work_dir"), plan, outcomes, list(state.get("step_summaries") or []), ctx=ctx,
+                deadline=rec)
+    print(f"[deep_research] STOPPED AT THE WORKFLOW DEADLINE: {why}; completed step(s) "
+          f"{rec['completed_steps']}; about {rec['estimate_s']} s more would have been needed",
+          file=sys.stderr, flush=True)
+    return {"deadline_stop": rec, "deadline_events": events}
+
+
 # ── adaptive routers ───────────────────────────────────────────────────────
 
 
 def route_after_review(state: DeepResearchState, runtime: Runtime[PlanContext]) -> str:
+    """`_route_after_review`, through the workflow deadline's gate (`_deadline_gate`)."""
+    return _deadline_gate(state, runtime, _route_after_review(state, runtime))
+
+
+def _route_after_review(state: DeepResearchState, runtime: Runtime[PlanContext]) -> str:
     """Halt on failure / when the plan is exhausted; else adapt-or-advance.
 
     With adaptive planning disabled (`state["adaptive_review"]` absent) this
@@ -1353,6 +1778,10 @@ def route_after_review(state: DeepResearchState, runtime: Runtime[PlanContext]) 
     """
     outcomes = state.get("step_outcomes", [])
     last_failed = bool(outcomes) and not outcomes[-1].get("fulfilled", False)
+    if last_failed and outcomes[-1].get("needs_resources"):
+        return END                    # a budget must be raised: a stop for the operator
+    if last_failed and outcomes[-1].get("redo"):
+        return "redo_step"
     replannable = last_failed and _replannable_exhaustion(state, runtime)
     if last_failed and not replannable:
         return END
@@ -1375,14 +1804,18 @@ def route_after_review(state: DeepResearchState, runtime: Runtime[PlanContext]) 
 
 
 def route_after_merge(state: DeepResearchState, runtime: Runtime[PlanContext]) -> str:
-    """After merging the new tail, continue executing unless nothing remains."""
+    """After merging the new tail, continue executing unless nothing remains (or the workflow deadline leaves no
+    time: `_deadline_gate`)."""
     if state.get("step_index", 1) > len(state["plan"].sub_tasks):
         return END
-    return "run_step"
+    return _deadline_gate(state, runtime, "run_step")
 
 
 __all__ = [
     "run_step",
+    "deadline_stop",
+    "redo_step",
+    "route_after_redo",
     "after_step",
     "adaptive_review",
     "replan_tail",

@@ -397,6 +397,37 @@ def _extra_tools(ctx: PlanContext, seen: List[dict], taken: set):
     return tools, "\n\n".join(guidance)
 
 
+# ── data pack tools (PlanContext.data_pack) ──────────────────────────────
+
+
+def _pack_tools(ctx: PlanContext, seen: List[dict], taken: set):
+    """(wrapped `pack_read` and `pack_search`, guidance text) when the run has a data pack; ([], "") otherwise. The
+    calls are recorded in the tools log like the extra tools."""
+    from cmbagent_lg.datapack import pack_of, prompt_texts, read_entry, search_text
+
+    pack = pack_of(ctx)
+    if pack is None:
+        return [], ""
+
+    def pack_read(id: str) -> str:
+        """Return the text of an entry of the data pack, by its id in the pack's index."""
+        return read_entry(pack, id)[0]
+
+    def pack_search(query: str) -> str:
+        """Find the entries of the data pack that best match a keyword query (over their titles, tags, when to read
+        them and their text): ids, titles and a snippet of each, best first."""
+        return search_text(pack, query)[0]
+
+    cap = max(1000, int(getattr(ctx, "researcher_extra_tool_chars", 12_000) or 12_000))
+    tools = []
+    for f in (pack_read, pack_search):
+        if f.__name__ in taken:
+            continue
+        taken.add(f.__name__)
+        tools.append(_wrap_extra(f, max(cap, 24_000), seen))
+    return tools, prompt_texts()["researcher_tools_guidance"].strip()
+
+
 # ── the node ──────────────────────────────────────────────────────────────
 
 
@@ -437,6 +468,7 @@ def react_researcher(
                 last_claim_suggestions=last_suggestions,
             ),
             previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
+            pack_tools=True,
         ) + "\n" + _REACT_TOOL_GUIDANCE
 
         user = (
@@ -467,6 +499,11 @@ def react_researcher(
         tools = _make_tools(work_dir, ctx, seen)
         extra, extra_guidance = _extra_tools(ctx, seen, {t.__name__ for t in tools})
         tools += extra
+        # The data pack's two tools (`PlanContext.data_pack`); none without a pack.
+        pack_tools, pack_guidance = _pack_tools(ctx, seen, {t.__name__ for t in tools})
+        tools += pack_tools
+        if pack_guidance:
+            system = system + "\n---\n**Data pack tools (READ-ONLY).**\n\n" + pack_guidance + "\n"
         if extra_guidance:
             messages_system_extra = (
                 "\n---\n**Reference tools (READ-ONLY).** Besides the workspace you "
@@ -489,7 +526,7 @@ def react_researcher(
         base_calls = max(0, int(getattr(ctx, "researcher_max_tool_calls", 6)))
         n_prior_steps = max(0, int(state.get("step_number", 1)) - 1)
         max_calls = base_calls + min(n_prior_steps, 24)
-        if extra:
+        if extra or pack_tools:
             max_calls += max(0, int(getattr(ctx, "researcher_max_extra_tool_calls", 6) or 0))
         n_tool_roundtrips = 0
         n_llm_calls = 0

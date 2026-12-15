@@ -45,6 +45,10 @@ are merged key by key, the later one winning):
 - `structured_body`: fields added to every `with_structured_output` call whatever the
   role, after the role's, e.g. a llama.cpp reasoning budget
   {"reasoning_budget_tokens": 4000, "reasoning_budget_message": "..."}.
+- `reasoning_budget_field`: the dotted path of the request field that holds a reasoning
+  budget on this server (e.g. "reasoning.max_tokens"), where the loop engineer's
+  `engineer_loop_reasoning_budget` is put (`loop_engineer.reasoning_control`); default: a
+  budget field the coder's fields already carry, else `reasoning_budget_tokens`.
 - `max_tokens_retry`: `max_tokens` of the structured retry. Default: `max_tokens` when
   `no_thinking` is given (thinking off needs no larger limit), else 1.5x `max_tokens`.
 - `extra_body`: fields sent with EVERY request of the endpoint, whatever the role, plain and
@@ -80,6 +84,8 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
 from functools import lru_cache
 
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -449,6 +455,24 @@ def _role_thinking(e: dict, role: str | None):
     return fields.get(_THINKING_FALLBACK.get(role))
 
 
+# A reply with status 200 whose body is not JSON (a gateway returned 22 bytes and no usage, and the loop's call
+# raised JSONDecodeError, which ended its attempt) is sent once more after this pause; a second such reply raises.
+NON_JSON_RETRY_PAUSE_S = 5.0
+
+
+def body_not_json(err: BaseException) -> bool:
+    """`err` is the SDK failing to decode a response body as JSON (a 200 whose body is not JSON), not a JSON error of
+    the engine's own code: a JSONDecodeError raised inside the openai package."""
+    if not isinstance(err, json.JSONDecodeError):
+        return False
+    tb = err.__traceback__
+    while tb is not None:
+        if f"{os.sep}openai{os.sep}" in tb.tb_frame.f_code.co_filename:
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _compat_model(name: str, e: dict, temperature, role: str | None = None):
     from langchain_openai import ChatOpenAI
     from langchain_core.runnables import RunnableLambda
@@ -466,13 +490,32 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
         this, one overlong evaluator or formatter answer ended the whole run: DeepSeek and Qwen
         step evaluators overflowed 32k and 48k tokens and ended 9 of 12 overnight benchmark runs (22-23 Nov 2026)."""
 
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            """One request; a reply whose body is not JSON (`body_not_json`) is sent once more after
+            `NON_JSON_RETRY_PAUSE_S`, and logged. Every call of this client goes through here: the loop's (tools
+            bound), the plain and structured calls, the review's attempts."""
+            try:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            except json.JSONDecodeError as err:
+                if not body_not_json(err):
+                    raise
+                print("[llms] %s replied with a body that is not JSON (%s); sending the request once more in %g s"
+                      % (self.model_name, str(err)[:120], NON_JSON_RETRY_PAUSE_S), file=sys.stderr, flush=True)
+                time.sleep(NON_JSON_RETRY_PAUSE_S)
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
         def invoke(self, input, config=None, **kwargs):
             """A plain answer with no text (a thinking model spent its whole budget reasoning: finish_reason
             "length", content empty) is asked once more, with the endpoint's `no_thinking` request fields when the
             registry gives them and a note asking for a direct answer. The engineer's six attempts were otherwise
             all lost to the same overlong thinking, at up to five minutes each. A reply that holds tool calls is not
             empty, and a structured call is left to the structured retry (one retry path, not two nested)."""
-            msg = super().invoke(input, config=config, **kwargs)
+            try:
+                msg = super().invoke(input, config=config, **kwargs)
+            except Exception as err:
+                breaker_report(name, err)
+                raise
+            breaker_report(name)
             if _msg_text(msg).strip() or _has_tool_calls(msg) or _is_structured_call(kwargs):
                 return msg
             reason = (getattr(msg, "response_metadata", None) or {}).get("finish_reason")
@@ -484,8 +527,14 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
 
         def invoke_once(self, input, config=None, **kwargs):
             """One request, without the empty-answer retry above: for a caller that makes and records its own
-            attempts (`invoke_once`)."""
-            return ChatOpenAI.invoke(self, input, config=config, **kwargs)
+            attempts (`invoke_once`). Its outcome reaches the endpoint's breaker (`breaker_report`)."""
+            try:
+                msg = ChatOpenAI.invoke(self, input, config=config, **kwargs)
+            except Exception as err:
+                breaker_report(name, err)
+                raise
+            breaker_report(name)
+            return msg
 
         def with_structured_output(self, schema=None, *, method=None, **kwargs):
             base = self
@@ -534,6 +583,38 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
         kw["extra_body"] = body
     _log_entry(name, e, role, role_body, kw.get("max_tokens"))
     return _CompatChatOpenAI(**kw)
+
+
+# Input context windows (tokens) of the model families a model name outside the endpoint registry reaches directly
+# (`_provider`: Google, OpenAI, Anthropic), from the providers' model documentation: ai.google.dev/gemini-api/docs/models
+# (every Gemini model from 1.5 on takes 1,048,576 input tokens, 1.5 Pro 2,097,152), platform.openai.com/docs/models
+# (GPT-4.1 1,047,576; GPT-5 400,000 of context of which at most 272,000 input, the number used here; GPT-4o and
+# GPT-4 Turbo 128,000; o1, o3 and o4-mini 200,000), docs.anthropic.com/en/docs/about-claude/models (200,000 for
+# every Claude model; 1M only behind a beta header the client does not send). First match wins; a name that matches
+# none takes `engineer_loop_context_tokens`. A Gemini loop called directly used to get the 65,536-token fallback
+# and compacted 627 times in one run with a 1M-token window.
+KNOWN_CONTEXT_WINDOWS = (
+    (r"gemini-1\.5-pro", 2_097_152),
+    (r"gemini-(1\.5|[2-9])", 1_048_576),
+    (r"gpt-4\.1", 1_047_576),
+    (r"gpt-5", 272_000),
+    (r"gpt-4o|gpt-4-turbo|chatgpt-4o", 128_000),
+    (r"o1-mini", 128_000),
+    (r"o1|o3|o4", 200_000),
+    (r"claude-", 200_000),
+)
+
+
+def known_context_window(model: str | None) -> int | None:
+    """The input context window of a model called directly (not through the endpoint registry), from
+    `KNOWN_CONTEXT_WINDOWS` by family name; None for a registry model or a name of no known family."""
+    if not model or model in endpoints():
+        return None
+    name = model.lower().split("/")[-1]
+    for pattern, tokens in KNOWN_CONTEXT_WINDOWS:
+        if re.match(pattern, name):
+            return tokens
+    return None
 
 
 def _provider(model: str) -> str:
@@ -677,6 +758,127 @@ def resend_reason(err: BaseException) -> str | None:
     if isinstance(err, tuple(types)):
         return "timeout" if "timeout" in type(err).__name__.lower() else "connection"
     return None
+
+
+# ── circuit breaker per endpoint ─────────────────────────────────────────
+#
+# A gateway that is not serving refused every review's configured model with "Connection error.", sent again twice
+# after 30 s pauses before the fallback answered: about 70 s lost per review call, 36 times in three benchmark jobs.
+# The breaker remembers, for the whole process, that an endpoint is not reachable, so that a caller with a fallback
+# goes to it at once; the endpoint stays the primary and is tried again after a cool-down.
+
+BREAKER_COOLDOWN_S = 300.0
+_BREAKERS: dict = {}
+_BREAKER_LOCK = threading.Lock()
+
+
+def endpoint_key(model: str | None) -> str:
+    """The endpoint a model is served by: its registry entry's `base_url` (trailing slash dropped), else its
+    provider (`provider:openai`, `provider:anthropic`, `provider:google`)."""
+    model = model or _DEFAULT_MODEL
+    try:
+        e = endpoints().get(model)
+    except Exception:  # noqa: BLE001 - a broken registry: the model is keyed by its name
+        e = None
+    if e and e.get("base_url"):
+        return str(e["base_url"]).rstrip("/")
+    return f"provider:{_provider(model)}"
+
+
+def connection_failure(err: BaseException) -> str | None:
+    """A short description when `err` says the endpoint was not reached: connection refused or reset, a name that
+    does not resolve, a TLS failure, a connect timeout, the SDKs' connection errors; None for anything else, among
+    them an HTTP error with a status (4xx, 5xx: the endpoint answered) and a read timeout (the endpoint was reached
+    and a long generation ran out of time)."""
+    import socket
+    import ssl
+
+    try:
+        import httpx
+        connect_types = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.UnsupportedProtocol)
+        read_types = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, httpx.ReadError)
+    except ImportError:  # pragma: no cover
+        connect_types, read_types = (), ()
+    chain, seen = [], set()
+    e = err
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        chain.append(e)
+        e = e.__cause__ or e.__context__
+    for x in chain:
+        status = getattr(x, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return None                                   # the endpoint answered with a status
+        if read_types and isinstance(x, read_types):
+            return None
+        if connect_types and isinstance(x, connect_types):
+            return f"{type(x).__name__}: {str(x)[:200]}"
+        if isinstance(x, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, socket.gaierror,
+                          ssl.SSLError)):
+            return f"{type(x).__name__}: {str(x)[:200]}"
+    for x in chain:
+        name = type(x).__name__
+        if name == "APIConnectionError" and type(x).__module__.split(".")[0] in ("openai", "anthropic"):
+            return f"{name}: {str(x)[:200]}"              # no transport error under it: the SDK's own verdict
+    return None
+
+
+def breaker_admit(model: str | None, cooldown_s: float | None = None) -> tuple:
+    """("closed" | "probe" | "open", info) for a call to `model` by a caller that has a fallback. "closed": call it.
+    "open": its endpoint failed to connect less than `cooldown_s` ago (`BREAKER_COOLDOWN_S` when None): go to the
+    fallback. "probe": the cool-down is over and this caller (one at a time) calls the endpoint to decide; every other
+    caller meanwhile gets "open". `info`: {"endpoint", "open_s" (seconds since it opened), "error", "opened"}."""
+    key = endpoint_key(model)
+    cool = BREAKER_COOLDOWN_S if cooldown_s is None else float(cooldown_s)
+    now = time.time()
+    with _BREAKER_LOCK:
+        b = _BREAKERS.get(key)
+        if not b or b.get("open_since") is None:
+            return "closed", {"endpoint": key}
+        info = {"endpoint": key, "open_s": round(now - b["open_since"], 1), "error": b.get("error"),
+                "opened": b.get("opened", 1)}
+        # A probe that never reported (its caller gave up on it) is lost after another cool-down.
+        probing = b.get("probing") and now - b.get("probe_since", now) < cool
+        if now - b["open_since"] < cool or probing:
+            return "open", info
+        b.update(probing=True, probe_since=now)
+        return "probe", info
+
+
+def breaker_report(model: str | None, err: BaseException | None = None) -> str | None:
+    """Tell the endpoint's breaker how a call to `model` ended: `err` None (an answer) or any error that is not a
+    connection failure (the endpoint was reached) closes it; a connection failure (`connection_failure`) opens it, or
+    opens it again after a failed probe. Returns the connection failure's description, else None. Thread-safe."""
+    key = endpoint_key(model)
+    why = connection_failure(err) if err is not None else None
+    with _BREAKER_LOCK:
+        b = _BREAKERS.setdefault(key, {"open_since": None, "opened": 0})
+        if why:
+            if b.get("open_since") is None or b.get("probing"):
+                b["opened"] = b.get("opened", 0) + 1
+            b.update(open_since=time.time(), error=why, probing=False)
+        else:
+            b.update(open_since=None, probing=False)
+    if why:
+        print(f"[llms] {key} not reached ({why}); callers with a fallback use it for the next "
+              f"{BREAKER_COOLDOWN_S:g} s or the run's setting", file=sys.stderr, flush=True)
+    return why
+
+
+def breaker_state(model: str | None = None) -> dict:
+    """{endpoint: {"open", "open_s", "error", "opened"}} of every breaker (or of `model`'s endpoint), for records."""
+    now = time.time()
+    with _BREAKER_LOCK:
+        items = _BREAKERS.items() if model is None else [(endpoint_key(model), _BREAKERS.get(endpoint_key(model)))]
+        return {k: {"open": b.get("open_since") is not None,
+                    "open_s": round(now - b["open_since"], 1) if b.get("open_since") is not None else None,
+                    "error": b.get("error"), "opened": b.get("opened", 0)} for k, b in items if b}
+
+
+def breaker_reset() -> None:
+    """Forget every breaker (tests)."""
+    with _BREAKER_LOCK:
+        _BREAKERS.clear()
 
 
 def client_resends(client) -> bool:

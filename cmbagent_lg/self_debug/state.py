@@ -207,8 +207,17 @@ class DebugState(TypedDict, total=False):
     # Wall seconds and tokens the step's loops have used so far (`engineer_loop_step_factor`).
     loop_wall_used: float
     loop_tokens_used: int
+    # The step's loops together (workflow record): calls, the token split summed (`loop_engineer.usage_split`),
+    # compactions, and the compaction trigger and `engineer_loop_compact_at_tokens` of each loop.
+    loop_totals: dict
     # Set when the step's loops used up their share (`engineer_loop_step_factor`): the step ends as exhausted.
     loop_step_budget_spent: Optional[str]
+    # Set when the workflow deadline left no time for the next attempt (`workflow/deadline.py`): the step ends here.
+    deadline_reached: Optional[str]
+    # What the deadline skipped in this step ({"what", "step", "attempt", "why"}).
+    deadline_skipped: List[dict]
+    # Budgets the deadline clipped in this step ({"step", "attempt", "what", "clipped_budget_s", "own_budget_s"}).
+    deadline_clipped: List[dict]
     # Run-directory files the last loop wrote (`loop_engineer.run_loop`); the executor lists those its rerun did
     # not rewrite in the step's manifest.
     loop_written: List[str]

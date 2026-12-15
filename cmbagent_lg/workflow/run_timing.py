@@ -220,7 +220,8 @@ def loop_done(ctx, work_dir, step: int, attempt: int, res: dict) -> None:
         entry = {"attempt": attempt}
         for k in ("wall_s", "model_s", "tool_s", "final_run_s", "compaction_s", "compactions",
                   "compactions_deferred", "compactions_failed", "history_dropped", "compaction_tokens",
-                  "model_calls", "tool_calls", "tokens", "stop", "final_run_state"):
+                  "model_calls", "tool_calls", "tokens", "stop", "final_run_state", "token_split",
+                  "budget_tokens", "summary_calls", "compaction_trigger", "compact_at_tokens"):
             entry[k] = res.get(k)
 
         def fn(rec):
