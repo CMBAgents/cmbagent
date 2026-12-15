@@ -260,6 +260,8 @@ def is_final_run_command(command: str, root: Path, script: Path, python: str) ->
 FORCE_PREFIX = "FORCE_RUN=1"
 # What may surround the engine's command in a run that is the same run (`final_run_form`).
 _VIEWER = re.compile(r"^(tail|head|grep|egrep|sed\s+-n|cut|wc|cat|ls|echo|printf|du|stat|nl|sort|uniq|column)\b")
+# A display pipeline may also copy what it shows to files with `tee` (`tee_targets`).
+_PIPE_FILTER = re.compile(r"^(tee|tail|head|grep|egrep|sed\s+-n|cut|wc|cat|nl|sort|uniq|column)\b")
 
 
 def _segments(text: str) -> Optional[list]:
@@ -320,7 +322,7 @@ def final_run_form(command: str, root: Path, script: Path, python: str) -> Optio
             _VIEWER.match(x.strip()) for x in a.split("|")) for a in after):
         return None
     pipes = [x.strip() for x in run.split("|")]
-    if any(not _VIEWER.match(x) for x in pipes[1:]):
+    if any(not _PIPE_FILTER.match(x) for x in pipes[1:]):
         return None
     try:
         parts = shlex.split(pipes[0])
@@ -483,6 +485,72 @@ def execute(argv: list, root: Path, script: Path, python: str, env: dict, logs_d
     except OSError:
         rec["record_sha256"] = None
     return rec
+
+
+def tee_targets(filter_text: Optional[str]) -> list:
+    """The files a display pipeline writes with `tee` (`| tee run.log`, `| tee -a a.log b.log`)."""
+    out: list = []
+    for part in (filter_text or "").split("|"):
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            continue
+        if words and words[0] == "tee":
+            out += [w for w in words[1:] if not w.startswith("-")]
+    return out
+
+
+def absorb_stream_outputs(rec: dict, root, script, logs_dir, step_number, paths: list) -> dict:
+    """Files the command that asked for run `rec` wrote from its own output streams after the run (its `>` and `2>`
+    targets, its `tee` files), so that they do not make the run look changed. When the run directory and
+    `codebase/` differ from what the record saw at the end of the run only by those files, the record takes their
+    present state (`walk_after`, `skipped_signature`, `codebase_sha256`), lists them in `stream_outputs`
+    ([{"path", "bytes", "sha256"}]), and is written again with its new `record_sha256` (`rec` is updated in place).
+    A later change of one of them changes the run directory as any other file does. Returns {"absorbed": [paths]},
+    {"absorbed": []} when none is in the run directory, or {"not_absorbed": why}."""
+    root = Path(root).resolve()
+    rels = []
+    for p in paths:
+        try:
+            q = (root / p).resolve() if not Path(p).is_absolute() else Path(p).resolve()
+            rels.append(str(q.relative_to(root)))
+        except (ValueError, OSError):
+            continue
+    rels = sorted(set(rels))
+    if not rels:
+        return {"absorbed": []}
+    after = rec.get("walk_after") or {}
+    then = {k: tuple(v) for k, v in (after.get("files") or {}).items()}
+    now = _am.snapshot_tree(root)
+    changed = set(now.files) ^ set(then) | {k for k in now.files if now.files[k] != then.get(k)}
+    if not changed <= set(rels):
+        return {"not_absorbed": "other files changed as well: " + ", ".join(sorted(changed - set(rels))[:3])}
+    script = Path(script)
+    now_code = codebase_hashes(script.parent, script)
+    then_code = rec.get("codebase_sha256") or {}
+    code_changed = set(now_code) ^ set(then_code) | {k for k in now_code if now_code[k] != then_code.get(k)}
+    code_rels = {r[len("codebase/"):] for r in rels if r.startswith("codebase/")}
+    if not code_changed <= code_rels:
+        return {"not_absorbed": "a file under codebase/ changed as well: " + sorted(code_changed - code_rels)[0]}
+    outputs = []
+    for r in rels:
+        f = root / r
+        if f.is_file():
+            outputs.append({"path": r, "bytes": f.stat().st_size, "sha256": sha256_file(f)})
+    rec.pop("record_sha256", None)
+    rec.update(walk_after=walk_to_json(now), skipped_signature=tree_signature(root), codebase_sha256=now_code,
+               stream_outputs=list(rec.get("stream_outputs") or []) + outputs)
+    data = json.dumps(rec).encode("utf-8", "surrogateescape")
+    rec["record_sha256"] = hashlib.sha256(data).hexdigest()
+    try:
+        path = record_path(logs_dir, step_number)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        rec["record_sha256"] = None
+        return {"not_absorbed": f"the record could not be written ({e})"}
+    return {"absorbed": [o["path"] for o in outputs]}
 
 
 def succeeded(rec: Optional[dict]) -> bool:

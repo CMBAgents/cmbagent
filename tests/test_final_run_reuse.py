@@ -164,3 +164,54 @@ def test_the_prompt_gains_one_line_and_nothing_else(monkeypatch):
     # Without the habits section (the ablation) the prompt is that of before.
     off = PlanContext(main_task="t", engineer_mode="loop", engineer_loop_habits=False)
     assert "recomputes the whole result" not in P.loop_engineer_instructions(off, step, "", facts)
+
+
+# ── the command's own stream outputs (`final_run.absorb_stream_outputs`) ──
+
+
+def _executor_would_reuse(b, tmp_path):
+    rec = b.final_runs[-1]
+    on_disk, digest = _fr.load(b.logs_dir, 1)
+    current, why = _fr.still_current(on_disk, tmp_path, script=b.script, strict=True)
+    return current and digest == rec["record_sha256"], why
+
+
+@pytest.mark.parametrize("command,log", [
+    ("python codebase/step_1.py > run.log 2>&1", "run.log"),
+    ("python codebase/step_1.py 2>&1 | tee run.log", "run.log"),
+    ("python codebase/step_1.py 2>&1 | tee -a logs_run.txt | tail -3", "logs_run.txt"),
+])
+def test_what_the_commands_own_streams_write_is_part_of_the_run(tmp_path, command, log):
+    b = _setup(tmp_path)
+    out = b.shell(command)
+    assert (tmp_path / log).read_text().strip() == "value 7"
+    assert b.final_run_state()[0] == "ok"
+    ok, why = _executor_would_reuse(b, tmp_path)
+    assert ok, why
+    assert b.final_runs[-1]["stream_outputs"][0]["path"] == log
+    again = b.shell(command)                                   # unchanged: not run again
+    assert NOTE in again and len(b.final_runs) == 1
+    assert _executor_would_reuse(b, tmp_path)[0]
+
+
+def test_a_later_edit_of_that_log_is_a_change(tmp_path):
+    b = _setup(tmp_path)
+    b.shell("python codebase/step_1.py > run.log 2>&1")
+    time.sleep(1.1)
+    b.shell("echo appended by another command >> run.log")
+    assert b.final_run_state()[0] == "stale" and not _executor_would_reuse(b, tmp_path)[0]
+    out = b.shell("python codebase/step_1.py > run.log 2>&1")
+    assert NOTE not in out and len(b.final_runs) == 2
+
+
+def test_another_change_in_the_same_moment_keeps_the_run_stale(tmp_path):
+    from cmbagent_lg.self_debug import final_run as F
+
+    b = _setup(tmp_path)
+    rec = b.final_run(30, by="model")
+    time.sleep(1.1)
+    (tmp_path / "run.log").write_text("log")
+    (tmp_path / "data" / "other.txt").write_text("not the command's")
+    res = F.absorb_stream_outputs(rec, tmp_path, b.script, b.logs_dir, 1, ["run.log"])
+    assert "not_absorbed" in res and "data/other.txt" in res["not_absorbed"]
+    assert "stream_outputs" not in rec

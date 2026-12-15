@@ -633,6 +633,7 @@ class Toolbox:
             except OSError as e:
                 notes.append(f"The output could not be written to {path}: {e}")
         text = "" if stdout_away else shown
+        written = [p for op, p in form.get("redirect") or [] if p != "/dev/null"] + _fr.tee_targets(form.get("filter"))
         if form.get("filter") and text:
             try:
                 r = subprocess.run(["/bin/bash", "-c", form["filter"]], input=text, capture_output=True, text=True,
@@ -642,6 +643,15 @@ class Toolbox:
                 pass
         text = redact(text)
         text, _ = truncate(text, None, max_bytes=self.inline_bytes)
+        if written:
+            # What the command's own streams wrote is part of the run, not a change after it.
+            try:
+                kept = _fr.absorb_stream_outputs(rec, self.root, self.script, self.logs_dir, self.step_number, written)
+            except Exception as e:  # noqa: BLE001 - the run then reads as changed, as before
+                kept = {"not_absorbed": f"{type(e).__name__}: {e}"}
+            if kept.get("not_absorbed"):
+                print(f"[engineer_loop] step {self.step_number}: the files this run's command wrote are not part of "
+                      f"its record ({kept['not_absorbed']})", file=sys.stderr, flush=True)
         if form.get("after"):
             rc = str(rec["returncode"])
             after = re.sub(r"\$\{PIPESTATUS\[0\]\}|\$PIPESTATUS|\$\?", rc, form["after"])
