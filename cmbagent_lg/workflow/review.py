@@ -2217,6 +2217,30 @@ def _restore_outputs(work_dir, k: int) -> dict:
     return restore_outputs(work_dir, f"pre_review_{k}")
 
 
+def _findings_unapplied(state, ctx, n: int, k: int, findings: list, cleared: dict) -> dict:
+    """A review made alone at the workflow deadline found something: no fix step is started. The step's answer stays
+    (its last run was ok), the findings go on the reviewed step's outcome (`review_findings_unapplied`) and its round
+    record, and the run ends at `deadline_stop` with a stop for resources, reason "review findings, no time to fix",
+    whose estimate counts the fix step's budget."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    fix_s = round(_deadline.fix_step_budget_s(ctx, state["plan"]))
+    left = _deadline.remaining(ctx)
+    entry = {"round": k, "after_step": n, "findings": list(findings), "fix_estimate_s": fix_s,
+             "seconds_left": round(max(left, 0.0))}
+    _note_round(Path(state["work_dir"]) / "logs", k, {"not_applied": "review findings, no time to fix",
+                                                      "fix_estimate_s": fix_s})
+    outcomes = [dict(o) if isinstance(o, dict) else o for o in (state.get("step_outcomes") or [])]
+    out: dict = {**cleared, "review_rounds_done": int(getattr(ctx, "review_rounds", 2)),
+                 "deadline_review_unapplied": entry}
+    if outcomes and isinstance(outcomes[-1], dict):
+        outcomes[-1]["review_findings_unapplied"] = list(outcomes[-1].get("review_findings_unapplied") or []) + [entry]
+        out["step_outcomes"] = outcomes
+    print(f"[independent_review] round {k} after step {n}: {len(findings)} finding(s) and no time to fix them before "
+          f"the workflow deadline (a fix step needs about {fix_s} s); the run stops", file=sys.stderr, flush=True)
+    return out
+
+
 def _deadline_skip(state, ctx, n: int, k: int) -> Optional[dict]:
     """With a workflow deadline, round K is made only when the time left covers the review call, a minimal fix step
     and a run of the reviewed step's script (`deadline.review_fits`); otherwise its record says "review skipped:
@@ -2487,10 +2511,20 @@ def _review_round(state, ctx):
     if n is None:
         return {}
     k = rounds_done(state) + 1
+    review_only = False
     if getattr(ctx, "workflow_deadline", None) is not None:
-        skipped = _deadline_skip(state, ctx, n, k)
-        if skipped is not None:
-            return skipped
+        # The workflow deadline (`deadline.review_mode`): a full round, the review alone (no time for a fix step),
+        # or no round.
+        from cmbagent_lg.workflow import deadline as _deadline
+
+        step_n = state["plan"].sub_tasks[n - 1] if 1 <= n <= len(state["plan"].sub_tasks) else None
+        mode = _deadline.review_mode(ctx, state.get("work_dir"), n, step_n)[0]
+        if mode == "skip":
+            return _deadline_skip(state, ctx, n, k)
+        review_only = mode == "review_only"
+        if review_only:
+            print(f"[independent_review] round {k} after step {n}: the review alone (no time for a fix step before "
+                  "the workflow deadline)", file=sys.stderr, flush=True)
     samples = max(1, int(getattr(ctx, "review_samples", 1)))
     logs = Path(state["work_dir"]) / "logs"
     previous = None
@@ -2549,6 +2583,8 @@ def _review_round(state, ctx):
         # not see everything is recorded as that.
         return {**cleared, "review_rounds_done": int(getattr(ctx, "review_rounds", 2)),
                 **_record_partial(state, cleared, partial, ctx)}
+    if review_only:
+        return _findings_unapplied(state, ctx, n, k, findings, cleared)
     backup = _backup_outputs(state["work_dir"], k)
     if "skipped" in backup:
         # Without a backup a failed fix could not be undone: the findings are recorded, not applied.

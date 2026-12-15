@@ -157,11 +157,29 @@ def step_context(ctx, steps_after: int, step=None, work_dir=None, n: Optional[in
     return dataclasses.replace(ctx, workflow_deadline=min(float(ctx.workflow_deadline), d))
 
 
+def review_call_s(ctx) -> float:
+    """Seconds one review call may take (`review_call_timeout_s`, else `DEFAULT_REVIEW_CALL_S`)."""
+    return float(getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S)
+
+
+def review_mode(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
+    """("full" | "review_only" | "skip", seconds left, seconds a full round needs). "full": the review call, a fix
+    step and a run of the script fit (`review_need`); "review_only": only the review call fits, so a round with
+    findings cannot fix them; "skip": not even the call fits. Always "full" without a deadline."""
+    if not on(ctx):
+        return "full", math.inf, 0.0
+    left, need = review_need(ctx, work_dir, n, step)
+    if left >= need:
+        return "full", left, need
+    if left >= review_call_s(ctx):
+        return "review_only", left, need
+    return "skip", left, need
+
+
 def review_need(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
     """(seconds left, seconds a review round needs): the review call (`review_call_timeout_s`), a minimal fix step
     (`deadline_min_attempt_s`) and an executor run of the reviewed step's script (`final_run_reserve`)."""
-    call = getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S
-    return remaining(ctx), float(call) + min_attempt(ctx) + final_run_reserve(ctx, step, work_dir, n)
+    return remaining(ctx), review_call_s(ctx) + min_attempt(ctx) + final_run_reserve(ctx, step, work_dir, n)
 
 
 def review_fits(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
@@ -218,6 +236,13 @@ def step_budget_s(ctx, plan, step) -> float:
     return float(getattr(sctx, "max_n_attempts", 3)) * float(effective_code_execution_timeout(sctx, step))
 
 
+def fix_step_budget_s(ctx, plan) -> float:
+    """The wall time a step that fixes a review's findings may use by its own (capped) budgets."""
+    from cmbagent_lg.planning.schemas import Step
+
+    return step_budget_s(ctx, plan, Step(sub_task="fix", sub_task_agent="engineer", bullet_points=[], kind="review"))
+
+
 def stop_record(ctx, state: dict, why: str, started_at: Optional[float]) -> dict:
     """The record of a stop at the workflow deadline: the steps completed, the step cut short (kept or rolled back),
     what was skipped, the reviews done, and the estimate of the time the analysis would have needed (the unspent
@@ -251,11 +276,17 @@ def stop_record(ctx, state: dict, why: str, started_at: Optional[float]) -> dict
             + float(REVIEW_STEP_CAP["engineer_loop_max_wall_s"])
         estimate += (rounds - done_rounds) * per
         parts.append({"review_rounds": rounds - done_rounds, "per_round_s": round(per)})
+    unapplied = state.get("deadline_review_unapplied") or None
+    if unapplied:
+        # The review found something and no fix step could run: its budget is part of what was needed.
+        fix = float(unapplied.get("fix_estimate_s") or fix_step_budget_s(ctx, plan))
+        estimate += fix
+        parts.insert(0, {"review_fix_step": unapplied.get("round"), "budget_s": round(fix)})
     window = float(ctx.workflow_deadline) - float(started_at) if started_at else None
     step_at = int(cut.get("step_number")) if cut is not None else n_done + 1
     needs = {"step": step_at, "limit": "workflow_deadline", "current": round(window) if window else None,
              "suggested": round(window + estimate) if window else round(estimate), "unit": "s",
-             "reason": "workflow deadline",
+             "reason": "review findings, no time to fix" if unapplied else "workflow deadline",
              "evidence": (f"stopped at the workflow deadline ({why}); {len(done)} of {len(tasks)} step(s) completed; "
                           f"the step and review budgets left unspent come to about {estimate:.0f} s")}
     return {"status": "deadline", "deadline": float(ctx.workflow_deadline), "stopped_at": round(now(), 1),

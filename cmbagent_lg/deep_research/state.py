@@ -52,6 +52,9 @@ class DeepResearchState(TypedDict, total=False):
     workflow_started_at: float
     deadline_events: List[dict]
     deadline_stop: dict
+    # Set by a review made alone at the deadline that found something it had no time to fix
+    # ({"round", "after_step", "findings", "fix_estimate_s", "seconds_left"}): the run goes to `deadline_stop`.
+    deadline_review_unapplied: dict
 
     # The independent review (`workflow/review.py`): reviews done, whether the last one inserted a step, whether
     # a round ended without a verdict from any model (the work then went on unreviewed), and whether the review

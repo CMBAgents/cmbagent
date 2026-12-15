@@ -192,20 +192,81 @@ def test_the_executors_timeout_is_the_time_left(clock, tmp_path):
 # ── review rounds ────────────────────────────────────────────────────────
 
 
-def test_a_review_round_that_cannot_finish_is_skipped_and_recorded(clock, tmp_path):
-    from test_workflow import ENG, _run_dir, _state
+def test_a_review_round_without_time_for_the_call_is_skipped_and_recorded(clock, tmp_path, monkeypatch):
+    from test_workflow import ENG, _models, _run_dir, _state
 
+    _models(monkeypatch)                                         # any model call fails the test
     wd = _run_dir(tmp_path)
-    c = ctx(left=1000, final_review=True)
+    c = ctx(left=500, final_review=True)
     out = review.independent_review(_state(wd, [ENG]), types.SimpleNamespace(context=c))
     assert out["review_rounds_done"] == 2 and out["deadline_events"][0]["what"] == "review round"
     rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
     assert rec["verdict"] == "skipped" and rec["skipped"] == "review skipped: workflow deadline"
     # The skip is on the reviewed step's outcome and in both run records, next to review_unavailable_steps.
-    want = [{"round": 1, "after_step": 1, "reason": "workflow deadline", "seconds_left": 1000, "seconds_needed": 1830}]
+    want = [{"round": 1, "after_step": 1, "reason": "workflow deadline", "seconds_left": 500, "seconds_needed": 1830}]
     assert out["step_outcomes"][-1]["review_skipped"] == want
     for name in ("analysis_status.json", "deep_research_run.json"):
         assert json.loads((wd / "logs" / name).read_text())["review_skipped"] == want, name
+
+
+def _review(monkeypatch, tmp_path, left, reply):
+    from test_workflow import ENG, _Scripted, _models, _reply, _run_dir, _state
+
+    rev = _Scripted(_reply(reply))
+    _models(monkeypatch, rev=rev)
+    wd = _run_dir(tmp_path)
+    c = ctx(left=left, final_review=True, review_model="rev", review_fallback_model="rev")
+    state = {**_state(wd, [ENG]), "step_summaries": ["s1"]}
+    out = review.independent_review(state, types.SimpleNamespace(context=c))
+    return out, wd, c, {**state, **out}, rev
+
+
+def test_a_round_with_time_for_a_fix_inserts_the_fix_step_as_before(clock, tmp_path, monkeypatch):
+    from test_workflow import FINDING
+
+    out, wd, c, state, rev = _review(monkeypatch, tmp_path, 5000, FINDING)
+    assert out["review_inserted"] is True and out["plan"].sub_tasks[-1].kind == "review"
+    assert "deadline_review_unapplied" not in out and (wd / "logs" / "pre_review_1").is_dir()
+
+
+def test_a_review_alone_whose_verdict_is_ok_completes_as_usual(clock, tmp_path, monkeypatch):
+    from test_workflow import NO_FINDING
+
+    out, wd, c, state, rev = _review(monkeypatch, tmp_path, 1000, NO_FINDING)     # the call fits, a fix does not
+    assert rev.replies == [] and "deadline_review_unapplied" not in out and not out.get("review_inserted")
+    assert dr.route_after_review({**state, "step_index": 2}, types.SimpleNamespace(context=c)) == "__end__"
+
+
+def test_review_findings_without_time_to_fix_stop_the_run_with_the_findings(clock, tmp_path, monkeypatch):
+    from test_workflow import FINDING
+
+    out, wd, c, state, rev = _review(monkeypatch, tmp_path, 1000, FINDING)
+    assert rev.replies == []                                     # the review was made
+    assert not out.get("review_inserted") and not (wd / "logs" / "pre_review_1").exists()
+    entry = out["deadline_review_unapplied"]
+    assert entry["round"] == 1 and entry["after_step"] == 1 and entry["findings"][0]["title"] == "exponent sign"
+    assert entry["fix_estimate_s"] == 3 * 1800 + 1800 and entry["seconds_left"] == 1000
+    rt = types.SimpleNamespace(context=c)
+    assert dr.route_after_review(state, rt) == "deadline_stop"
+    stop = dr.deadline_stop(state, rt)["deadline_stop"]
+    status = json.loads((wd / "logs" / "analysis_status.json").read_text())
+    assert status["status"] == "needs_resources" and status["deadline"] is True
+    nr = status["needs_resources"]
+    assert nr["limit"] == "workflow_deadline" and nr["reason"] == "review findings, no time to fix"
+    assert status["review_findings_unapplied"] == [entry] and status["last_completed_step"] == 1
+    assert stop["estimate_parts"][0] == {"review_fix_step": 1, "budget_s": 7200}
+    assert stop["skipped"][-1]["what"] == "review fix step"
+    assert (wd / "q.json").read_text() == '{"q": 4}'              # the step's answer stays
+    assert json.loads((wd / "logs" / "review_round_1.json").read_text())["not_applied"] == \
+        "review findings, no time to fix"
+
+
+def test_review_mode_branches(clock):
+    assert D.review_mode(ctx(left=1830))[0] == "full"
+    assert D.review_mode(ctx(left=1829))[0] == "review_only"
+    assert D.review_mode(ctx(left=600))[0] == "review_only"
+    assert D.review_mode(ctx(left=599))[0] == "skip"
+    assert D.review_mode(PlanContext(main_task="t"))[0] == "full"
 
 
 # ── restore of a backup ──────────────────────────────────────────────────

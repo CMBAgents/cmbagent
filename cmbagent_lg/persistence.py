@@ -106,6 +106,12 @@ previously had no such signal: a halted run's step-summary dump was written as
                         [{"round", "after_step", "reason", "seconds_left", "seconds_needed"}]
                                          rounds the deadline left no time for, reason "workflow
                                          deadline". Additive — never changes `status`,
+      "review_findings_unapplied": present ONLY when it is not empty (workflow deadline): the
+                        [{"round", "after_step", "findings", "fix_estimate_s", "seconds_left"}]
+                                         findings of a review made alone (only the call fitted
+                                         before the deadline); no fix step ran, the step's answer
+                                         stayed, and the status is "needs_resources" with reason
+                                         "review findings, no time to fix",
       "deadline_clipped": present ONLY when it is not empty (workflow deadline): the budgets
                         [{"step", "attempt", "what", "clipped_budget_s", "own_budget_s"}]
                                          the deadline shortened ("loop wall budget" of an attempt,
@@ -346,14 +352,18 @@ def analysis_status(plan: Plan, step_outcomes: list, data_pack: Optional[dict] =
 def deadline_lists(outcomes: list) -> dict:
     """What the workflow deadline cut back in a run, from the step outcomes, each list present only when not empty:
     `review_skipped` ([{"round", "after_step", "reason": "workflow deadline", "seconds_left", "seconds_needed"}], the
-    review rounds the deadline left no time for) and `deadline_clipped` ([{"step", "attempt", "what" ("loop wall
+    review rounds the deadline left no time for), `review_findings_unapplied` ([{"round", "after_step", "findings",
+    "fix_estimate_s", "seconds_left"}], the findings of a review made alone at the deadline, with the estimate of the
+    fix step they would have needed) and `deadline_clipped` ([{"step", "attempt", "what" ("loop wall
     budget" or "executor timeout"), "clipped_budget_s", "own_budget_s"}], the budgets it shortened)."""
-    skipped, clipped = [], []
+    skipped, clipped, unapplied = [], [], []
     for o in outcomes or []:
         if isinstance(o, dict):
             skipped += [dict(x) for x in o.get("review_skipped") or []]
             clipped += [dict(x) for x in o.get("deadline_clipped") or []]
-    return {**({"review_skipped": skipped} if skipped else {}), **({"deadline_clipped": clipped} if clipped else {})}
+            unapplied += [dict(x) for x in o.get("review_findings_unapplied") or []]
+    return {**({"review_skipped": skipped} if skipped else {}), **({"deadline_clipped": clipped} if clipped else {}),
+            **({"review_findings_unapplied": unapplied} if unapplied else {})}
 
 
 def _deadline_fields(outcomes: list, deadline: Optional[dict], workflow_deadline: Optional[float]) -> dict:

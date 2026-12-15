@@ -1676,6 +1676,8 @@ def _deadline_gate(state, runtime, target: str) -> str:
     outcomes = state.get("step_outcomes") or []
     if outcomes and isinstance(outcomes[-1], dict) and outcomes[-1].get("deadline_cut"):
         return "deadline_stop"
+    if state.get("deadline_review_unapplied"):
+        return "deadline_stop"                  # a review's findings with no time to fix them
     if target == END:
         return target
     from cmbagent_lg.workflow import deadline as _deadline
@@ -1704,7 +1706,14 @@ def deadline_stop(state: DeepResearchState, runtime: Runtime[PlanContext]) -> De
         if isinstance(o, dict):
             events += [e for e in o.get("deadline_skipped") or [] if e not in events]
     last = outcomes[-1] if outcomes and isinstance(outcomes[-1], dict) else None
-    if last is not None and last.get("deadline_cut"):
+    unapplied = state.get("deadline_review_unapplied")
+    if unapplied:
+        why = (f"review findings, no time to fix: review round {unapplied.get('round')} after step "
+               f"{unapplied.get('after_step')} found {len(unapplied.get('findings') or [])} and "
+               f"{unapplied.get('seconds_left')} s were left, less than a fix step needs")
+        events.append({"what": "review fix step", "round": unapplied.get("round"),
+                       "after_step": unapplied.get("after_step"), "why": why})
+    elif last is not None and last.get("deadline_cut"):
         why = str(last["deadline_cut"].get("why") or "workflow deadline")
     else:
         n_next = state.get("step_index", 1)
