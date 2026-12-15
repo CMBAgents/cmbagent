@@ -2518,7 +2518,7 @@ def _review_round(state, ctx):
         from cmbagent_lg.workflow import deadline as _deadline
 
         step_n = state["plan"].sub_tasks[n - 1] if 1 <= n <= len(state["plan"].sub_tasks) else None
-        mode = _deadline.review_mode(ctx, state.get("work_dir"), n, step_n)[0]
+        mode, _, _, fitting = _deadline.review_mode(ctx, state.get("work_dir"), n, step_n)
         if mode == "skip":
             return _deadline_skip(state, ctx, n, k)
         review_only = mode == "review_only"
@@ -2526,6 +2526,14 @@ def _review_round(state, ctx):
             print(f"[independent_review] round {k} after step {n}: the review alone (no time for a fix step before "
                   "the workflow deadline)", file=sys.stderr, flush=True)
     samples = max(1, int(getattr(ctx, "review_samples", 1)))
+    sample_note: dict = {}
+    if getattr(ctx, "workflow_deadline", None) is not None and fitting < samples:
+        # The samples are made one after another: only as many as fit before the deadline are made.
+        sample_note = {"samples_configured": samples, "samples_made": fitting,
+                       "samples_cut": "workflow deadline"}
+        print(f"[independent_review] round {k} after step {n}: {fitting} of {samples} review sample(s), as many as "
+              "fit before the workflow deadline", file=sys.stderr, flush=True)
+        samples = fitting
     logs = Path(state["work_dir"]) / "logs"
     previous = None
     if k > 1:
@@ -2567,7 +2575,8 @@ def _review_round(state, ctx):
              "reviews_failed": len(records) - len(answered), "review_unavailable": verdict == NO_VERDICT,
              **partial,
              "reviews": records, "findings_sent": findings, "delivered": delivered,
-             "follows_fix": previous is not None, **({"earlier_no_verdict": earlier} if earlier else {})},
+             "follows_fix": previous is not None, **({"earlier_no_verdict": earlier} if earlier else {}),
+             **sample_note},
             indent=1, default=str))
     except OSError:
         pass

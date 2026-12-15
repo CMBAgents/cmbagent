@@ -162,28 +162,48 @@ def review_call_s(ctx) -> float:
     return float(getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S)
 
 
+def review_samples(ctx) -> int:
+    """The independent reviews one round makes (`review_samples`, at least 1). They are made one after another
+    (`review._review_round`), so a round's calls take up to this many times `review_call_s`."""
+    return max(1, int(getattr(ctx, "review_samples", 1) or 1))
+
+
 def review_mode(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
-    """("full" | "review_only" | "skip", seconds left, seconds a full round needs). "full": the review call, a fix
-    step and a run of the script fit (`review_need`); "review_only": only the review call fits, so a round with
-    findings cannot fix them; "skip": not even the call fits. Always "full" without a deadline."""
+    """("full" | "review_only" | "skip", seconds left, seconds a full round needs, samples to make). The samples are
+    made one after another, so each costs a review call:
+    - "full": a fix step and a run of the script fit after at least one sample; the samples made are as many as fit
+      with them (all of `review_samples` when the whole round fits, `review_need`);
+    - "review_only": no fix step fits, but at least one sample does: as many samples as fit are made, and a round
+      with findings cannot fix them;
+    - "skip": not even one sample fits.
+    Fewer samples than `review_samples` are recorded by the round. Always "full" with every sample without a
+    deadline."""
+    samples = review_samples(ctx)
     if not on(ctx):
-        return "full", math.inf, 0.0
+        return "full", math.inf, 0.0, samples
     left, need = review_need(ctx, work_dir, n, step)
-    if left >= need:
-        return "full", left, need
-    if left >= review_call_s(ctx):
-        return "review_only", left, need
-    return "skip", left, need
+    call = review_call_s(ctx)
+    fix = need - samples * call                     # a minimal fix step and a run of the script
+    with_fix = int(math.floor((left - fix) / call)) if left >= fix else 0
+    if with_fix >= 1:
+        return "full", left, need, min(samples, with_fix)
+    alone = int(math.floor(left / call))
+    if alone >= 1:
+        return "review_only", left, need, min(samples, alone)
+    return "skip", left, need, 0
 
 
 def review_need(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
-    """(seconds left, seconds a review round needs): the review call (`review_call_timeout_s`), a minimal fix step
-    (`deadline_min_attempt_s`) and an executor run of the reviewed step's script (`final_run_reserve`)."""
-    return remaining(ctx), review_call_s(ctx) + min_attempt(ctx) + final_run_reserve(ctx, step, work_dir, n)
+    """(seconds left, seconds a whole review round needs): its calls, one per sample (`review_samples` times
+    `review_call_timeout_s`), a minimal fix step (`deadline_min_attempt_s`) and an executor run of the reviewed
+    step's script (`final_run_reserve`)."""
+    return remaining(ctx), (review_samples(ctx) * review_call_s(ctx) + min_attempt(ctx)
+                            + final_run_reserve(ctx, step, work_dir, n))
 
 
 def review_fits(ctx, work_dir=None, n: Optional[int] = None, step=None) -> tuple:
-    """(True, "") when `remaining` covers a review round (`review_need`); else (False, why)."""
+    """(True, "") when `remaining` covers a whole review round, every sample included (`review_need`); else (False,
+    why)."""
     if not on(ctx):
         return True, ""
     left, need = review_need(ctx, work_dir, n, step)
@@ -272,8 +292,7 @@ def stop_record(ctx, state: dict, why: str, started_at: Optional[float]) -> dict
     if review_on(ctx) and done_rounds < rounds and any(s.sub_task_agent == "engineer" for s in tasks):
         from cmbagent_lg.workflow.budgets import REVIEW_STEP_CAP
 
-        per = float(getattr(ctx, "review_call_timeout_s", None) or DEFAULT_REVIEW_CALL_S) \
-            + float(REVIEW_STEP_CAP["engineer_loop_max_wall_s"])
+        per = review_samples(ctx) * review_call_s(ctx) + float(REVIEW_STEP_CAP["engineer_loop_max_wall_s"])
         estimate += (rounds - done_rounds) * per
         parts.append({"review_rounds": rounds - done_rounds, "per_round_s": round(per)})
     unapplied = state.get("deadline_review_unapplied") or None

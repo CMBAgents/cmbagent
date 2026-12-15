@@ -586,3 +586,44 @@ def test_without_a_deadline_there_are_no_skip_or_clip_lists():
     assert persistence.deadline_lists([{"step_number": 1, "fulfilled": True}]) == {}
     s = persistence.analysis_status(Plan(sub_tasks=[_step()]), [{"step_number": 1, "fulfilled": True}])
     assert "review_skipped" not in s and "deadline_clipped" not in s
+
+
+def test_two_review_samples_are_budgeted_one_after_another(clock):
+    two = dict(review_samples=2)
+    # A whole round with 2 samples: 2 x 600 s of calls + a 900 s fix step + a 330 s run.
+    assert D.review_need(ctx(left=10, **two))[1] == 2430
+    assert D.review_mode(ctx(left=2430, **two)) == ("full", 2430, 2430, 2)
+    # One sample and the fix step fit: the fix step is kept, one sample is made.
+    assert D.review_mode(ctx(left=2429, **two))[0::3] == ("full", 1)
+    assert D.review_mode(ctx(left=1830, **two))[0::3] == ("full", 1)
+    # No fix step fits: as many samples as fit, alone.
+    assert D.review_mode(ctx(left=1829, **two))[0::3] == ("review_only", 2)
+    assert D.review_mode(ctx(left=1199, **two))[0::3] == ("review_only", 1)
+    assert D.review_mode(ctx(left=599, **two))[0::3] == ("skip", 0)
+    assert D.review_mode(PlanContext(main_task="t", review_samples=2))[3] == 2
+
+
+def test_a_round_makes_only_the_samples_that_fit_and_says_so(clock, tmp_path, monkeypatch):
+    from test_workflow import ENG, NO_FINDING, _Scripted, _models, _reply, _run_dir, _state
+
+    rev = _Scripted(_reply(NO_FINDING), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    wd = _run_dir(tmp_path)
+    c = ctx(left=1000, final_review=True, review_model="rev", review_fallback_model="rev", review_samples=2)
+    review.independent_review({**_state(wd, [ENG]), "step_summaries": ["s"]}, types.SimpleNamespace(context=c))
+    assert len(rev.replies) == 1                                  # one call made, the second not started
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rec["samples_configured"] == 2 and rec["samples_made"] == 1 and rec["samples_cut"] == "workflow deadline"
+    assert len(rec["reviews"]) == 1 and rec["verdict"] == "ok"
+
+
+def test_without_a_deadline_every_sample_is_made_and_nothing_is_noted(tmp_path, monkeypatch):
+    from test_workflow import ENG, NO_FINDING, _Scripted, _models, _reply, _run_dir, _state
+
+    rev = _Scripted(_reply(NO_FINDING), _reply(NO_FINDING))
+    _models(monkeypatch, rev=rev)
+    wd = _run_dir(tmp_path)
+    c = ctx(final_review=True, review_model="rev", review_fallback_model="rev", review_samples=2)
+    review.independent_review({**_state(wd, [ENG]), "step_summaries": ["s"]}, types.SimpleNamespace(context=c))
+    rec = json.loads((wd / "logs" / "review_round_1.json").read_text())
+    assert rev.replies == [] and len(rec["reviews"]) == 2 and "samples_made" not in rec
