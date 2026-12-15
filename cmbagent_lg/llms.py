@@ -455,6 +455,24 @@ def _role_thinking(e: dict, role: str | None):
     return fields.get(_THINKING_FALLBACK.get(role))
 
 
+# A reply with status 200 whose body is not JSON (a gateway returned 22 bytes and no usage, and the loop's call
+# raised JSONDecodeError, which ended its attempt) is sent once more after this pause; a second such reply raises.
+NON_JSON_RETRY_PAUSE_S = 5.0
+
+
+def body_not_json(err: BaseException) -> bool:
+    """`err` is the SDK failing to decode a response body as JSON (a 200 whose body is not JSON), not a JSON error of
+    the engine's own code: a JSONDecodeError raised inside the openai package."""
+    if not isinstance(err, json.JSONDecodeError):
+        return False
+    tb = err.__traceback__
+    while tb is not None:
+        if f"{os.sep}openai{os.sep}" in tb.tb_frame.f_code.co_filename:
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _compat_model(name: str, e: dict, temperature, role: str | None = None):
     from langchain_openai import ChatOpenAI
     from langchain_core.runnables import RunnableLambda
@@ -471,6 +489,20 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
         brief reasoning; a second failure raises, except that the schema's own check only logs on the retry. Without
         this, one overlong evaluator or formatter answer ended the whole run: DeepSeek and Qwen
         step evaluators overflowed 32k and 48k tokens and ended 9 of 12 overnight benchmark runs (22-23 Nov 2026)."""
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            """One request; a reply whose body is not JSON (`body_not_json`) is sent once more after
+            `NON_JSON_RETRY_PAUSE_S`, and logged. Every call of this client goes through here: the loop's (tools
+            bound), the plain and structured calls, the review's attempts."""
+            try:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            except json.JSONDecodeError as err:
+                if not body_not_json(err):
+                    raise
+                print("[llms] %s replied with a body that is not JSON (%s); sending the request once more in %g s"
+                      % (self.model_name, str(err)[:120], NON_JSON_RETRY_PAUSE_S), file=sys.stderr, flush=True)
+                time.sleep(NON_JSON_RETRY_PAUSE_S)
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
         def invoke(self, input, config=None, **kwargs):
             """A plain answer with no text (a thinking model spent its whole budget reasoning: finish_reason
