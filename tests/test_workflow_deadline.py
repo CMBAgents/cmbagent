@@ -544,6 +544,8 @@ def _caller_contract():
     mod_spec = importlib.util.spec_from_file_location("_caller_results_contract", files[0])
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
+    if not hasattr(mod, "needs_resources"):
+        pytest.skip(f"the denario package at {files[0].parent} predates the stop for resources (no needs_resources)")
     return mod
 
 
@@ -629,7 +631,7 @@ def test_without_a_deadline_every_sample_is_made_and_nothing_is_noted(tmp_path, 
     assert rev.replies == [] and len(rec["reviews"]) == 2 and "samples_made" not in rec
 
 
-# ── a cut step goes back to its latest clean run (`deadline.snapshot_clean_run`) ──
+# ── a cut step goes back to its latest clean run (`deadline.keep_clean_run`) ──
 
 
 def _ran(wd, n, rc):
@@ -652,7 +654,7 @@ def test_a_cut_after_an_earlier_clean_attempt_restores_that_attempts_outputs(tmp
     backup_outputs(tmp_path, "pre_step_1")                            # before the step: no answer
     (tmp_path / "answer.json").write_text('{"q": 1}')
     (tmp_path / "data" / "report.md").write_text("report of attempt 1")
-    assert D.snapshot_clean_run(tmp_path, 1, 1)["name"] == "post_run_1_1"
+    assert D.keep_clean_run(tmp_path, 1, 1)["name"] == "post_run_1_1"
     # Attempt 2 edits, its run is killed, and it leaves a half-written answer.
     (tmp_path / "answer.json").write_text('{"q": "half')
     (tmp_path / "data" / "partial.tmp").write_text("x")
@@ -679,7 +681,7 @@ def test_a_cut_without_a_clean_run_rolls_back_to_before_the_step(tmp_path, clock
 
 def test_a_cut_whose_current_run_is_clean_keeps_its_outputs(tmp_path, clock):
     (tmp_path / "answer.json").write_text("attempt 1")
-    D.snapshot_clean_run(tmp_path, 1, 1)
+    D.keep_clean_run(tmp_path, 1, 1)
     (tmp_path / "answer.json").write_text("attempt 2, clean")
     _ran(tmp_path, 1, 0)
     cut = _cut(tmp_path, _step("s1"), 1)["deadline_cut"]
@@ -694,12 +696,12 @@ def test_a_cut_review_fix_step_goes_back_to_its_own_clean_run_else_to_the_review
     (tmp_path / "answer.json").write_text("before the review")
     backup_outputs(tmp_path, "pre_review_1")
     (tmp_path / "answer.json").write_text("fixed once")
-    D.snapshot_clean_run(tmp_path, 2, 1)
+    D.keep_clean_run(tmp_path, 2, 1)
     (tmp_path / "answer.json").write_text("half fixed again")
     _ran(tmp_path, 2, 1)
     cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]
     assert cut["restored_from"] == "post_run_2_1" and (tmp_path / "answer.json").read_text() == "fixed once"
-    D.forget_snapshots(tmp_path, 2)
+    D.forget_clean_runs(tmp_path, 2)
     (tmp_path / "answer.json").write_text("half fixed again")
     cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]
     assert cut["rolled_back_to"] == "pre_review_1" and (tmp_path / "answer.json").read_text() == "before the review"
@@ -707,14 +709,14 @@ def test_a_cut_review_fix_step_goes_back_to_its_own_clean_run_else_to_the_review
 
 def test_only_the_latest_snapshot_of_a_step_is_kept(tmp_path):
     (tmp_path / "answer.json").write_text("1")
-    D.snapshot_clean_run(tmp_path, 1, 1)
+    D.keep_clean_run(tmp_path, 1, 1)
     time.sleep(0.01)
-    D.snapshot_clean_run(tmp_path, 1, 2)
-    D.snapshot_clean_run(tmp_path, 2, 1)
-    assert D.snapshots(tmp_path, 1) == ["post_run_1_2"] and D.snapshots(tmp_path, 2) == ["post_run_2_1"]
+    D.keep_clean_run(tmp_path, 1, 2)
+    D.keep_clean_run(tmp_path, 2, 1)
+    assert D.clean_runs(tmp_path, 1) == ["post_run_1_2"] and D.clean_runs(tmp_path, 2) == ["post_run_2_1"]
 
 
-def test_the_loop_and_the_executor_snapshot_clean_runs_only_with_a_deadline(tmp_path, clock):
+def test_the_loop_and_the_executor_copy_clean_runs_only_with_a_deadline(tmp_path, clock):
     from cmbagent_lg.self_debug import loop_engineer as L
 
     (tmp_path / "codebase").mkdir()
@@ -723,15 +725,15 @@ def test_the_loop_and_the_executor_snapshot_clean_runs_only_with_a_deadline(tmp_
     b = L.Toolbox(tmp_path, tmp_path / "logs" / "out", "codebase/step_1.py", shell_timeout=30, shell_timeout_max=60,
                   attempt=3)
     b.shell("python codebase/step_1.py")
-    assert D.snapshots(tmp_path, 1) == []                        # no deadline: no snapshot
-    b.snapshot_clean_runs = True
+    assert D.clean_runs(tmp_path, 1) == []                        # no deadline: no snapshot
+    b.copy_clean_runs = True
     b.shell("FORCE_RUN=1 python codebase/step_1.py")
-    assert D.snapshots(tmp_path, 1) == ["post_run_1_3"]
-    D.forget_snapshots(tmp_path, 1)
+    assert D.clean_runs(tmp_path, 1) == ["post_run_1_3"]
+    D.forget_clean_runs(tmp_path, 1)
     code = (tmp_path / "codebase" / "step_1.py").read_text()
     st = {"step": _step(), "step_number": 1, "work_dir": str(tmp_path), "attempts": 2,
           "current_code": EngineerResponse(python_code=code, code_explanation="x")}
     sd.executor(st, types.SimpleNamespace(context=ctx(engineer_mode="one_shot")))
-    assert D.snapshots(tmp_path, 1) == []
+    assert D.clean_runs(tmp_path, 1) == []
     sd.executor(st, types.SimpleNamespace(context=ctx(left=50000, engineer_mode="one_shot")))
-    assert D.snapshots(tmp_path, 1) == ["post_run_1_2"]
+    assert D.clean_runs(tmp_path, 1) == ["post_run_1_2"]

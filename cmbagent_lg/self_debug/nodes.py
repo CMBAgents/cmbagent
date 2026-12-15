@@ -1157,13 +1157,13 @@ def executor(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
             out["input_dir_empty"] = fact
     if (getattr(ctx, "workflow_deadline", None) is not None and codebase is not None and returncode == 0
             and not timed_out):
-        # A clean run: the outputs a cut at the deadline would put back (`deadline.snapshot_clean_run`).
-        from cmbagent_lg.workflow.deadline import snapshot_clean_run
+        # A clean run: the outputs a cut at the deadline would put back (`deadline.keep_clean_run`).
+        from cmbagent_lg.workflow.deadline import keep_clean_run
 
         try:
-            snapshot_clean_run(codebase.parent, n, state.get("attempts", 0) or 0)
+            keep_clean_run(codebase.parent, n, state.get("attempts", 0) or 0)
         except Exception as e:  # noqa: BLE001
-            print(f"[executor] step {n}: no snapshot of the clean run ({e})", file=sys.stderr, flush=True)
+            print(f"[executor] step {n}: no copy of the clean run's outputs ({e})", file=sys.stderr, flush=True)
     if exec_clip is not None:
         # The workflow deadline shortened this run's timeout (`workflow/deadline.py`).
         out["deadline_clipped"] = list(state.get("deadline_clipped") or []) + [exec_clip]

@@ -489,7 +489,7 @@ def run_step(
         if not state.get("workflow_started_at"):
             deadline_out["workflow_started_at"] = started
         if state.get("work_dir"):
-            _deadline.forget_snapshots(state["work_dir"], n)      # a clean run of an earlier step under this number
+            _deadline.forget_clean_runs(state["work_dir"], n)      # a clean run of an earlier step under this number
         if state.get("work_dir") and not _is_review_step(step):
             from cmbagent_lg.workflow.review import backup_outputs
 
@@ -809,8 +809,8 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=N
 def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, started: float) -> None:
     """With a workflow deadline: the step's wall time, what the deadline skipped in it, and, for a step the deadline
     cut short (`deadline_reached`, not fulfilled), what its outputs are: they stay when the last run of its script
-    exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the snapshot
-    taken after it (`post_run_N_A`, `deadline.snapshot_clean_run`), when it had one; else to the backup taken before
+    exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the copy
+    taken after it (`post_run_N_A`, `deadline.keep_clean_run`), when it had one; else to the backup taken before
     the step (`pre_step_N`, or `pre_review_K` for a review's fix step). The step stays unfulfilled either way."""
     from cmbagent_lg.workflow import deadline as _deadline
 
@@ -823,7 +823,7 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         return
     wd = state.get("work_dir")
     cut: dict = {"why": sub_state["deadline_reached"]}
-    clean = _deadline.snapshots(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
+    clean = _deadline.clean_runs(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
     if step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
         cut.update(kept=True, note="its last run of its script exited 0: its outputs stay (not judged)")
     elif clean:
