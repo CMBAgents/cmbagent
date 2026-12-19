@@ -78,6 +78,13 @@ instructions: |
       format/name as required if a LATER step's code must read that precise
       path, or the task explicitly says the format is essential. Never let a
       run get stuck retrying purely over a file extension or filename.
+    - Where the code indexes an array by a quantity other than position (its
+      first entry stands for a value other than 0), or by positions found in a
+      subset, a filtered or a sorted copy, check that each index refers to the
+      same array and offset it was computed on (index 0 is the quantity's first
+      value; positions found in a subset are mapped back before they index the
+      full array). An index taken from another array or offset gives a wrong
+      result.
     - A check the sub-task asks for (a cross-check, a second way of computing a
       value, a validation) is met by evidence in stdout or in the files of a
       check on a subset of the data or of invariants of the outputs (totals,

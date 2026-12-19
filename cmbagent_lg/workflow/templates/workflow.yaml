@@ -122,6 +122,10 @@ review: |
     6. Anomalies the agents noticed and worked around: warnings, values outside a table, fallbacks, clamps,
        extrapolations, loosened assertions. Check whether the workaround hides a misreading of the task.
     7. Values computed but never used, and checks that failed, were skipped, or whose failure was explained away.
+    8. Indices into arrays. Where an array is indexed by a quantity other than position (its first entry stands for
+       a value other than 0), or by positions found in a subset, a filtered or a sorted copy, check that every index
+       used refers to the same array and offset it was computed on: that index 0 is the quantity's first value, and
+       that positions found in a subset are mapped back before they index the full array.
 
     Rules:
     - Report only findings that, if true, change a delivered result by more than rounding (a number, a figure's
