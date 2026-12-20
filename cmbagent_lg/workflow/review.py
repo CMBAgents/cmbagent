@@ -2293,17 +2293,60 @@ def _note_round(logs: Path, k: int, extra: dict) -> None:
         pass
 
 
+def restore_before_fix(work_dir, k: int) -> dict:
+    """After fix step `k` failed: make the outputs equal to the copy the rule chooses (`fix_guard.choose_version`) and
+    write the choice to the round's record. The choice with `restore`, the result of `restore_outputs`."""
+    from cmbagent_lg.workflow.fix_guard import choose_version
+
+    choice = choose_version(work_dir, k)
+    res = restore_outputs(work_dir, choice["version"])
+    _note_round(Path(work_dir) / "logs", k, {"after_failed_fix": {**choice, "restore": res}})
+    if "error" not in res:
+        print(f"[independent_review] fix step {k} failed; outputs put back to {choice['version']}: {choice['why']}",
+              file=sys.stderr, flush=True)
+    return {**choice, "restore": res}
+
+
+def _void_step(wd: Path, n: int, note: str) -> None:
+    """Empty step `n`'s manifest, so a caller's harvest takes nothing from it."""
+    manifest = wd / "logs" / f"step_{n}_data_manifest.json"
+    try:
+        rec = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        rec.update(files=[], review_step_failed=True, note=note)
+        manifest.write_text(json.dumps(rec, indent=2))
+    except (OSError, ValueError):
+        pass
+
+
+def void_undone_fixes(state, outcomes: list, summaries: list, n: int, k: int, choice: dict) -> None:
+    """When the version put back after fix step `k` (plan step `n`) is older than the one before it, the fix steps in
+    between are undone as well: their manifests are emptied, their summaries replaced, and their outcomes get
+    `review_fix_undone`. `outcomes` and `summaries` are changed in place; nothing when no step was undone."""
+    fixes = [i for i, s in enumerate(state["plan"].sub_tasks[:n - 1], 1) if getattr(s, "kind", None) == "review"]
+    for i in fixes[len(fixes) - (k - choice["round"]):]:
+        note = (f"the changes of this step were undone after the check of review {k}'s findings failed: the outputs "
+                f"were put back to {choice['version']} ({choice['why']})")
+        _void_step(Path(state["work_dir"]), i, note)
+        for j, o in enumerate(outcomes):
+            if isinstance(o, dict) and o.get("step_number") == i:
+                outcomes[j] = {**o, "review_fix_undone": {"by_step": n, "version": choice["version"],
+                                                          "why": choice["why"]}}
+        if i <= len(summaries):
+            summaries[i - 1] = f"### Step {i} (engineer): review check\n\n({note}; nothing of it is a result)"
+
+
 def _after_failed_review_step(state, ctx):
-    """The step that checked a review's findings failed: make the outputs equal to the backup from before it, empty
-    its manifest and replace its summary (so nothing of the failed attempt is harvested or read as a result), record
-    the failure on its outcome, count it as done (the run's own plan had completed), and stop reviewing. A step whose
-    outputs could not be restored keeps its failed outcome."""
+    """The step that checked a review's findings failed: put the outputs back to an earlier version
+    (`restore_before_fix`), empty its manifest and replace its summary (so nothing of the failed attempt is harvested
+    or read as a result), record the failure and the version put back on its outcome, count it as done (the run's own
+    plan had completed), and stop reviewing. A step whose outputs could not be restored keeps its failed outcome."""
     from cmbagent_lg.deep_research.nodes import _checkpoint
 
     k = rounds_done(state)
     n = state.get("step_index", 1) - 1
     wd = Path(state["work_dir"])
-    res = _restore_outputs(wd, k)
+    choice = restore_before_fix(wd, k)
+    res = choice["restore"]
     outcomes = list(state.get("step_outcomes") or [])
     last = dict(outcomes[-1])
     rounds = int(getattr(ctx, "review_rounds", 2))
@@ -2313,21 +2356,21 @@ def _after_failed_review_step(state, ctx):
         print(f"[independent_review] the review step failed and its outputs could not be restored ({res['error']});"
               " the step stays failed", file=sys.stderr, flush=True)
         return {"step_outcomes": outcomes, "review_rounds_done": rounds}
+    older = choice["round"] < k
     note = (f"the check of review {k}'s findings failed ({last.get('reason')}); the outputs were made equal to those "
-            f"from before it ({res['restored']} file(s) put back, {len(res['removed'])} created by it removed)")
+            f"from before {'review ' + str(choice['round']) + chr(39) + 's fix step' if older else 'it'} "
+            f"({res['restored']} file(s) put back, {len(res['removed'])} created {'since' if older else 'by it'} "
+            f"removed)" + (f", because {choice['why']}" if older else "")
+            + f"; the findings of review {choice['round']} on them stay open")
     last.update(fulfilled=True, review_step_failed=True, review_reason=last.get("reason"), reason=note,
-                review_restore=res)
+                review_restore={**res, **{key: choice[key] for key in ("version", "round", "why", "passed_over")}})
     outcomes[-1] = last
-    manifest = wd / "logs" / f"step_{n}_data_manifest.json"
-    try:
-        rec = json.loads(manifest.read_text()) if manifest.is_file() else {}
-        rec.update(files=[], review_step_failed=True, note=note)
-        manifest.write_text(json.dumps(rec, indent=2))
-    except (OSError, ValueError):
-        pass
+    _void_step(wd, n, note)
     summaries = list(state.get("step_summaries") or [])
     if summaries:
         summaries[-1] = f"### Step {n} (engineer): review check\n\n({note}; nothing of it is a result)"
+    if older:
+        void_undone_fixes(state, outcomes, summaries, n, k, choice)
     print(f"[independent_review] {note}; the run continues", file=sys.stderr, flush=True)
     try:
         _checkpoint(state.get("work_dir"), state["plan"], outcomes, summaries, ctx=ctx)
@@ -2338,7 +2381,7 @@ def _after_failed_review_step(state, ctx):
 
 def independent_review(state, runtime):
     """Review the work after the last engineer step; with findings, insert the step that checks them. After that
-    step fails, restore the outputs from before it and let the run go on (`_after_failed_review_step`). Never
+    step fails, restore an earlier version of the outputs and let the run go on (`_after_failed_review_step`). Never
     raises. A pass that did something is timed in `logs/timing.json` (`run_timing.review_done`)."""
     t0 = time.perf_counter()
     out = _independent_review(state, runtime)

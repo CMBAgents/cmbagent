@@ -125,6 +125,11 @@ arbitration settles, is recorded as one entry of `deterministic_messages`, which
 step evaluator's prompt shows labelled as produced by code, so it knows why the script
 changed between two of its verdicts.
 
+A REVIEW'S FIX STEP IS ALSO SENT BACK FOR NUMBERS IT LOST (`workflow/fix_guard.py`): a step
+the engine inserted to check an independent review's findings, whose clean run left NaN,
+an infinity or null in a structured output where the copy taken before the step holds a
+finite number. Independent of `check_declared_outputs`, and never applied to another step.
+
 CONSERVATIVE in five independent ways, because a false positive burns an attempt on
 correct code:
   1. only SAVE-shaped declarations count. For each candidate path the nearest preceding
@@ -1055,6 +1060,38 @@ def _step_history(state: DebugState):
         return None
 
 
+def _numbers_lost(state: DebugState) -> dict:
+    """The bounce of a review's fix step whose clean run lost numbers the outputs held before the step
+    (`workflow.fix_guard.lost_by_fix`); {} for every other step and run."""
+    if state.get("execution_returncode") != 0 or state.get("execution_timed_out"):
+        return {}
+    from cmbagent_lg.workflow import fix_guard
+
+    lost = fix_guard.lost_by_fix(state.get("work_dir"), state.get("step"))
+    if not lost:
+        return {}
+    attempt = state.get("attempts", 0) or 0
+    text, line = fix_guard.report(lost), fix_guard.summary(lost)
+    print(f"[output_postcondition] clean run of a review's fix step: {line} → bounced with no model call",
+          file=sys.stderr, flush=True)
+    stderr = state.get("execution_stderr") or ""
+    _demote(state)
+    return {
+        "output_postcondition_rejected": "lost_numbers",
+        "execution_stderr": (stderr + "\n" if stderr.strip() else "")
+        + f"{POSTCONDITION_MARKER} — no model was involved]\n{text}",
+        "execution_returncode": 1,
+        "current_execution_verdict": ExecutionVerdict(
+            status="failure", failure_kind="other", error_summary=line, fix_suggestion=text),
+        "error_history": list(state.get("error_history", [])) + [line],
+        **_checks.extend(state, [_checks.entry(
+            "output_postcondition", attempt,
+            "sent back a run that exited 0: entries of its outputs that held a finite number before this step are "
+            "now NaN, infinite or null; the engineer was told which",
+            sorted({e["file"] for e in lost}))]),
+    }
+
+
 @timed_node("output_postcondition")
 def output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> DebugState:
     """Check the step's declared outputs count as written and its protected files were
@@ -1067,6 +1104,9 @@ def output_postcondition(state: DebugState, runtime: Runtime[PlanContext]) -> De
     """
     ctx = runtime.context
     out: DebugState = {"output_postcondition_rejected": None}
+    lost = _numbers_lost(state)
+    if lost:
+        return lost
     if not getattr(ctx, "check_declared_outputs", True):
         return out
     # Guest-side data: engine-side absence proves nothing (see the module docstring).
