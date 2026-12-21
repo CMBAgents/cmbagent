@@ -289,8 +289,9 @@ def test_a_fix_that_is_fine_and_a_number_already_lost_change_nothing(monkeypatch
 # ── the workflow deadline ────────────────────────────────────────────────
 
 
-def _cut(wd, n, k, rc):
-    """Step `n`, the fix step of round `k`, cut at the deadline after a run of its script that ended with `rc`."""
+def _cut(wd, n, k, rc, accepted=False):
+    """Step `n`, the fix step of round `k`, cut at the deadline after a run of its script that ended with `rc` (or
+    accepted by the step evaluator just as the deadline came)."""
     (wd / "codebase").mkdir(exist_ok=True)
     (wd / "codebase" / f"step_{n}.log").write_text(f"# returncode={rc} timed_out=False elapsed=5.0s\n")
     (wd / "logs" / f"review_round_{k}.json").write_text("{}")
@@ -298,11 +299,12 @@ def _cut(wd, n, k, rc):
     state = {"plan": Plan(sub_tasks=[own] + [FIX] * (n - 1)), "work_dir": str(wd), "review_rounds_done": k,
              "step_outcomes": [{"step_number": i, "fulfilled": True} for i in range(1, n)],
              "step_summaries": [f"### Step {i}" for i in range(1, n)]}
-    sub = {"deadline_reached": "workflow deadline", "attempts": 1, "current_step_verdict": StepVerdict(fulfilled=False)}
+    sub = {"deadline_reached": "workflow deadline", "attempts": 1,
+           "current_step_verdict": StepVerdict(fulfilled=accepted)}
     out = dr._step_result(state, _rt(ctx(workflow_deadline=D.now() + 500)), state["plan"], FIX, n, sub, None,
                           started=D.now())
-    rec = json.loads((wd / "logs" / f"review_round_{k}.json").read_text())["after_failed_fix"]
-    return out["step_outcomes"][-1]["deadline_cut"], out, rec
+    rec = json.loads((wd / "logs" / f"review_round_{k}.json").read_text()).get("after_failed_fix")
+    return out["step_outcomes"][-1].get("deadline_cut"), out, rec
 
 
 def test_a_fix_cut_short_goes_back_by_the_same_rule(tmp_path):
@@ -319,20 +321,54 @@ def test_a_fix_cut_short_goes_back_by_the_same_rule(tmp_path):
     assert "review_fix_undone" not in out["step_outcomes"][1]
 
 
-def test_a_clean_run_that_lost_a_number_does_not_stand_at_the_deadline(tmp_path):
-    for rc in (0, 1):                                   # the outputs on disk, then the copy of the clean run
-        _versions(tmp_path, GOOD)
-        (tmp_path / "answer.json").write_text(BROKEN)
-        D.keep_clean_run(tmp_path, 2, 1)
-        cut, _, rec = _cut(tmp_path, 2, 1, rc=rc)
-        assert cut["kept"] is False and cut["rolled_back_to"] == rec["version"] == "pre_review_1"
-        assert [r["version"] for r in cut["refused"]] == (["last run", "post_run_2_1"] if rc == 0 else ["post_run_2_1"])
-        assert (tmp_path / "answer.json").read_text() == GOOD
+def _clean_fix(wd, rejected):
+    """Copy 1 holds the good answer; the fix step's attempt 1 ran clean and wrote a finite answer, copied as its
+    clean run; the step evaluator rejected it or never judged it."""
+    _versions(wd, GOOD)
+    (wd / "answer.json").write_text(FIXED)
+    D.keep_clean_run(wd, 2, 1)
+    verdict = wd / "logs" / "step_2_verdict_failure_1.json"
+    verdict.unlink(missing_ok=True)
+    if rejected:
+        verdict.write_text('{"fulfilled": false}')
 
 
-def test_a_clean_run_that_lost_nothing_stands_at_the_deadline_as_before(tmp_path):
+@pytest.mark.parametrize("rejected, judged", [(True, "rejected by the step evaluator"),
+                                              (False, "not judged by the step evaluator")])
+@pytest.mark.parametrize("rc", [0, 1])
+def test_a_clean_run_of_a_fix_does_not_stand_at_the_deadline_unless_accepted(tmp_path, rejected, judged, rc):
+    """The outputs on disk after a clean last run (rc 0), or the copy of an earlier clean run (rc 1): neither stands,
+    and the outputs go back to the version `choose_version` gives."""
+    _clean_fix(tmp_path, rejected)
+    cut, out, rec = _cut(tmp_path, 2, 1, rc=rc)
+    assert cut["kept"] is False and cut["rolled_back_to"] == rec["version"] == "pre_review_1"
+    assert (tmp_path / "answer.json").read_text() == GOOD and "restored_from" not in cut
+    want = (["last run"] if rc == 0 else []) + ["post_run_2_1"]
+    assert [x["version"] for x in cut["not_kept"]] == [x["version"] for x in rec["not_kept"]] == want
+    assert all(judged in x["why"] and x["attempt"] == 1 for x in cut["not_kept"])
+    assert out["step_outcomes"][-1]["fulfilled"] is False
+
+
+def test_a_fix_cut_without_a_clean_run_records_nothing_not_kept(tmp_path):
     _versions(tmp_path, GOOD)
-    (tmp_path / "answer.json").write_text(FIXED)
-    cut, _, rec = _cut(tmp_path, 2, 1, rc=0)
-    assert cut["kept"] is True and "refused" not in cut and rec["version"] == "last run"
+    cut, _, rec = _cut(tmp_path, 2, 1, rc=1)
+    assert cut["rolled_back_to"] == "pre_review_1" and "not_kept" not in cut and "not_kept" not in rec
+
+
+def test_a_fix_accepted_as_the_deadline_comes_keeps_its_outputs_as_before(tmp_path):
+    _clean_fix(tmp_path, rejected=False)
+    cut, out, rec = _cut(tmp_path, 2, 1, rc=0, accepted=True)
+    assert cut is None and rec is None and out["step_outcomes"][-1]["fulfilled"] is True
+    assert (tmp_path / "answer.json").read_text() == FIXED
+
+
+def test_a_step_that_is_not_a_fix_keeps_its_clean_run_at_the_deadline_as_before(tmp_path):
+    own = Step(sub_task="compute", sub_task_agent="engineer", bullet_points=[])
+    _clean_fix(tmp_path, rejected=True)
+    (tmp_path / "codebase").mkdir(exist_ok=True)
+    (tmp_path / "codebase" / "step_2.log").write_text("# returncode=1 timed_out=False elapsed=5.0s\n")
+    outcome = {"step_number": 2, "fulfilled": False}
+    dr._deadline_fields({"plan": Plan(sub_tasks=[own, own]), "work_dir": str(tmp_path)}, own, 2,
+                        {"deadline_reached": "workflow deadline"}, outcome, D.now())
+    assert outcome["deadline_cut"]["restored_from"] == "post_run_2_1" and "not_kept" not in outcome["deadline_cut"]
     assert (tmp_path / "answer.json").read_text() == FIXED

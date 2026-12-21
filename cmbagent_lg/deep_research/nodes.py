@@ -830,9 +830,10 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
     exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the copy
     taken after it (`post_run_N_A`, `deadline.keep_clean_run`), when it had one; else to the backup taken before
     the step (`pre_step_N`). The step stays unfulfilled either way.
-    A review's fix step follows the rule of a fix step that failed (`workflow/fix_guard.py`): neither its last run nor
-    its clean run stands when it lost a number an earlier version holds (`refused` says which), and it is rolled back
-    to the `pre_review_K` copy that rule chooses. The version that stands goes to the review round's record too."""
+    A review's fix step is the exception: the evaluator accepts none of its runs (an accepted run ends it fulfilled),
+    so its outputs do not stay, and it is rolled back as a fix step that failed (`review.restore_before_fix`) to the
+    `pre_review_K` copy `fix_guard.choose_version` chooses. What was not kept, and why, goes to `not_kept` and to the
+    review round's record."""
     from cmbagent_lg.workflow import deadline as _deadline
 
     outcome["wall_s"] = round(_deadline.now() - started, 1)
@@ -844,36 +845,26 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         return
     wd = state.get("work_dir")
     cut: dict = {"why": sub_state["deadline_reached"]}
-    is_fix = bool(wd) and _is_review_step(step)
-    refused: list = []
-
-    def stands(name: str) -> bool:
-        """Whether the outputs on disk, or those of the copy `name`, may stand (always, but for a fix step)."""
-        if not is_fix:
-            return True
-        from cmbagent_lg.workflow.fix_guard import passed_over
-        from cmbagent_lg.workflow.review import rounds_done
-
-        at = Path(wd) if name == "last run" else Path(wd) / "logs" / name / "files"
-        bad = passed_over(wd, at, rounds_done(state))
-        if bad is not None:
-            refused.append({"version": name, **bad})
-        return bad is None
-
     clean = _deadline.clean_runs(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
-    if step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n) and stands("last run"):
+    if wd and _is_review_step(step):
+        from cmbagent_lg.workflow.review import _note_round, restore_before_fix, rounds_done
+
+        not_kept = _fix_runs_not_kept(wd, n, sub_state, clean)
+        k = rounds_done(state)
+        choice = restore_before_fix(wd, k)
+        cut.update(kept=False, rolled_back_to=choice["version"], restore=choice.pop("restore"), version_choice=choice,
+                   **({"not_kept": not_kept} if not_kept else {}))
+        if not_kept:
+            _note_round(Path(wd) / "logs", k, {"after_failed_fix": {**choice, "restore": cut["restore"],
+                                                                    "not_kept": not_kept}})
+    elif step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
         cut.update(kept=True, note="its last run of its script exited 0: its outputs stay (not judged)")
-    elif clean and stands(clean[0]):
+    elif clean:
         from cmbagent_lg.workflow.review import restore_outputs
 
         res = restore_outputs(wd, clean[0])
         cut.update(kept=True, from_attempt=int(clean[0].rsplit("_", 1)[1]), restored_from=clean[0], restore=res,
                    note="its last run did not end clean: its outputs were put back to those of its latest clean run")
-    elif is_fix:
-        from cmbagent_lg.workflow.review import restore_before_fix, rounds_done
-
-        choice = restore_before_fix(wd, rounds_done(state))
-        cut.update(kept=False, rolled_back_to=choice["version"], restore=choice.pop("restore"), version_choice=choice)
     elif wd:
         from cmbagent_lg.workflow.review import restore_outputs
 
@@ -882,18 +873,34 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         cut.update(kept=False, rolled_back_to=name, restore=res)
     else:
         cut.update(kept=False)
-    if refused:
-        cut["refused"] = refused
-    if is_fix and cut["kept"]:
-        from cmbagent_lg.workflow.review import _note_round, rounds_done
-
-        _note_round(Path(wd) / "logs", rounds_done(state), {"after_failed_fix": {
-            "version": cut.get("restored_from") or "last run", "why": cut["note"], "passed_over": refused}})
     outcome["deadline_cut"] = cut
     print(f"[deep_research] step {n} cut short by the workflow deadline: "
           + (f"its outputs put back to its clean run of attempt {cut['from_attempt']}" if cut.get("restored_from")
              else "its outputs stay (last run exited 0)" if cut.get("kept")
              else f"rolled back to {cut.get('rolled_back_to')}"), file=sys.stderr, flush=True)
+
+
+def _fix_runs_not_kept(wd, n: int, sub_state: dict, clean: list) -> list:
+    """The clean runs of review fix step `n` that a cut at the deadline does not keep: its last run when it exited 0,
+    and the copy of its latest clean run (`post_run_N_A`), each with the attempt and the step evaluator's judgement of
+    it ("rejected" when `logs/step_N_verdict_failure_A.json` exists, else "not judged")."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    def judged(attempt) -> str:
+        return ("rejected by the step evaluator" if attempt and (Path(wd) / "logs" / f"step_{n}_verdict_failure_"
+                                                                  f"{attempt}.json").is_file()
+                else "not judged by the step evaluator")
+
+    out = []
+    if _deadline.last_run_ok(wd, n):
+        a = sub_state.get("attempts")
+        out.append({"version": "last run", "attempt": a,
+                    "why": f"its run exited 0 and was {judged(a)}; a fix step stands only when accepted"})
+    if clean:
+        a = int(clean[0].rsplit("_", 1)[1])
+        out.append({"version": clean[0], "attempt": a,
+                    "why": f"its run exited 0 and was {judged(a)}; a fix step stands only when accepted"})
+    return out
 
 
 def _assess_exhaustion(state, runtime, plan, step, n: int, outcome: dict) -> None:

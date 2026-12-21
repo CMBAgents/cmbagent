@@ -689,7 +689,9 @@ def test_a_cut_whose_current_run_is_clean_keeps_its_outputs(tmp_path, clock):
     assert (tmp_path / "answer.json").read_text() == "attempt 2, clean"
 
 
-def test_a_cut_review_fix_step_goes_back_to_its_own_clean_run_else_to_the_review_backup(tmp_path, clock):
+def test_a_cut_review_fix_step_goes_back_to_the_review_backup_even_after_a_clean_run(tmp_path, clock):
+    """A fix step's clean run was rejected or never judged by the step evaluator: it does not stand at the deadline
+    (`tests/test_fix_guard.py` has the rest of the rule)."""
     from cmbagent_lg.workflow.review import backup_outputs
 
     fix = Step(sub_task="check the findings", sub_task_agent="engineer", bullet_points=["x"], kind="review")
@@ -700,7 +702,8 @@ def test_a_cut_review_fix_step_goes_back_to_its_own_clean_run_else_to_the_review
     (tmp_path / "answer.json").write_text("half fixed again")
     _ran(tmp_path, 2, 1)
     cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]
-    assert cut["restored_from"] == "post_run_2_1" and (tmp_path / "answer.json").read_text() == "fixed once"
+    assert cut["rolled_back_to"] == "pre_review_1" and (tmp_path / "answer.json").read_text() == "before the review"
+    assert [x["version"] for x in cut["not_kept"]] == ["post_run_2_1"]
     D.forget_clean_runs(tmp_path, 2)
     (tmp_path / "answer.json").write_text("half fixed again")
     cut = _cut(tmp_path, fix, 2, {"review_rounds_done": 1})["deadline_cut"]

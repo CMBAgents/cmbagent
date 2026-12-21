@@ -64,7 +64,8 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
   that lost no number an older copy holds. Every copy was rejected by the review that followed it and findings carry
   no severity, so that a review objected to a version does not rule it out; when the version put back is older than
   an accepted fix step, that step's manifest and summary are emptied and its outcome gets `review_fix_undone`. A fix
-  step cut short at the workflow deadline follows the same rule, after its own clean run. The version and the reason
+  step cut short at the workflow deadline follows the same rule: its last run and its latest clean run do not stand,
+  because the evaluator rejected them or never judged them, and the round's record says which (`not_kept`). The version and the reason
   are in `logs/review_round_K.json` (`after_failed_fix`) and on the step's outcome (`review_restore`, or
   `deadline_cut`).
 - **Records:** `logs/review_round_K.json`.
