@@ -55,8 +55,19 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
 - **Model call:** the `reviewer` role. A registry entry's `thinking` fields for `reviewer`, or for `critic` when it
   names no `reviewer`, are sent with the request, so a reasoning budget given there keeps the answer inside the
   output limit. An entry with neither sends none, and the model's reasoning is then unbounded.
-- **When the step that checks the findings fails:** the outputs from before it (copied to `logs/pre_review_K/`) are
-  put back, its outcome is recorded as failed but non-blocking, and the run continues.
+- **Numbers a fix step lost:** a step that checks findings is not accepted when an entry of a `.json`, `.jsonl`,
+  `.csv` or `.tsv` output is NaN, infinite or null where the copy taken before the step (`logs/pre_review_K/`) holds a
+  finite number. The attempt is sent back with the entries named, without a model call
+  (`workflow/fix_guard.py`). Entries that were not finite before do not count.
+- **When the step that checks the findings fails:** an earlier version of the outputs is put back, its outcome is
+  recorded as failed but non-blocking, and the run continues. The version is the newest copy `logs/pre_review_K/`
+  that lost no number an older copy holds. Every copy was rejected by the review that followed it and findings carry
+  no severity, so that a review objected to a version does not rule it out; when the version put back is older than
+  an accepted fix step, that step's manifest and summary are emptied and its outcome gets `review_fix_undone`. A fix
+  step cut short at the workflow deadline follows the same rule: its last run and its latest clean run do not stand,
+  because the evaluator rejected them or never judged them, and the round's record says which (`not_kept`). The version and the reason
+  are in `logs/review_round_K.json` (`after_failed_fix`) and on the step's outcome (`review_restore`, or
+  `deadline_cut`).
 - **Records:** `logs/review_round_K.json`.
 
 ### What the review prompt shows

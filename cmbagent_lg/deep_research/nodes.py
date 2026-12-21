@@ -679,6 +679,16 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=N
     if substituted:
         fulfilled = True
 
+    # A review's fix step never passes with numbers lost that the outputs held before it, whatever the evaluators
+    # said (`workflow/fix_guard.py`; the post-run check has told the engineer which on every clean run).
+    lost: list = []
+    if fulfilled and _is_review_step(step):
+        from cmbagent_lg.workflow import fix_guard
+
+        lost = fix_guard.lost_by_fix(state.get("work_dir"), step)
+        if lost:
+            fulfilled = False
+
     outcome = {
         "step_number": n,
         "fulfilled": fulfilled,
@@ -769,6 +779,8 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=N
             outcome["reason"] = (
                 (_ev_text or _sv_text) if _ev_failed else (_sv_text or _ev_text)
             ) or "step not fulfilled"
+        if lost:
+            outcome["reason"] = fix_guard.summary(lost)
         # A step that spent its WHOLE attempt budget is the one failure the adaptive
         # replanner can answer; `route_after_review` reads this flag (and the diagnostic
         # fields beside it) instead of halting the run. See `_step_exhausted`.
@@ -794,6 +806,12 @@ def _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=N
 
     new_summaries = state.get("step_summaries", []) + [_build_step_summary(step, sub_state)]
     new_outcomes = state.get("step_outcomes", []) + [outcome]
+    choice = (outcome.get("deadline_cut") or {}).get("version_choice")
+    if choice and "error" not in outcome["deadline_cut"]["restore"]:
+        # A fix step cut short was rolled back, perhaps to before an earlier fix step: that one is undone too.
+        from cmbagent_lg.workflow.review import rounds_done, void_undone_fixes
+
+        void_undone_fixes(state, new_outcomes, new_summaries, n, rounds_done(state), choice)
     # Checkpoint after every completed step so a later crash is recoverable.
     _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
     out = {
@@ -811,7 +829,11 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
     cut short (`deadline_reached`, not fulfilled), what its outputs are: they stay when the last run of its script
     exited 0 (`deadline.last_run_ok`); else they are put back to those of the step's latest clean run, the copy
     taken after it (`post_run_N_A`, `deadline.keep_clean_run`), when it had one; else to the backup taken before
-    the step (`pre_step_N`, or `pre_review_K` for a review's fix step). The step stays unfulfilled either way."""
+    the step (`pre_step_N`). The step stays unfulfilled either way.
+    A review's fix step is the exception: the evaluator accepts none of its runs (an accepted run ends it fulfilled),
+    so its outputs do not stay, and it is rolled back as a fix step that failed (`review.restore_before_fix`) to the
+    `pre_review_K` copy `fix_guard.choose_version` chooses. What was not kept, and why, goes to `not_kept` and to the
+    review round's record."""
     from cmbagent_lg.workflow import deadline as _deadline
 
     outcome["wall_s"] = round(_deadline.now() - started, 1)
@@ -824,7 +846,18 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
     wd = state.get("work_dir")
     cut: dict = {"why": sub_state["deadline_reached"]}
     clean = _deadline.clean_runs(wd, n)[-1:] if wd and step.sub_task_agent == "engineer" else []
-    if step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
+    if wd and _is_review_step(step):
+        from cmbagent_lg.workflow.review import _note_round, restore_before_fix, rounds_done
+
+        not_kept = _fix_runs_not_kept(wd, n, sub_state, clean)
+        k = rounds_done(state)
+        choice = restore_before_fix(wd, k)
+        cut.update(kept=False, rolled_back_to=choice["version"], restore=choice.pop("restore"), version_choice=choice,
+                   **({"not_kept": not_kept} if not_kept else {}))
+        if not_kept:
+            _note_round(Path(wd) / "logs", k, {"after_failed_fix": {**choice, "restore": cut["restore"],
+                                                                    "not_kept": not_kept}})
+    elif step.sub_task_agent == "engineer" and _deadline.last_run_ok(wd, n):
         cut.update(kept=True, note="its last run of its script exited 0: its outputs stay (not judged)")
     elif clean:
         from cmbagent_lg.workflow.review import restore_outputs
@@ -833,9 +866,9 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
         cut.update(kept=True, from_attempt=int(clean[0].rsplit("_", 1)[1]), restored_from=clean[0], restore=res,
                    note="its last run did not end clean: its outputs were put back to those of its latest clean run")
     elif wd:
-        from cmbagent_lg.workflow.review import restore_outputs, rounds_done
+        from cmbagent_lg.workflow.review import restore_outputs
 
-        name = f"pre_review_{rounds_done(state)}" if _is_review_step(step) else f"pre_step_{n}"
+        name = f"pre_step_{n}"
         res = restore_outputs(wd, name)
         cut.update(kept=False, rolled_back_to=name, restore=res)
     else:
@@ -845,6 +878,29 @@ def _deadline_fields(state, step, n: int, sub_state: dict, outcome: dict, starte
           + (f"its outputs put back to its clean run of attempt {cut['from_attempt']}" if cut.get("restored_from")
              else "its outputs stay (last run exited 0)" if cut.get("kept")
              else f"rolled back to {cut.get('rolled_back_to')}"), file=sys.stderr, flush=True)
+
+
+def _fix_runs_not_kept(wd, n: int, sub_state: dict, clean: list) -> list:
+    """The clean runs of review fix step `n` that a cut at the deadline does not keep: its last run when it exited 0,
+    and the copy of its latest clean run (`post_run_N_A`), each with the attempt and the step evaluator's judgement of
+    it ("rejected" when `logs/step_N_verdict_failure_A.json` exists, else "not judged")."""
+    from cmbagent_lg.workflow import deadline as _deadline
+
+    def judged(attempt) -> str:
+        return ("rejected by the step evaluator" if attempt and (Path(wd) / "logs" / f"step_{n}_verdict_failure_"
+                                                                  f"{attempt}.json").is_file()
+                else "not judged by the step evaluator")
+
+    out = []
+    if _deadline.last_run_ok(wd, n):
+        a = sub_state.get("attempts")
+        out.append({"version": "last run", "attempt": a,
+                    "why": f"its run exited 0 and was {judged(a)}; a fix step stands only when accepted"})
+    if clean:
+        a = int(clean[0].rsplit("_", 1)[1])
+        out.append({"version": clean[0], "attempt": a,
+                    "why": f"its run exited 0 and was {judged(a)}; a fix step stands only when accepted"})
+    return out
 
 
 def _assess_exhaustion(state, runtime, plan, step, n: int, outcome: dict) -> None:
