@@ -62,6 +62,9 @@ class DeepResearchState(TypedDict, total=False):
     # named).
     review_rounds_done: int
     review_inserted: bool
+    # Set by the first step of an invoke: what a run that starts from seeded outcomes owes the review has been
+    # settled (`review.at_resume`), once.
+    resume_settled: bool
     review_unavailable: bool
     review_partial: bool
 

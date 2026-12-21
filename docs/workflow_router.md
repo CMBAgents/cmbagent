@@ -68,6 +68,19 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
   because the evaluator rejected them or never judged them, and the round's record says which (`not_kept`). The version and the reason
   are in `logs/review_round_K.json` (`after_failed_fix`) and on the step's outcome (`review_restore`, or
   `deadline_cut`).
+- **A run stopped around the review and resumed:** the graph state ends with the process, so a run that starts from
+  seeded outcomes reads from the run directory what the review had done (`review.at_resume`, called by the first
+  step of the invoke).
+  - The insertion of a fix step writes the run record, so a run stopped inside a fix step is resumed at that step.
+  - A fix step starts from the copy taken before it (`review.before_fix_step`): in a run that goes from the review to
+    the step nothing differs; after a stop inside the step, what it had written is undone, and the files the stopped
+    pass left under the step's number are moved to `logs/step_N_interrupted_<time>/`. Without the copy the step does
+    not start and the run halts with that reason.
+  - Resumed at the step after the last engineer step, with a round still to make: no record of the round means the
+    review was not made or was stopped during its calls, and it is made then; a record with findings, the copy and
+    no fix step in the plan means the run was stopped before the fix step was in the run record, and the step is put
+    back from the record's `findings_sent`; a record with findings and no complete copy is marked `not_applied`.
+    A round the earlier pass settled (ok, no verdict, skipped, not applied, a failed fix step) is not made again.
 - **Records:** `logs/review_round_K.json`.
 
 ### What the review prompt shows

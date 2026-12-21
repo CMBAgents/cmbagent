@@ -21,6 +21,10 @@ reviews the just-finished step and, when warranted, rewrites the not-yet-run tai
 (completed steps stay frozen); with `PlanContext.adaptive_planning` False it
 early-returns with no LLM call and `route_after_review` reduces to `after_step`.
 
+An invoke that starts from seeded outcomes (a caller resuming a run) first settles, in its first `run_step`, what the
+run owes the independent review: the review that was due and left no record, and a fix step the run was stopped in
+(`workflow/review.py`, `at_resume`).
+
 `build_deep_research_graph()` looks node functions up on the `nodes` module at
 build time (not import-bound), so a caller can monkeypatch them before building —
 which the tests rely on. The module-level `graph` is the compiled default.
