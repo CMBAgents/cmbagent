@@ -3,8 +3,8 @@
 `chat_model(model, role)` builds a LangChain chat model. A model listed in the endpoint
 registry (below) is served by an OpenAI-compatible endpoint; otherwise the provider is
 inferred from the model name (gemini-* → Google, gpt-*/o[1-4]* → OpenAI, claude-* →
-Anthropic). The role (`generator` / `coder` / `critic` / `reviewer` / `formatter` / `classifier`) sets temperature
-and, for Gemini-3+, the thinking level. A `None` model falls back to `_DEFAULT_MODEL`. Per-run
+Anthropic). The role (`generator` / `coder` / `critic` / `reviewer` / `summariser` / `formatter` / `classifier`) sets
+temperature and, for Gemini-3+, the thinking level. A `None` model falls back to `_DEFAULT_MODEL`. Per-run
 overrides arrive via `PlanContext.*_model`.
 
 Endpoint registry: `LLM_ENDPOINTS` names a JSON file that maps model names to servers that
@@ -37,11 +37,13 @@ are merged key by key, the later one winning):
   with them in place of the role's `thinking` fields (`attempt_model`).
 - `thinking`: role -> fields merged into every request of that role, e.g.
   {"formatter": {"chat_template_kwargs": {"enable_thinking": false}}}. A role the
-  registry does not name gets none, with one exception: `reviewer` (the independent
+  registry does not name gets none, with two exceptions: `reviewer` (the independent
   review of a finished run) reads the `critic` fields when the registry does not name
-  it, so a reasoning budget given to the critic bounds the review too. A role
-  `chat_model` does not know is read under the same fallback key as its temperature
-  ("formatter").
+  it, so a reasoning budget given to the critic bounds the review too; and `summariser`
+  (the loop engineer's compaction summary, when it has a client of its own:
+  `PlanContext.engineer_loop_summary_model`) reads the `coder` fields, the ones the
+  summary is asked with when it runs on the loop's client. A role `chat_model` does not
+  know is read under the same fallback key as its temperature ("formatter").
 - `structured_body`: fields added to every `with_structured_output` call whatever the
   role, after the role's, e.g. a llama.cpp reasoning budget
   {"reasoning_budget_tokens": 4000, "reasoning_budget_message": "..."}.
@@ -108,6 +110,10 @@ _ROLE_DEFAULTS = {
     # The independent review of a finished run (`workflow/review.py`): the critic's settings under its own key, so a
     # registry can give the review a reasoning budget of its own (`_THINKING_FALLBACK` otherwise reads the critic's).
     "reviewer":  {"temperature": 0.4, "thinking_level": "low"},
+    # The loop engineer's compaction summary on a client of its own (`loop_engineer.summary_client`): the coder's
+    # settings, which are what the summary is asked with on the loop's client, under its own key, so a registry can
+    # give the summary other request fields than the loop's turns (`_THINKING_FALLBACK` otherwise reads the coder's).
+    "summariser": {"temperature": 0.2, "thinking_level": "high"},
     "formatter": {"temperature": 0.0},
     # A short judgement given as a structured answer (the intent gate): the formatter's temperature, but its own key
     # for the registry's `thinking` fields, so a formatter that does not think does not make the judge stop thinking.
@@ -116,7 +122,7 @@ _ROLE_DEFAULTS = {
 
 
 # A role whose registry `thinking` fields are read under another role's key when the registry does not name it.
-_THINKING_FALLBACK = {"reviewer": "critic"}
+_THINKING_FALLBACK = {"reviewer": "critic", "summariser": "coder"}
 
 
 def _google_api_key() -> str:
@@ -510,12 +516,22 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
             registry gives them and a note asking for a direct answer. The engineer's six attempts were otherwise
             all lost to the same overlong thinking, at up to five minutes each. A reply that holds tool calls is not
             empty, and a structured call is left to the structured retry (one retry path, not two nested)."""
+            return self.invoke_recorded(input, None, config=config, **kwargs)
+
+        def invoke_recorded(self, input, calls=None, config=None, **kwargs):
+            """`invoke`, with every reply received appended to the list `calls` as it arrives, as {"reply",
+            "seconds", "retry"}: the empty reply that the retry replaces first, then the retry's. `invoke` returns
+            only the second, so the tokens and the time of the first are otherwise seen by no caller; a caller
+            that counts them reads them here (`invoke_recorded`), the first one even when the retry raises."""
+            t0 = time.monotonic()
             try:
                 msg = super().invoke(input, config=config, **kwargs)
             except Exception as err:
                 breaker_report(name, err)
                 raise
             breaker_report(name)
+            if calls is not None:
+                calls.append({"reply": msg, "seconds": time.monotonic() - t0, "retry": False})
             if _msg_text(msg).strip() or _has_tool_calls(msg) or _is_structured_call(kwargs):
                 return msg
             reason = (getattr(msg, "response_metadata", None) or {}).get("finish_reason")
@@ -523,7 +539,11 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
             print("[llms] %s returned an empty answer (finish_reason=%s); asking once more%s" % (
                 self.model_name, reason, " with thinking off" if extra else ""), file=sys.stderr, flush=True)
             retry = self.model_copy(update={"extra_body": _merge_body(self.extra_body, extra)}) if extra else self
-            return ChatOpenAI.invoke(retry, _add_brevity(input, _EMPTY_NOTE), config=config, **kwargs)
+            t1 = time.monotonic()
+            out = ChatOpenAI.invoke(retry, _add_brevity(input, _EMPTY_NOTE), config=config, **kwargs)
+            if calls is not None:
+                calls.append({"reply": out, "seconds": time.monotonic() - t1, "retry": True})
+            return out
 
         def invoke_once(self, input, config=None, **kwargs):
             """One request, without the empty-answer retry above: for a caller that makes and records its own
@@ -617,16 +637,24 @@ def known_context_window(model: str | None) -> int | None:
     return None
 
 
-def _provider(model: str) -> str:
-    """The provider of a model: "compat" if the endpoint registry lists it, else inferred from the name."""
-    if model in endpoints():
-        return "compat"
+def _named_provider(model: str) -> str | None:
+    """The provider a model name outside the endpoint registry says it is served by, or None when the name says
+    none (`_provider` then sends it to the default one)."""
     m = model.lower()
     if m.startswith(("gpt-", "gpt4", "o1", "o3", "o4", "chatgpt")):
         return "openai"
     if m.startswith("claude"):
         return "anthropic"
-    return "google"  # gemini-* and the default
+    if m.startswith(("gemini", "models/gemini")):
+        return "google"
+    return None
+
+
+def _provider(model: str) -> str:
+    """The provider of a model: "compat" if the endpoint registry lists it, else inferred from the name."""
+    if model in endpoints():
+        return "compat"
+    return _named_provider(model) or "google"  # gemini-* and the default
 
 
 def _is_openai_reasoning(model: str) -> bool:
@@ -726,6 +754,41 @@ def invoke_once(client, input, config=None):
     """One request to `client`: a registry model's `invoke_once` (no empty-answer retry inside), else `invoke`."""
     once = getattr(client, "invoke_once", None)
     return once(input, config=config) if callable(once) else client.invoke(input, config=config)
+
+
+def invoke_recorded(client, input, calls: list, config=None):
+    """`client.invoke(input, config)`, with every reply received appended to `calls` as it arrives, as {"reply": the
+    message, "seconds": the time of its request, "retry": whether it is the empty-answer retry}. A registry model
+    whose first answer is empty makes two requests and returns the second (its `invoke`): both are in `calls`, the
+    first one even when the retry raises, so a caller that counts tokens and time counts both. Any other client
+    makes one request."""
+    recorded = getattr(client, "invoke_recorded", None)
+    if callable(recorded):
+        return recorded(input, calls, config=config)
+    t0 = time.monotonic()
+    msg = client.invoke(input, config=config)
+    calls.append({"reply": msg, "seconds": time.monotonic() - t0, "retry": False})
+    return msg
+
+
+def model_name_problem(model: str | None) -> str | None:
+    """Why `model` cannot be given a client of its own, or None: a name is usable when the endpoint registry lists
+    it, or when a provider serves it by its name (`_named_provider`). Any other name, an entry's name one letter
+    off included, would be sent to the default provider, and fail at its first call."""
+    if not isinstance(model, str) or not model.strip():
+        return "is not a model name"
+    registry = endpoints()
+    if model in registry or _named_provider(model) is not None:
+        return None
+    if not os.environ.get("LLM_ENDPOINTS"):
+        listed = "there is no endpoint registry (LLM_ENDPOINTS is not set)"
+    else:
+        import difflib
+
+        close = difflib.get_close_matches(model, list(registry), n=3, cutoff=0.6)
+        listed = ("the endpoint registry (LLM_ENDPOINTS) has %d entries and none of that name" % len(registry)
+                  + ("; closest: %s" % ", ".join(close) if close else ""))
+    return "is neither an entry of the endpoint registry nor a model a provider serves by that name: %s" % listed
 
 
 def resend_reason(err: BaseException) -> str | None:

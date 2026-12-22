@@ -549,6 +549,87 @@ which runs before the summarization middleware.
     `compaction_tokens` per loop).
   - The transcript records each compaction, failure and drop when it happens, with the size before and after.
 
+#### The summary call's settings
+
+The summary is one model call per compaction. By default it is the loop's own call in every respect: the loop's
+client (its registry entry, the coder's request fields, `engineer_loop_max_output_tokens`,
+`engineer_loop_reasoning_budget`) and a size asked for of 15 % of the trigger. A loop's turns write code and the
+summary writes a page of notes, so the settings that suit one do not suit the other; three `PlanContext` fields,
+each `None` by default, give the summary its own. A loop with none of them asks and records as before
+(`tests/test_loop_summary_settings.py` holds the requests and records of the commit before them).
+
+| Setting | What it does |
+| --- | --- |
+| `engineer_loop_summary_model` | The model of the summary call, and of that call only. A registry entry or a model a provider serves by name. The loop's turns and its closing account stay on `engineer_model`. |
+| `engineer_loop_summary_max_output_tokens` | `max_tokens` of the summary request, whichever client makes it. `None`: that client's own limit (the loop's, without a summary model). |
+| `engineer_loop_summary_cap_tokens` | An upper bound, in tokens, on the size the summary is asked for and cut at. `None`: no bound. |
+
+**The summary model.**
+- The call is made by a client built for that name with the role `summariser` (`llms.chat_model`), through the
+  same code as every other registry client. It carries the entry's own `max_tokens`, `timeout`, `max_retries` and
+  `extra_body`, and the entry's `thinking` fields for `summariser`; an entry that names none gives it the
+  `coder` fields, the ones the summary is asked with on the loop's client.
+- The loop's `engineer_loop_max_output_tokens` and `engineer_loop_reasoning_budget` are the loop's turns' and do
+  not reach it: what the summary may spend reasoning and writing is stated in its entry.
+- The empty-answer retry is that client's: an empty reply is asked once more with the entry's `no_thinking`
+  fields.
+- A registry can hold several entries for one served model. An entry for the summary with a lower `max_tokens`
+  and its own request fields is the way to give the summary a tighter reasoning setting on the same server; the
+  summary model may also be the loop's own entry, whose `thinking.summariser` fields then apply.
+- The summary request holds the part of the conversation being summarised, about the trigger. When the summary
+  model's context window less its output limit is under the trigger, the loop's start record says so.
+- A name that is neither a registry entry nor a model a provider serves by name is refused when the context is
+  built, where a registry is set (`LLM_ENDPOINTS`). A context is also built where none is set (a tool that reads a
+  run's settings), so there the loop makes the check before its first model call (`LoopSettingsError`), as it does
+  for a client that cannot be built (a key file that is not there), and the engineer node lets that error end the
+  run. Either way the run stops before a first compaction.
+- The closing account of a loop that a budget ended stays on the loop's client: it is one call per loop, it is
+  the loop model's own account of its work, and it resends the conversation that model has cached.
+
+**The output limit.**
+- On a server that counts reasoning as output, the limit must hold the reasoning and the summary.
+- The summary is never asked for more than the limit a summary setting chose (this setting, or the `max_tokens`
+  of the summary model's entry). Below the size the summary would be asked for, the size asked for is the limit:
+  the word count in the prompt and the cut follow, and the start record carries a note. A summary asked for more
+  than its request can return would be cut at the limit every time.
+- Without a summary setting nothing is lowered, whatever the loop's own output limit: the run is as before.
+- On the loop's own client a reasoning budget set by `engineer_loop_reasoning_budget` is capped again under this
+  limit, as it is under the loop's (at most the limit less a quarter of it).
+
+**The bound on the size.**
+- `compaction_sizes` gives `summary_cap` = min(15 % of the trigger, the bound). `summary_cap` is the one number
+  the summary reads: the words its prompt asks for (0.6 a token), where its text is cut (3 characters a token),
+  and the `summary_cap` of the start record. It is never asked for less than 400 tokens.
+- The trigger, the hard limit and the part kept verbatim do not depend on it. Raising
+  `engineer_loop_compact_at_tokens` with a bound therefore makes compactions rarer without making each summary
+  longer; without a bound the summary grows in proportion to the trigger.
+
+**A reply cut at the output limit.** A summary reply that has text and ended at the output limit is used as it is:
+asking again would cost another whole call. It ends with the note "[summary cut at its size limit]", the same one
+a summary longer than the size asked for gets when it is cut there, so its reader knows that it stops short, and
+the compaction record is marked.
+
+**The records** (additive; every earlier field is unchanged):
+- Start record: `summary_model`, `summary_max_output` (the limit the summary requests carry),
+  `summary_cap_tokens` (the setting), `summary_window` (with a summary model), `summary_notes` (what the loop
+  lowered or warns of); `summary_cap` is the size in effect.
+- Compaction record, for a summary call that got a reply: `summary_model`; `summary_finish`, why the last reply
+  ended as the provider reported it; `summary_cut_at_output_limit`; `summary_cut_at_cap`; `summary_retry`, whether
+  the empty-answer retry fired; `summary_requests`, one entry per request with its `tokens` (input, fresh input,
+  cache read, output, reasoning), `seconds`, `finish` and `retry`.
+- End record and `run_loop`'s result: `summary_model`, `summary_retries`, `summary_output_cuts`,
+  `summary_token_split`, `summary_cap`, `summary_max_output`, and `tokens_by_model`: every token of the loop under
+  the model that was asked, the summary calls under the summary model when it has one. The parts add up to
+  `token_split`, so a cost per model can be computed from the record. `logs/timing.json` carries
+  `summary_model`, `summary_retries`, `summary_output_cuts` and `summary_token_split` per loop.
+
+**Both requests of an empty-answer retry are counted.** A registry client asks an empty reply once more and
+returns the second reply. The first one's tokens and time were in no count. Both are now in the loop's token
+budget, in `tokens`, `token_split` and `compaction_tokens`, and in the compaction record, also when the retry
+fails. The retry is still one summary call for the ceiling on model calls (`summary_calls`). A loop whose
+summaries retry therefore reaches its token budget sooner than its records used to show, by the tokens the
+server did produce.
+
 **Half-budget reminder.** In three pilot cases the first 90-minute loop ended on its wall budget without any script.
 A loop that reaches half its wall time, tool calls or tokens without the step's script is now told once to write
 and run it, and to refine it afterwards.

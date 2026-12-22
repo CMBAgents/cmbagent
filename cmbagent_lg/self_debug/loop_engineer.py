@@ -1386,17 +1386,80 @@ def loop_model(ctx, max_output: Optional[int]):
     from cmbagent_lg.llms import chat_model
 
     base = chat_model(ctx.engineer_model, "coder")
-    update: dict = {}
-    fields = getattr(type(base), "model_fields", {}) or {}
-    if max_output:
-        if hasattr(base, "max_tokens") or "max_tokens" in fields:
-            update["max_tokens"] = int(max_output)
-        elif "max_output_tokens" in fields:
-            update["max_output_tokens"] = int(max_output)
+    update = _output_limit_update(base, max_output)
     limit = int(max_output or getattr(base, "max_tokens", None) or getattr(base, "max_output_tokens", None) or 0)
     more, _how = reasoning_control(ctx, base, limit)
     update.update(more)
     return base.model_copy(update=update) if update else base
+
+
+def _output_limit_update(base, max_output: Optional[int]) -> dict:
+    """The client field that holds the output limit, set to `max_output`: `max_tokens`, or a Gemini client's
+    `max_output_tokens`. {} without a limit, or for a client that has neither field."""
+    if not max_output:
+        return {}
+    fields = getattr(type(base), "model_fields", {}) or {}
+    if hasattr(base, "max_tokens") or "max_tokens" in fields:
+        return {"max_tokens": int(max_output)}
+    if "max_output_tokens" in fields:
+        return {"max_output_tokens": int(max_output)}
+    return {}
+
+
+class LoopSettingsError(ValueError):
+    """A setting no loop of the run can work with (a summary model that cannot be built). Raised by `run_loop`
+    before its first model call; the engineer node lets it end the run with its message, where any other error of
+    the loop's code fails one attempt."""
+
+
+def summary_client(ctx, loop_client) -> tuple:
+    """(client, record) of the compaction summary call.
+
+    With neither `engineer_loop_summary_model` nor `engineer_loop_summary_max_output_tokens` the client is
+    `loop_client` itself, so the summary is asked exactly as the loop's turns are (the entry, the coder's request
+    fields, the loop's output limit and reasoning budget).
+
+    `engineer_loop_summary_model`: a client built for that name with the `summariser` role (`llms.chat_model`), so
+    with that entry's own `max_tokens`, `extra_body`, `no_thinking`, `timeout` and `max_retries`, its `thinking`
+    fields for `summariser` (else for `coder`), and the registry client's own empty-answer retry. The loop's output
+    limit and `engineer_loop_reasoning_budget` are the loop's turns' and do not reach it. A name that is neither an
+    entry of the registry nor a model a provider serves by name, or a client that cannot be built (a key that is
+    not there), raises `LoopSettingsError`.
+
+    `engineer_loop_summary_max_output_tokens`: the output limit of that client, whichever it is. On the loop's own
+    client the reasoning budget is capped again under this limit (`reasoning_control`), as it is under the loop's.
+
+    The record: `model` (the summary's model as the transcript names it), `own` (a client of its own model),
+    `max_output` (the output limit its requests carry, None when the client states none), `chosen` (a setting
+    chose that limit: it then bounds the size the summary is asked for, `run_loop`) and `notes`."""
+    from cmbagent_lg.llms import chat_model, model_name_problem
+
+    name = getattr(ctx, "engineer_loop_summary_model", None)
+    limit = getattr(ctx, "engineer_loop_summary_max_output_tokens", None)
+    notes: list = []
+    client = loop_client
+    if name:
+        problem = model_name_problem(name)
+        if problem:
+            raise LoopSettingsError(f"engineer_loop_summary_model {name!r} {problem}")
+        try:
+            client = chat_model(name, "summariser")
+        except Exception as e:  # noqa: BLE001 - whatever stops the client from being built, said once, at the start
+            raise LoopSettingsError(f"engineer_loop_summary_model {name!r}: its client cannot be built "
+                                    f"({type(e).__name__}: {' '.join(str(e).split())[:300]})") from e
+    if limit:
+        update = _output_limit_update(client, limit)
+        if not update:
+            notes.append(f"engineer_loop_summary_max_output_tokens={int(limit)} is not applied: the summary's client "
+                         f"({type(client).__name__}) has no output-limit field")
+        elif not name:
+            update.update(reasoning_control(ctx, client, int(limit))[0])
+        if update:
+            client = client.model_copy(update=update)
+    own_limit = getattr(client, "max_tokens", None) or getattr(client, "max_output_tokens", None)
+    return client, {"model": _named(name, client) if name else _model_name(ctx, loop_client), "own": bool(name),
+                    "max_output": int(own_limit) if own_limit else None, "chosen": bool(name or limit),
+                    "notes": notes}
 
 
 # Request fields that hold a reasoning budget in an OpenAI-compatible server's `extra_body`: llama.cpp's, and the
@@ -1697,7 +1760,8 @@ def _script_message(script: Optional[Path], script_rel: str, note: str, room: in
 
 def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_prompt: str, dropped_note: str,
                            transcript: _Transcript, stats: dict, outputs_dir: Optional[Path] = None,
-                           box: Optional["Toolbox"] = None, script_note: str = ""):
+                           box: Optional["Toolbox"] = None, script_note: str = "",
+                           summary_model: Optional[str] = None):
     """Compaction: LangChain's `SummarizationMiddleware` (its cutoff that keeps tool calls with their results, its
     summary message) with the loop's own rule for when and how far it compacts.
 
@@ -1720,6 +1784,17 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
       fits.
     - Its time and its summary call's tokens count in the loop's budgets (failed calls included); each compaction,
       failure and drop is written to the transcript when it happens, with the size before and after.
+    - `model` is the summary's client (`summary_client`: the loop's own unless a setting gives the summary another)
+      and `summary_model` its name for the records. The call goes through `llms.invoke_recorded`, so when the
+      client's empty-answer retry fires, both replies are counted (tokens in the budget and in
+      `compaction_tokens`) and recorded. The compaction record says, for a summary call that got a reply:
+      `summary_model`, `summary_finish` (why the last reply ended, as the provider reported it),
+      `summary_cut_at_output_limit` (it ended at the output limit: when it has text the text is used, with the note
+      below, since asking again would cost another whole call), `summary_cut_at_cap` (its text was longer than the
+      size asked for and cut there), `summary_retry` (the empty-answer retry fired) and `summary_requests` (per
+      request: `tokens`, the split of `usage_split`; `seconds`; `finish`; `retry`).
+    - A summary that was cut, at the size asked for or at the output limit, ends with "[summary cut at its size
+      limit]", so its reader knows that it stops short.
     - After a summary or a drop, the step's script is attached verbatim (`box.script`, `script_note`) when it leaves
       the conversation under `_ATTACH_SHARE` of the trigger, and the pages the model had read are forgotten
       (`Toolbox.forget_reads`), so that the loop does not spend its next calls reading the script back.
@@ -1729,6 +1804,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
     from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
     trigger, keep, hard, summary_cap = sizes["trigger"], sizes["keep"], sizes["hard"], sizes["summary_cap"]
+    made: dict = {}                # what the latest summary call adds to its compaction record (`_create_summary`)
 
     def shrink(kept: list, budget: int) -> list:
         total = estimate_tokens(kept)
@@ -1780,24 +1856,51 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
         def _create_summary(self, messages_to_summarize) -> str:
             from langchain_core.messages.utils import get_buffer_string
 
+            from cmbagent_lg.llms import cut_at_output_limit, finish_reason, invoke_recorded
+
             cap = max(400, int(summary_cap / stats["ratio"]))
+            calls: list = []
+            reply, failure = None, None
             try:
-                reply = self.model.invoke(
+                reply = invoke_recorded(
+                    self.model,
                     self.summary_prompt.format(messages=get_buffer_string(messages_to_summarize),
                                                max_words=int(cap * 0.6)).rstrip(),
-                    config={"metadata": {"lc_source": "summarization"}})
-            except Exception as e:  # noqa: BLE001 - handled by the caller
-                raise _SummaryFailed(f"{type(e).__name__}: {str(e)[:300]}") from e
-            usage = getattr(reply, "usage_metadata", None) or {}
-            used = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-            stats["summary_calls"] += 1
-            count_usage(stats, usage, stats["cache_weight"])
-            stats["compaction_tokens"] += used
+                    calls, config={"metadata": {"lc_source": "summarization"}})
+            except Exception as e:  # noqa: BLE001 - handled by the caller, after the replies received are counted
+                failure = e
+            # Every reply received is counted, the empty one an empty-answer retry replaced included (it spent a
+            # whole call's tokens and time), and the first one also when the retry raised.
+            requests = []
+            for c in calls:
+                split = count_usage(stats, getattr(c["reply"], "usage_metadata", None) or {}, stats["cache_weight"])
+                stats["compaction_tokens"] += split["input"] + split["output"]
+                total = stats.setdefault("summary_token_split", dict.fromkeys(TOKEN_SPLIT_KEYS, 0))
+                for k in TOKEN_SPLIT_KEYS:
+                    total[k] += split[k]
+                requests.append({"tokens": split, "seconds": round(c["seconds"], 1),
+                                 "finish": finish_reason(c["reply"]), "retry": bool(c["retry"])})
+            if calls:
+                stats["summary_calls"] += 1
+                # A reply and then an error: the empty-answer retry was made and raised.
+                retried = any(c["retry"] for c in calls) or failure is not None
+                stats["summary_retries"] = stats.get("summary_retries", 0) + int(retried)
+                made.update(summary_model=summary_model, summary_finish=requests[-1]["finish"],
+                            summary_cut_at_output_limit=cut_at_output_limit(calls[-1]["reply"]),
+                            summary_cut_at_cap=False, summary_retry=retried, summary_requests=requests)
+            if failure is not None:
+                raise _SummaryFailed(f"{type(failure).__name__}: {str(failure)[:300]}") from failure
             text = (reply.text or "").strip()
             if not text:
                 raise _SummaryFailed("the summary call returned no text")
-            if estimate_tokens([text]) > cap:
-                text = text[: cap * 3] + "\n[summary cut at its size limit]"
+            over, cut = estimate_tokens([text]) > cap, cut_at_output_limit(reply)
+            if over:
+                text = text[: cap * 3]
+            if cut:
+                stats["summary_output_cuts"] = stats.get("summary_output_cuts", 0) + 1
+            made.update(summary_cut_at_cap=over)
+            if over or cut:
+                text += "\n[summary cut at its size limit]"
             return text
 
         def before_model(self, state, runtime):
@@ -1822,6 +1925,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             t0 = time.time()
             failed = stats["summary_failed_at"]
             summary, error = None, None
+            made.clear()
             # A failed summary waits `_SUMMARY_RETRY_AFTER` calls, except that before the oldest turns are dropped
             # (at `hard`) it gets one more try, so one transient failure never costs the history.
             waiting = failed is not None and calls - failed < _SUMMARY_RETRY_AFTER
@@ -1841,7 +1945,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             if summary is None and size < hard:
                 stats["last_compaction_at"] = calls
                 transcript.add(kind="compaction", at_model_call=calls + 1, error=error, tokens_before=size,
-                               action="conversation kept", seconds=round(dt, 1))
+                               action="conversation kept", seconds=round(dt, 1), **made)
                 return None
             if summary is None:
                 new = [HumanMessage(dropped_note.format(n=len(old), transcript=transcript.path,
@@ -1866,7 +1970,7 @@ def _compaction_middleware(model, sizes: dict, system_tokens: int, summary_promp
             transcript.add(kind="compaction", at_model_call=calls + 1, action=action, error=error,
                            tokens_before=size, tokens_after=int(after * ratio), ratio=round(ratio, 2),
                            trigger=trigger, hard=hard, seconds=round(dt, 1), messages_before=len(messages),
-                           messages_after=len(new), script=attached, summary=(summary or "")[:6000])
+                           messages_after=len(new), script=attached, summary=(summary or "")[:6000], **made)
             return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *new]}
 
     return LoopCompaction(model, trigger=("tokens", trigger), keep=("tokens", keep), token_counter=estimate_tokens,
@@ -1886,12 +1990,19 @@ def inline_cap_bytes(ctx, system_prompt: str) -> int:
     return int(max(4096, min(MAX_BYTES, 3 * max(sizes["keep"] // 2, int(0.15 * sizes["trigger"])))))
 
 
-def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int) -> dict:
+def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int, compact_at: int,
+                     summary_cap_tokens: Optional[int] = None) -> dict:
     """The compaction thresholds, in estimated tokens of the conversation (the system prompt excluded):
     `hard`, past which the next call would not fit the window with its output limit; `trigger`, 85 % of that or
     `compact_at` less the system prompt, whichever is lower, but never below half of `compact_at` while the window
     allows it; `keep`, the recent part kept verbatim (30 % of `trigger`, at most 12000); `summary_cap` (15 % of
-    `trigger`). A compaction thus ends at about half the trigger.
+    `trigger`, and at most `summary_cap_tokens` when one is given). A compaction thus ends at about half the
+    trigger, or lower with a bounded summary.
+
+    `summary_cap` is the one size the summary reads: the words its prompt asks for (0.6 a token), where its text is
+    cut (3 characters a token), and the number in the loop's start record. `hard`, `trigger` and `keep` do not
+    depend on `summary_cap_tokens`, so a larger `compact_at` with a bound makes compactions rarer and each summary
+    no longer.
 
     The floor: the system prompt grows with the run (the accounts and summaries of earlier steps), and `compact_at`
     less it left a late step of a fleet run 19k tokens of conversation, less than its own 977-line script; the loop
@@ -1902,6 +2013,8 @@ def compaction_sizes(window: int, max_output: Optional[int], system_tokens: int,
     trigger = max(min(4000, hard), min(int(0.85 * hard), conversation))
     keep = max(1000, min(12000, int(0.30 * trigger)))
     summary_cap = max(800, int(0.15 * trigger))
+    if summary_cap_tokens:
+        summary_cap = min(summary_cap, int(summary_cap_tokens))
     return {"hard": hard, "trigger": trigger, "keep": keep, "summary_cap": summary_cap}
 
 
@@ -2043,8 +2156,57 @@ def _model_name(ctx, model) -> str:
     if not name:
         from cmbagent_lg.llms import _DEFAULT_MODEL
         name = _DEFAULT_MODEL
-    sent = getattr(model, "model_name", None) or getattr(model, "model", None)
+    return _named(name, model)
+
+
+def _named(name: str, client) -> str:
+    """A model's configured name, with the id its client sends when that differs."""
+    sent = getattr(client, "model_name", None) or getattr(client, "model", None)
     return name if not isinstance(sent, str) or sent in (name, f"models/{name}") else f"{name} ({sent})"
+
+
+def _summary_sizes(ctx, summary: dict, window: int, out_limit, system_tokens: int, compact_at: int) -> dict:
+    """`compaction_sizes` for a loop whose summary call is `summary` (the record of `summary_client`), with what
+    was decided added to the record's notes.
+
+    The size the summary is asked for is at most `engineer_loop_summary_cap_tokens`, and at most the summary
+    call's output limit when a setting chose that limit (`engineer_loop_summary_max_output_tokens`, or the
+    `max_tokens` of `engineer_loop_summary_model`'s entry): a summary asked for more than its request can return
+    would be cut at the limit every time. A loop with none of the summary settings is asked as before, whatever
+    its output limit."""
+    bound = getattr(ctx, "engineer_loop_summary_cap_tokens", None)
+    sizes = compaction_sizes(window, out_limit, system_tokens, compact_at, bound)
+    limit = summary.get("max_output")
+    if summary.get("chosen") and limit and limit < sizes["summary_cap"]:
+        summary["notes"].append(f"the summary is asked for {limit} tokens, the output limit of its call, instead of "
+                                f"{sizes['summary_cap']}")
+        sizes = compaction_sizes(window, out_limit, system_tokens, compact_at, limit)
+    if summary.get("own"):
+        # The summary request holds the part of the conversation that is summarised: about the trigger.
+        summary["window"] = context_window(ctx, getattr(ctx, "engineer_loop_summary_model", None))
+        room = summary["window"] - int(limit or 0) - 1000
+        if room < sizes["trigger"]:
+            summary["notes"].append(
+                f"the summary model's context window ({summary['window']} tokens: its registry entry's "
+                f"`context_tokens`, else `engineer_loop_context_tokens`) less its output limit leaves {room} tokens, "
+                f"under the compaction trigger ({sizes['trigger']}): a conversation at the trigger may not fit its "
+                "summary request")
+    return sizes
+
+
+def _tokens_by_model(stats: dict, loop_name: str, summary: dict) -> dict:
+    """{model: token split} of every call of the loop: the summary calls under the summary's model when it has a
+    client of its own model, everything else (and every call otherwise) under the loop's. The splits add up to
+    `token_split`."""
+    total = dict(stats.get("token_split") or dict.fromkeys(TOKEN_SPLIT_KEYS, 0))
+    if not summary.get("own"):
+        return {loop_name: total}
+    part = stats["summary_token_split"]
+    out = {loop_name: {k: total[k] - part[k] for k in TOKEN_SPLIT_KEYS}}
+    mine = out.setdefault(summary["model"], dict.fromkeys(TOKEN_SPLIT_KEYS, 0))
+    for k in TOKEN_SPLIT_KEYS:
+        mine[k] += part[k]
+    return out
 
 
 def cache_read_weight(ctx) -> float:
@@ -2102,7 +2264,8 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
              "compaction_tokens": 0, "last_compaction_at": None, "compactions_failed": 0, "dropped": 0,
              "summary_failed_at": None, "stale_usage": set(), "ratio": 1.0, "summary_failures_in_row": 0,
              "shrunk": 0, "budget_tokens": 0, "cache_read_tokens": 0, "summary_calls": 0,
-             "cache_weight": cache_read_weight(ctx)}
+             "summary_retries": 0, "summary_output_cuts": 0,
+             "summary_token_split": dict.fromkeys(TOKEN_SPLIT_KEYS, 0), "cache_weight": cache_read_weight(ctx)}
     limits = {"tool_calls": int(ctx.engineer_loop_max_tool_calls), "deadline": deadline,
               "tokens": int(ctx.engineer_loop_max_tokens), "start": t0, "cache_weight": stats["cache_weight"],
               "model_calls": max_model_calls(ctx)}
@@ -2117,13 +2280,19 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
     # The output limit the requests carry: the loop's setting, else the model's own.
     out_limit = max_out or getattr(model, "max_tokens", None) or 16000
     compact_at = int(getattr(ctx, "engineer_loop_compact_at_tokens", 90000))
-    sizes = compaction_sizes(window, out_limit, system_tokens, compact_at)
+    # The summary call's client (the loop's own unless a setting says otherwise) and the size it is asked for. A
+    # summary model that cannot be built ends the run here, before the loop's first call.
+    summariser, summary = summary_client(ctx, model)
+    sizes = _summary_sizes(ctx, summary, window, out_limit, system_tokens, compact_at)
+    for text in summary["notes"]:
+        print(f"[engineer_loop] step {step_number} attempt {attempt}: {text}", file=sys.stderr, flush=True)
     trigger, keep = sizes["trigger"], sizes["keep"]
     box.set_inline_cap(inline_bytes or inline_cap_bytes(ctx, system_prompt))
     middleware = [
         _control_middleware(box, transcript, notes, limits, stats),
-        _compaction_middleware(model, sizes, system_tokens, Y["summary_prompt"], Y["dropped_history"],
-                               transcript, stats, box.outputs_dir, box=box, script_note=Y["script_after_compaction"]),
+        _compaction_middleware(summariser, sizes, system_tokens, Y["summary_prompt"], Y["dropped_history"],
+                               transcript, stats, box.outputs_dir, box=box, script_note=Y["script_after_compaction"],
+                               summary_model=summary["model"]),
         ModelRetryMiddleware(max_retries=3, retry_on=transient_model_errors() or (Exception,),
                              on_failure="error", initial_delay=5.0, max_delay=60.0),
     ]
@@ -2136,7 +2305,13 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
                    system_tokens=system_tokens, max_output=max_out,
                    reasoning_budget=getattr(ctx, "engineer_loop_reasoning_budget", None),
                    reasoning_control=_reasoning_note(ctx, model, out_limit),
-                   habits=getattr(ctx, "engineer_loop_habits", True))
+                   habits=getattr(ctx, "engineer_loop_habits", True),
+                   # The summary call: its model (the loop's own unless `engineer_loop_summary_model`), the output
+                   # limit its requests carry, the bound on its size, and what the loop decided about them.
+                   summary_model=summary["model"], summary_max_output=summary["max_output"],
+                   summary_cap_tokens=getattr(ctx, "engineer_loop_summary_cap_tokens", None),
+                   **({"summary_window": summary["window"]} if "window" in summary else {}),
+                   summary_notes=list(summary["notes"]))
     final_text, error = "", None
     try:
         out = agent.invoke({"messages": [HumanMessage(user_message)]},
@@ -2175,6 +2350,14 @@ def run_loop(ctx, system_prompt: str, work_dir, step_number: int, attempt: int,
            "compaction_trigger": sizes["trigger"], "compact_at_tokens": compact_at,
            "context_window": window, "system_tokens": system_tokens,
            "summary_calls": stats["summary_calls"], "reread_notes": box.reread_notes,
+           # The summary calls: their model, how many made the empty-answer retry (both requests' tokens are in
+           # every count), how many replies with text ended at the output limit, their tokens split, and every
+           # token of the loop by the model that was asked, for a cost per model when the summary has its own.
+           "summary_model": summary["model"], "summary_retries": stats["summary_retries"],
+           "summary_output_cuts": stats["summary_output_cuts"],
+           "summary_token_split": dict(stats["summary_token_split"]),
+           "summary_cap": sizes["summary_cap"], "summary_max_output": summary["max_output"],
+           "tokens_by_model": _tokens_by_model(stats, _model_name(ctx, model), summary),
            # Only when a run of the step's script was not made again (`Toolbox.unchanged_final_run`).
            **({"reused_final_runs": list(box.reused_final_runs)} if box.reused_final_runs else {}),
            # The model that answered the loop's calls (the loop has no fallback: the configured engineer model).

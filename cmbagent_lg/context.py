@@ -563,6 +563,27 @@ class PlanContext:
     engineer_loop_compact_at_tokens: int = 90000
     # `max_tokens` of each loop call (None: the registry's).
     engineer_loop_max_output_tokens: int | None = 16000
+    # The compaction summary (`loop_engineer._compaction_middleware`): the call that replaces the older part of a
+    # long conversation by a summary. With the three settings below left at None it is made as before: by the
+    # loop's own client, with the loop's request fields and output limit, and asked for 15 % of the compaction
+    # trigger.
+    # The model of the summary call, and of that call only (the loop's turns and its closing account stay on
+    # `engineer_model`): an entry of the endpoint registry or a model a provider serves by name. The call is then
+    # made by a client built for that name with the `summariser` role: the entry's own `max_tokens`, `extra_body`,
+    # `no_thinking` and `timeout`, and its `thinking` fields for `summariser` (else for `coder`);
+    # `engineer_loop_max_output_tokens` and `engineer_loop_reasoning_budget` do not reach it. Its tokens count in the
+    # loop's token budget as before and are also recorded per model. A name that is neither is refused when the
+    # context is built where a registry is set (LLM_ENDPOINTS), and at the first loop otherwise, which ends the run.
+    engineer_loop_summary_model: str | None = None
+    # `max_tokens` of the summary call, whichever client makes it (None: that client's own limit, which is the
+    # loop's when the summary has no model of its own). On a server that counts reasoning as output it must hold the
+    # reasoning and the summary. The summary is never asked for more than this limit: below the size the summary
+    # would be asked for, the asked size is this limit, and the loop's start record says so.
+    engineer_loop_summary_max_output_tokens: int | None = None
+    # An upper bound, in tokens, on the size the summary is asked for and cut at (None: no bound, 15 % of the
+    # compaction trigger as before), so that `engineer_loop_compact_at_tokens` can be raised without the summary
+    # growing with it. The trigger and the part kept verbatim do not depend on it.
+    engineer_loop_summary_cap_tokens: int | None = None
     # The reasoning budget of each loop call, through the model client's own thinking control
     # (`loop_engineer.reasoning_control`): an OpenAI-compatible server's request field (the registry entry's
     # `reasoning_budget_field`, a dotted path, else `reasoning.max_tokens` when the coder's fields carry it, else
@@ -708,6 +729,26 @@ class PlanContext:
                 raise ValueError("PlanContext.%s must be a finite number of seconds >= 0, got %r" % (name, v))
         if self.engineer_mode not in ("one_shot", "loop"):
             raise ValueError("PlanContext.engineer_mode must be 'one_shot' or 'loop', got %r" % (self.engineer_mode,))
+        # The compaction summary's settings are read at a loop's first compaction, which can be hours into a run:
+        # a value the loop cannot use is refused here, where the caller can read why.
+        for name in ("engineer_loop_summary_max_output_tokens", "engineer_loop_summary_cap_tokens"):
+            v = getattr(self, name)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
+                raise ValueError("PlanContext.%s must be None or an integer number of tokens >= 1, got %r" % (name, v))
+        m = self.engineer_loop_summary_model
+        if m is not None and (not isinstance(m, str) or not m.strip()):
+            raise ValueError("PlanContext.engineer_loop_summary_model must be None or a model name, got %r" % (m,))
+        if m is not None and os.environ.get("LLM_ENDPOINTS"):
+            # Checked against the registry only where one is set: a context is also built where it is not (a tool
+            # that reads a run's settings outside the run's environment), and there the loop's start checks it.
+            from cmbagent_lg.llms import model_name_problem
+
+            try:
+                problem = model_name_problem(m)
+            except Exception:  # noqa: BLE001 - an unreadable registry is an error of every model call, not of this field
+                problem = None
+            if problem:
+                raise ValueError("PlanContext.engineer_loop_summary_model %r %s" % (m, problem))
         # A typo here would otherwise surface only at the first image review, whose model call has no handler, and
         # end the run there.
         if self.vlm_thinking_level not in VLM_THINKING_LEVELS:

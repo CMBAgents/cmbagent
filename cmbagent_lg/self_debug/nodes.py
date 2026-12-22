@@ -426,7 +426,10 @@ def _loop_engineer_attempt(state: DebugState, runtime: Runtime[PlanContext], ret
     try:
         res = _loop.run_loop(loop_ctx, system, codebase.parent, n, attempts, logs_dir=_logs_dir(state), step=step,
                              inline_bytes=inline)
-    except Exception as err:  # noqa: BLE001 - classified below; never ends the run
+    except Exception as err:  # noqa: BLE001 - classified below; only a setting no loop can run with ends the run
+        if isinstance(err, _loop.LoopSettingsError):
+            print(f"[engineer] step {n} attempt {attempts}: {err}; the run ends here", file=sys.stderr, flush=True)
+            raise
         if _is_model_error(err):
             return _engineer_model_failure(state, n, attempts, err)
         return _loop_internal_error(state, n, attempts, err, check_entries)
