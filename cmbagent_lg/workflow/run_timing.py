@@ -223,6 +223,11 @@ def loop_done(ctx, work_dir, step: int, attempt: int, res: dict) -> None:
                   "model_calls", "tool_calls", "tokens", "stop", "final_run_state", "token_split",
                   "budget_tokens", "summary_calls", "compaction_trigger", "compact_at_tokens"):
             entry[k] = res.get(k)
+        # The summary calls' own record, from a loop that has one (`loop_engineer.run_loop`).
+        for k in ("summary_model", "summary_retries", "summary_output_cuts", "summary_fallbacks",
+                  "summary_token_split"):
+            if k in res:
+                entry[k] = res[k]
 
         def fn(rec):
             rec["steps"].setdefault(str(step), {}).setdefault("loops", []).append(entry)

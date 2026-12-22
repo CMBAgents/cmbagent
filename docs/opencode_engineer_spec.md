@@ -92,6 +92,11 @@ script (600-1500 lines, some cut at the output limit), an evaluator call and one
   - It never runs on two calls in a row unless the next call would not fit. A failed summary drops the oldest turns
     when the conversation no longer fits.
   - Its time and tokens count in the loop's budgets.
+  - The summary call has three settings, each `None` by default (the loop's own client, its output limit, and
+    15 % of the trigger, as before): `engineer_loop_summary_model` (the model of that call only),
+    `engineer_loop_summary_max_output_tokens` (its output limit) and `engineer_loop_summary_cap_tokens` (an upper
+    bound on its size). A summary model whose request fails is replaced for that summary by the loop's client.
+    `docs/workflow_router.md`, "The summary call's settings".
 - A loop that reaches half its wall time, tool calls or tokens without the step's script is told once to write and
   run it now.
 - Repeated identical tool calls (three in a row) return a note instead of running again; four such refusals in a
