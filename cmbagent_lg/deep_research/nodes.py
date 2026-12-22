@@ -416,16 +416,49 @@ def evaluator_outcome_fields(sub_state: dict) -> dict:
 def run_step(
     state: DeepResearchState, runtime: Runtime[PlanContext]
 ) -> DeepResearchState:
-    """Invoke self_debug for one Step; collect outcome + summary; advance index."""
+    """Invoke self_debug for one Step; collect outcome + summary; advance index.
+
+    The first step of an invoke first settles what an earlier pass's independent review left in the run directory
+    (`workflow.review.at_start`): the fix steps, records and copies of reviews made after steps that now run again are
+    set aside, and, in an invoke that starts from seeded outcomes (a resume), the review that was due and left no
+    record is made and a fix step the run was stopped in is put back in the plan."""
+    settled: dict = {}
+    if not state.get("resume_settled"):
+        settled = {"resume_settled": True}
+        if state.get("work_dir"):
+            from cmbagent_lg.workflow.review import at_start
+
+            settled.update(at_start(state, runtime))
+        halt = settled.pop("resume_halt", None)
+        review_made = settled.pop("resume_review_made", False)
+        state = {**state, **settled}
+        if halt:
+            # A fix step may have been stopped half way and could not be put back: no step starts on those outputs.
+            n = state.get("step_index", 1)
+            plan = state["plan"]
+            step = plan.sub_tasks[n - 1] if 1 <= n <= len(plan.sub_tasks) else None
+            return {**settled, **_not_started(state, runtime, plan, step, n, halt, "review_resume_failed")}
+        if review_made and _deadline_gate(state, runtime, "run_step") != "run_step":
+            # The review made at the resume took the time the next step needs, or found something the workflow
+            # deadline leaves no time to fix: no step starts, and the run goes to `deadline_stop` as it does after
+            # the review node, where this gate stands in a run that was not stopped.
+            return settled
+    return {**settled, **_run_step(state, runtime)}
+
+
+def _run_step(state: DeepResearchState, runtime: Runtime[PlanContext]) -> DeepResearchState:
     plan = state["plan"]
     n = state.get("step_index", 1)
     # A restart index past the end of the plan used to surface as a bare
     # `IndexError: list index out of range` with no traceback reaching the operator.
-    # Say which numbers disagree; the caller re-plans rather than resuming blind.
+    # Say which numbers disagree: the state is not one this plan's run can have left.
     if not 1 <= n <= len(plan.sub_tasks):
+        given = len(state.get("step_outcomes") or [])
         raise ValueError(
-            f"cannot start at step {n}: this plan has {len(plan.sub_tasks)} step(s). "
-            "The restart point and the plan disagree -- re-plan instead of resuming."
+            f"cannot start at step {n}: this plan has {len(plan.sub_tasks)} step(s), and {given} outcome(s) of "
+            "completed steps were given with it. The restart point and the plan disagree: the step to start at was "
+            "taken from another plan than the one passed here (a run record whose plan changed after the plan "
+            "passed here was written, for example). No step was run."
         )
     step = plan.sub_tasks[n - 1]
 
@@ -447,6 +480,13 @@ def run_step(
             from cmbagent_lg.workflow.review import record_files_before
 
             record_files_before(state.get("work_dir"))
+
+    if _is_review_step(step) and state.get("work_dir"):
+        # A review's fix step starts from the copy taken before it, whatever an earlier pass stopped inside the step
+        # left behind; without that copy it does not start.
+        stopped = _start_fix_step(state, runtime, plan, step, n)
+        if stopped is not None:
+            return stopped
 
     # Step banner — the interleaved [time]/[escalation] lines from the nested
     # sub-graph run otherwise blur step boundaries together.
@@ -536,6 +576,90 @@ def run_step(
     out = _step_result(state, runtime, plan, step, n, sub_state, reassigned, started=started)
     out.update(deadline_out)
     return out
+
+
+def _start_fix_step(state, runtime, plan, step, n: int):
+    """Before a review's fix step runs: what an earlier pass left under its step number is moved aside
+    (`_set_aside_interrupted`) and the outputs are made equal to the copy taken before the step
+    (`review.before_fix_step`). None when the step can run.
+
+    Only for the fix step whose round the state names (`fix_copy_round`): the review node took its copy in this
+    invoke, or the invoke starts at the step or put it back (`review.at_start`). Its copy is then that of the outputs
+    this pass has. Any other fix step runs on the outputs as they are, with nothing moved or put back: a copy that is
+    not this pass's holds another pass's outputs. (`review.at_start` takes such steps out of the plan, so none is
+    expected here.)
+
+    When the copy is not the round's (`review.copy_of_round`) the step does not run and nothing is moved or changed:
+    the state update of a step that failed, whose reason says so (the review node then leaves it failed and the run
+    halts)."""
+    from cmbagent_lg.workflow.review import before_fix_step, copy_of_round, fix_round
+
+    wd = state["work_dir"]
+    k = fix_round(plan, n)
+    if state.get("fix_copy_round") != k:
+        print(f"[deep_research] step {n} checks the findings of review {k}, which this pass neither made nor was "
+              "resumed in: it runs on the outputs as they are, and nothing is put back from "
+              f"logs/pre_review_{k}/", file=sys.stderr, flush=True)
+        return None
+    if copy_of_round(wd, k, n - 1) is None:
+        _set_aside_interrupted(wd, n)
+    res = before_fix_step(wd, plan, n)
+    if "error" not in res:
+        return None
+    reason = (f"the step that checks the findings of review {res['round']} did not start: {res['error']}. Without "
+              f"the copy of the outputs that review {res['round']} read (logs/pre_review_{res['round']}/) nothing "
+              "shows whether the outputs are those or were changed by an earlier pass of this step that was "
+              "stopped, so they are left as they are and no result is written from them")
+    return _not_started(state, runtime, plan, step, n, reason, "review_copy_missing")
+
+
+def _not_started(state, runtime, plan, step, n: int, reason: str, flag: str) -> dict:
+    """The state update of step `n` when it may not start: a failed outcome with `reason` and `flag`, its summary,
+    and the run record. The run then halts at it."""
+    print(f"[deep_research] step {n}: {reason}", file=sys.stderr, flush=True)
+    outcome = {"step_number": n, "fulfilled": False, "reason": reason, flag: True}
+    head = f"### Step {n} ({step.sub_task_agent}): {step.sub_task}" if step is not None else f"### Step {n}"
+    new_summaries = state.get("step_summaries", []) + [f"{head}\n\n(not started: {reason})"]
+    new_outcomes = state.get("step_outcomes", []) + [outcome]
+    _checkpoint(state.get("work_dir"), plan, new_outcomes, new_summaries, ctx=_context(runtime))
+    return {"step_summaries": new_summaries, "step_outcomes": new_outcomes, "step_index": n + 1}
+
+
+def _set_aside_interrupted(work_dir, n: int) -> int:
+    """Before a review's fix step starts under step number `n`: what is on disk under that number (the scripts and
+    run logs in `codebase/`, the loop transcripts, accounts, verdicts and records in `logs/`) is moved to
+    `logs/step_N_interrupted_<time>/`. A fix step is new at its number, so in a run that goes from the review to the
+    step there is nothing to move; what is found was left by a pass of the step that was stopped (or by another step
+    that held the number), and none of it may be read as this pass's transcript, account or verdict. Nothing is
+    deleted. The number of entries moved."""
+    import shutil
+    import time as _time
+
+    wd = Path(work_dir)
+    cb, logs = wd / "codebase", wd / "logs"
+    kept = re.compile(rf"step_{n}_(try_\d+|interrupted_.+|scratch)$")
+    found = [p for pat in (f"step_{n}.*", f"step_{n}_failure_*", f"step_{n}_bypassed_*", f"step_{n}_bounced_*")
+             for p in cb.glob(pat)] if cb.is_dir() else []
+    found += [p for p in logs.glob(f"step_{n}_*") if not kept.match(p.name)] if logs.is_dir() else []
+    if not found:
+        return 0
+    dest = logs / f"step_{n}_interrupted_{_time.strftime('%Y%m%d-%H%M%S')}"
+    k = 1
+    while dest.exists():                     # two passes within a second: never onto the earlier one
+        k += 1
+        dest = logs / f"step_{n}_interrupted_{_time.strftime('%Y%m%d-%H%M%S')}_{k}"
+    moved = 0
+    for p in found:
+        target = dest / "codebase" / p.name if p.parent == cb else dest / p.name
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), str(target))
+            moved += 1
+        except OSError as e:
+            print(f"[deep_research] could not set aside {p.name}: {e}", file=sys.stderr, flush=True)
+    print(f"[deep_research] step {n}: {moved} file(s) an earlier pass left under this step's number moved to "
+          f"logs/{dest.name}/", file=sys.stderr, flush=True)
+    return moved
 
 
 def _write_workflow_record(work_dir, plan, ctx) -> None:

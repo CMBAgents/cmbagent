@@ -82,8 +82,10 @@ def _capture_run_step(monkeypatch, tmp_path, ctx, agent="engineer"):
     plan = Plan(sub_tasks=[Step(sub_task="a", sub_task_agent="engineer", bullet_points=["x"]),
                            Step(sub_task="b", sub_task_agent="engineer", bullet_points=["y"]),
                            Step(sub_task="c", sub_task_agent=agent, bullet_points=["z"])])
+    # A step in the middle of an invoke, not the first step of a resumed one (which would settle the review first).
     state = {"plan": plan, "step_index": 3, "work_dir": str(tmp_path), "step_summaries": [eng_block(1), eng_block(2)],
-             "step_outcomes": [{"step_number": 1, "fulfilled": True}, {"step_number": 2, "fulfilled": True}]}
+             "step_outcomes": [{"step_number": 1, "fulfilled": True}, {"step_number": 2, "fulfilled": True}],
+             "resume_settled": True}
     dr.run_step(state, SimpleNamespace(context=ctx))
     return seen["previous_steps_execution_summary"]
 

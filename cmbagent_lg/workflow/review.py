@@ -2135,7 +2135,11 @@ def _covered_files(wd: Path) -> list:
 def backup_outputs(work_dir, name: str) -> dict:
     """Copy the outputs a step may change (`_covered_files`) to `logs/<name>/` with the list of them, so the run
     directory can be made equal to them again if the step fails. {"files": n} or {"skipped": why} (more than
-    `_BACKUP_MAX_BYTES`, or a copy that failed)."""
+    `_BACKUP_MAX_BYTES`, or a copy that failed).
+
+    A copy an earlier pass left under the same name is removed first, and `list.json` is written last: a directory
+    with a `list.json` is then a whole copy taken by the call that wrote it, never an earlier pass's list over a copy
+    that was stopped half way."""
     wd = Path(work_dir)
     files = _covered_files(wd)
     total = sum(p.stat().st_size for p in files)
@@ -2143,7 +2147,11 @@ def backup_outputs(work_dir, name: str) -> dict:
         return {"skipped": f"the outputs hold {total} bytes, more than the {_BACKUP_MAX_BYTES} a backup may take"}
     dest = wd / "logs" / name
     try:
-        dest.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        elif dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
         for p in files:
             target = dest / "files" / p.relative_to(wd)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2215,6 +2223,314 @@ def restore_outputs(work_dir, name: str) -> dict:
 def _restore_outputs(work_dir, k: int) -> dict:
     """Make the outputs equal to the backup taken before review step K (`restore_outputs`)."""
     return restore_outputs(work_dir, f"pre_review_{k}")
+
+
+# ── a run resumed around the review ──────────────────────────────────────
+#
+# The graph state ends with its process. A caller that resumes a run seeds the plan, the outcomes and the summaries
+# of the completed steps and names the step to start at; what the review had done by then is read from what it left
+# in the run directory: the fix steps in the plan, `logs/review_round_K.json` and the copies `logs/pre_review_K/`.
+#
+# A record, a copy or a fix step is of this pass only while the steps it was made after stay as they are. An invoke
+# that starts at step S runs S and the steps after it again: a review made after step S or a later one read outputs
+# that are about to be replaced, so its record and its copy are moved aside and its fix step leaves the plan
+# (`_drop_later_rounds`). What stays was made after a step before S. A fix step then starts from its copy only when
+# the state names its round (`fix_copy_round`): the copy was taken by the review node in this invoke, or the invoke
+# starts at that step or puts it back, with a copy that is that round's (`copy_of_round`).
+
+
+def fix_round(plan, n: int) -> int:
+    """The review round whose findings the fix step at plan position `n` checks: the review steps of the plan up to
+    and including it. The copy of the outputs taken before that step is `logs/pre_review_<round>/`."""
+    return sum(1 for s in plan.sub_tasks[:n] if getattr(s, "kind", None) == "review")
+
+
+def _round_record(logs: Path, k: int) -> Optional[dict]:
+    try:
+        rec = json.loads((logs / f"review_round_{k}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def copy_of_round(work_dir, k: int, after_step: int) -> Optional[tuple]:
+    """None when `logs/pre_review_K/` is the copy of the outputs taken for the fix step of review round `k`, made
+    after step `after_step`; else (kind, why) it cannot be taken for that. The kind is "none" when there is no whole
+    copy (its `list.json`, written last, is missing: the round was stopped before the copy was whole, so its fix step
+    cannot have started) and "other" when there is a whole copy that is not shown to be this round's.
+
+    The round writes its record, then takes the copy, then notes the copy in the record (`outputs_copy`). So a whole
+    copy is that round's when the round's record, a review after that step, notes it or, for a record written
+    before the note existed, is not newer than the copy's `list.json`. Such a record that a failed fix step wrote to
+    afterwards (`after_failed_fix`) is newer than the copy for that reason, and the step it names ran from the copy.
+    A copy an earlier pass left, under a record this pass wrote before it was stopped, fails the test: restored, it
+    would put that pass's outputs over this one's. So does the round's own copy in a directory whose files lost their
+    times (a copy of the run directory): the two cannot be told apart, and neither is assumed."""
+    from cmbagent_lg.workflow import fix_guard
+
+    logs = Path(work_dir) / "logs"
+    name = f"logs/pre_review_{k}/"
+    if k not in fix_guard.copies(work_dir):
+        return "none", f"{name} holds no complete copy of the outputs from before it"
+    rec = _round_record(logs, k)
+    if rec is None:
+        return "other", (f"logs/review_round_{k}.json is missing or unreadable, so nothing shows that {name} was "
+                         "taken for this round and not by an earlier pass")
+    if rec.get("after_step") != after_step:
+        return "other", (f"logs/review_round_{k}.json is of a review after step {rec.get('after_step')}, not after "
+                         f"step {after_step}, so {name} is not the copy of the outputs from before this step")
+    if rec.get("outputs_copy") or rec.get("after_failed_fix"):
+        return None
+    try:
+        older = (logs / f"pre_review_{k}" / "list.json").stat().st_mtime_ns < \
+            (logs / f"review_round_{k}.json").stat().st_mtime_ns
+    except OSError as e:
+        return "other", f"{name} could not be compared with the round's record ({e})"
+    if older:
+        return "other", (f"{name}list.json is older than logs/review_round_{k}.json, and the round takes its copy "
+                         "after it writes its record: either an earlier pass left this copy and the round was "
+                         "stopped before it took its own, or the files' times were changed since (a copied run "
+                         "directory)")
+    return None
+
+
+def before_fix_step(work_dir, plan, n: int) -> dict:
+    """Called before the fix step at plan position `n` starts, when its round's copy belongs to this pass (the state's
+    `fix_copy_round`): the outputs are made equal to the copy taken before it (`restore_outputs` of `pre_review_K`, K
+    from `fix_round`). In a run that goes from the review to the step nothing differs from the copy and nothing is
+    changed; in a run that was stopped inside the step and is resumed at it, what the stopped step had written or
+    removed is undone, so a fix step never starts from a half-applied fix. `restore_outputs`'s result with "round";
+    {"round", "error": why} when the copy is not that round's (`copy_of_round`): the step must not run, nothing shows
+    which version the outputs are."""
+    k = fix_round(plan, n)
+    no_copy = copy_of_round(work_dir, k, n - 1)
+    if no_copy:
+        return {"round": k, "error": no_copy[1]}
+    res = restore_outputs(work_dir, f"pre_review_{k}")
+    if "error" not in res and (res.get("restored") or res.get("removed")):
+        print(f"[independent_review] step {n} checks the findings of review {k}: the outputs were made equal to the "
+              f"copy taken before it ({res['restored']} file(s) put back, {len(res['removed'])} removed)",
+              file=sys.stderr, flush=True)
+    return {"round": k, **res}
+
+
+def _aside(logs: Path, paths: list) -> Optional[Path]:
+    """Move `paths` (files or directories of `logs/`) to a new `logs/earlier_run_<time>/`, never onto something set
+    aside before. The directory, or None when nothing was moved. Nothing is deleted."""
+    if not paths:
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest, i = logs / f"earlier_run_{stamp}", 1
+    while any((dest / p.name).exists() for p in paths):
+        i += 1
+        dest = logs / f"earlier_run_{stamp}_{i}"
+    moved = 0
+    for p in paths:
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), str(dest / p.name))
+            moved += 1
+        except OSError as e:
+            print(f"[independent_review] could not set aside {p.name}: {e}", file=sys.stderr, flush=True)
+    return dest if moved else None
+
+
+def _drop_later_rounds(state, ctx) -> dict:
+    """At the first step of an invoke that starts at step S: what the review left for a step that now runs again is
+    not this pass's.
+
+    - A fix step after position S leaves the plan, and the run record is written without it. The step before it runs
+      again in this invoke, so its findings describe outputs that will be replaced, and its copy `pre_review_K` holds
+      them: run as it stood, the step restored that copy over the new outputs, or checked findings on code that had
+      changed. The review is made again after the last engineer step, as in a first pass. The script and logs the
+      step left under its number are moved aside (`nodes._set_aside_interrupted`), so the review made again does not
+      read its script as this pass's code.
+    - A round record of a review after step S or a later one, and every copy `pre_review_K` that is neither that of a
+      fix step the plan keeps nor that of the round due next, when its record is of a review before S with findings
+      to apply (the step `at_resume` may put back), are moved to `logs/earlier_run_<time>/`. The copies left are
+      then those of this pass's rounds, which is what the choice of a version after a failed fix step and the check
+      for lost numbers read them as (`fix_guard`).
+
+    A fix step at position S itself stays: the invoke starts at it, and nothing before it runs again. The state update
+    ({} when the plan is unchanged)."""
+    plan, s = state.get("plan"), int(state.get("step_index", 1) or 1)
+    if plan is None or not state.get("work_dir"):
+        return {}
+    tasks = list(plan.sub_tasks)
+    dropped = [i for i, t in enumerate(tasks, 1) if i > s and getattr(t, "kind", None) == "review"]
+    kept_rounds = sum(1 for i, t in enumerate(tasks, 1) if i <= s and getattr(t, "kind", None) == "review")
+    logs = Path(state["work_dir"]) / "logs"
+    stale, valid = [], set(range(1, kept_rounds + 1))
+    for p in sorted(logs.glob("review_round_*.json")) if logs.is_dir() else []:
+        tail = p.stem.rsplit("_", 1)[1]
+        rec = _round_record(logs, int(tail)) if tail.isdigit() else None
+        after = rec.get("after_step") if rec else None
+        if not isinstance(after, int) or isinstance(after, bool):
+            continue
+        if after >= s:
+            stale.append(p)
+        elif int(tail) == kept_rounds + 1 and rec.get("verdict") == "findings" and not rec.get("not_applied"):
+            valid.add(int(tail))
+    for p in sorted(logs.glob("pre_review_*")) if logs.is_dir() else []:
+        tail = p.name.rsplit("_", 1)[1]
+        if tail.isdigit() and int(tail) not in valid:
+            stale.append(p)
+    dest = _aside(logs, stale)
+    if dest is not None:
+        print(f"[independent_review] started at step {s}: {len(stale)} review record(s) and cop(ies) of the outputs "
+              f"that are not of a review this pass keeps (made after step {s} or a later one, which runs again, or "
+              f"left without such a record) moved to logs/{dest.name}/", file=sys.stderr, flush=True)
+    if not dropped:
+        return {}
+    new_plan = plan.model_copy(update={"sub_tasks": [t for i, t in enumerate(tasks, 1) if i not in dropped]})
+    _checkpoint_plan(state, ctx, new_plan)
+    from cmbagent_lg.deep_research.nodes import _set_aside_interrupted
+
+    for i in dropped:
+        _set_aside_interrupted(state["work_dir"], i)
+    print(f"[independent_review] started at step {s}: plan step(s) {', '.join(str(i) for i in dropped)} checked the "
+          "findings of a review an earlier pass made; the steps before them run again, so those findings are of "
+          "outputs that will be replaced, and the step(s) were taken out of the plan. The review is made again after "
+          "the last engineer step", file=sys.stderr, flush=True)
+    return {"plan": new_plan}
+
+
+def at_start(state, runtime) -> dict:
+    """The state update the first step of an invoke makes before it runs (`deep_research.nodes.run_step`):
+
+    - what an earlier pass's review left for steps that run again is set aside (`_drop_later_rounds`);
+    - a fix step the invoke starts at is one the run was stopped in: its round is named (`fix_copy_round`), so it
+      starts from the copy taken before it;
+    - a run that starts from seeded outcomes settles what it owes the review (`at_resume`).
+
+    Two keys are for the caller alone and are not state: `resume_halt` (why no step may start: the outputs may hold a
+    half-applied fix and the step that checks the findings could not be put back) and `resume_review_made` (a review
+    call was made, which took time). Never raises."""
+    out: dict = {}
+    try:
+        out.update(_drop_later_rounds(state, runtime.context))
+    except Exception as e:  # noqa: BLE001 - a record and a check, never a cause of failure
+        print(f"[independent_review] the earlier pass's review files were not set aside ({type(e).__name__}: "
+              f"{_redact(e)[:300]})", file=sys.stderr, flush=True)
+    state = {**state, **out}
+    try:
+        plan, s = state.get("plan"), int(state.get("step_index", 1) or 1)
+        if plan is not None and 1 <= s <= len(plan.sub_tasks) and getattr(plan.sub_tasks[s - 1], "kind", None) == "review":
+            out["fix_copy_round"] = fix_round(plan, s)
+    except Exception:  # noqa: BLE001
+        pass
+    if state.get("step_outcomes"):
+        out.update(at_resume(state, runtime))
+    return out
+
+
+# An outcome with one of these was settled by the pass that wrote it: no review is made for it at a resume. A step the
+# workflow deadline cut is among them: the review node makes no review after one (`_independent_review`).
+_SETTLED = ("review_step_failed", "review_unavailable", "review_skipped", "review_findings_unapplied", "deadline_cut")
+
+
+def at_resume(state, runtime) -> dict:
+    """The state update a run owes the review when it starts from seeded outcomes and no count of the reviews done
+    (a resume), before its first step. Nothing when the step to start at is not the one after the last engineer step
+    with reviews left (`_due`), or when the pass that wrote the last outcome settled its reviews (`_SETTLED`).
+    Otherwise round K, the first one the plan holds no fix step for, was due after the last completed step, and its
+    record says how far it got:
+
+    - no record (the run was stopped before the review, or during its calls): the review is made now, as the node
+      makes it, so a fix step it inserts is the step that runs next (`resume_review_made`);
+    - findings, the round's copy `logs/pre_review_K/` (`copy_of_round`), and no fix step in the plan (a run record
+      written before the step was inserted, or a plan the caller took from elsewhere): the fix step is put back from
+      the record's `findings_sent` and the run record written; `before_fix_step` then makes the outputs equal to the
+      copy;
+    - findings and no whole copy: the run was stopped before the copy was whole, so the fix step never started; the
+      round is recorded as not applied and the run goes on with the outputs as the review read them;
+    - findings and a whole copy that is not shown to be the round's (`copy_of_round`, "other"): the fix step may or
+      may not have started, and the copy may or may not hold this pass's outputs. Neither is guessed: no step starts
+      (`resume_halt`), and the reason says what to change for either case;
+    - any other record (ok, no verdict, skipped, not applied, or a record of another step): the round is settled.
+
+    Never raises. An error while this is settled is no reason to stop a run whose outputs are as an accepted step left
+    them. They may not be when the round due has a record and a copy directory: its fix step may have started and
+    been stopped, and a report written then would be written over a half-applied fix. In that case the error comes
+    back as `resume_halt` as well, and the caller starts no step."""
+    try:
+        return _at_resume(state, runtime)
+    except Exception as e:  # noqa: BLE001 - the review is a record and a check, never a cause of failure
+        what = f"{type(e).__name__}: {_redact(e)[:300]}"
+        k = _round_with_a_copy(state)
+        if k is None:
+            print(f"[independent_review] the review's state could not be read at the resume ({what}); the run goes "
+                  "on from the seeded state", file=sys.stderr, flush=True)
+            return {}
+        return {"resume_halt": (
+            f"review {k} left a record and a copy of the outputs (logs/review_round_{k}.json, logs/pre_review_{k}/), "
+            f"so the step that checks its findings may have started and been stopped, and it could not be put back "
+            f"in the plan ({what}). The outputs may hold a half-applied fix: they are left as they are and no result "
+            "is written from them")}
+
+
+def _round_with_a_copy(state) -> Optional[int]:
+    """The round due next (one more than the plan's fix steps) when `logs/` holds both a record and a copy directory
+    for it, else None. Never raises."""
+    try:
+        k = sum(1 for s in state["plan"].sub_tasks if getattr(s, "kind", None) == "review") + 1
+        logs = Path(state["work_dir"]) / "logs"
+        return k if (logs / f"review_round_{k}.json").is_file() and (logs / f"pre_review_{k}").is_dir() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _at_resume(state, runtime) -> dict:
+    ctx = runtime.context
+    plan, outcomes = state.get("plan"), state.get("step_outcomes") or []
+    if plan is None or not outcomes or state.get("review_rounds_done") is not None:
+        return {}
+    n = _due(state, ctx)
+    last = outcomes[-1]
+    if n is None or not isinstance(last, dict) or last.get("step_number") not in (None, n):
+        return {}
+    if any(last.get(key) for key in _SETTLED):
+        return {}
+    k = rounds_done(state) + 1
+    rounds = int(getattr(ctx, "review_rounds", 2))
+    logs = Path(state["work_dir"]) / "logs"
+    path = logs / f"review_round_{k}.json"
+    rec = _round_record(logs, k)
+    if rec is None:
+        if n >= len(plan.sub_tasks):
+            return {}                   # no step of the plan to start at: the caller's restart point is not the plan's
+        print(f"[independent_review] resumed at step {n + 1}: review {k} was due after step {n} and left no record "
+              "(the run was stopped before it or during it); it is made now", file=sys.stderr, flush=True)
+        out = dict(independent_review(state, runtime) or {})
+        out.pop("review_inserted", None)        # the adaptive review of the fix step itself is not skipped
+        out["resume_review_made"] = True
+        return out
+    if rec.get("after_step") != n:
+        return {}
+    findings = rec.get("findings_sent")
+    if rec.get("verdict") != "findings" or rec.get("not_applied") or not isinstance(findings, list) or not findings:
+        return {"review_rounds_done": rounds}
+    no_copy = copy_of_round(state["work_dir"], k, n)
+    if no_copy and no_copy[0] == "none":
+        why = f"the run was stopped before the step that checks these findings started: {no_copy[1]}"
+        _note_round(logs, k, {"not_applied": why})
+        print(f"[independent_review] resumed at step {n + 1}: review {k}'s findings are recorded and not applied "
+              f"({why})", file=sys.stderr, flush=True)
+        return {"review_rounds_done": rounds}
+    if no_copy:
+        return {"resume_halt": (
+            f"review {k} after step {n} had {len(findings)} finding(s) and the plan holds no step that checks them, "
+            f"and {no_copy[1]}. In the first case no step that checks the findings started and the outputs are as "
+            "the review read them; in the second that step may have been stopped half way, and the copy is the "
+            "version to start it from. Which it is is not guessed: the outputs are left as they are and no result is "
+            f"written from them. To go on without the check, remove logs/pre_review_{k}/; to run the check from "
+            f"that copy, set the time of logs/pre_review_{k}/list.json to now; then resume")}
+    new_plan = _with_fix_step(plan, n, findings)
+    _checkpoint_plan(state, ctx, new_plan)
+    print(f"[independent_review] resumed at step {n + 1}: review {k} after step {n} had {len(findings)} finding(s) "
+          "and the plan held no step that checks them (the run was stopped before that step ended); the step is put "
+          f"back as step {n + 1} from logs/{path.name}", file=sys.stderr, flush=True)
+    return {"plan": new_plan, "review_rounds_done": k, "fix_copy_round": k}
 
 
 def _findings_unapplied(state, ctx, n: int, k: int, findings: list, cleared: dict) -> dict:
@@ -2403,6 +2719,10 @@ def _independent_review(state, runtime):
         return {}                         # the workflow deadline cut the step: its outputs were already settled
     if (plan is not None and outcomes and not outcomes[-1].get("fulfilled") and state.get("work_dir")
             and 1 <= n_last <= len(plan.sub_tasks) and getattr(plan.sub_tasks[n_last - 1], "kind", None) == "review"):
+        if outcomes[-1].get("review_copy_missing"):
+            # The fix step did not start because its copy is not its round's (`before_fix_step`): it changed nothing,
+            # and putting a copy back would be putting back the one that was refused. The step stays failed.
+            return {"review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
         return _after_failed_review_step(state, ctx)
     try:
         return _review_round(state, ctx)
@@ -2547,9 +2867,33 @@ def _record_partial(state, cleared: dict, partial: dict, ctx=None) -> dict:
     return {"step_outcomes": outcomes, "review_partial": bool(partial.get("review_partial"))}
 
 
-def _review_round(state, ctx):
+def fix_step(findings: list):
+    """The engineer step that checks a review's findings, fixes what it confirms and refutes the rest."""
     from cmbagent_lg.planning.schemas import Step
 
+    return Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer", kind="review",
+                bullet_points=list(WORKFLOW_YAML["review_bullets"]) + format_findings(findings))
+
+
+def _with_fix_step(plan, n: int, findings: list):
+    """`plan` with the fix step for `findings` right after its step `n` (the reviewed one)."""
+    tasks = list(plan.sub_tasks)
+    tasks.insert(n, fix_step(findings))
+    return plan.model_copy(update={"sub_tasks": tasks})
+
+
+def _checkpoint_plan(state, ctx, plan, outcomes=None) -> None:
+    """Write the run record for `plan` with the outcomes and summaries the state holds. Never raises."""
+    try:
+        from cmbagent_lg.deep_research.nodes import _checkpoint
+
+        _checkpoint(state.get("work_dir"), plan, list(outcomes or state.get("step_outcomes") or []),
+                    list(state.get("step_summaries") or []), ctx=ctx)
+    except Exception:  # noqa: BLE001 - a record, never a cause of failure
+        pass
+
+
+def _review_round(state, ctx):
     n = _due(state, ctx)
     if n is None:
         return {}
@@ -2644,10 +2988,10 @@ def _review_round(state, ctx):
               flush=True)
         _note_round(logs, k, {"not_applied": backup["skipped"]})
         return {**cleared, "review_rounds_done": int(getattr(ctx, "review_rounds", 2))}
-    plan = state["plan"]
-    step = Step(sub_task=WORKFLOW_YAML["review_step"].strip(), sub_task_agent="engineer", kind="review",
-                bullet_points=list(WORKFLOW_YAML["review_bullets"]) + format_findings(findings))
-    tasks = list(plan.sub_tasks)
-    tasks.insert(n, step)
-    return {**cleared, "plan": plan.model_copy(update={"sub_tasks": tasks}), "review_rounds_done": k,
-            "review_inserted": True}
+    # The copy is whole and was taken for this round: said in the round's record (`copy_of_round`).
+    _note_round(logs, k, {"outputs_copy": {"name": f"pre_review_{k}", "files": backup.get("files")}})
+    new_plan = _with_fix_step(state["plan"], n, findings)
+    # The run record holds the plan with the fix step from here on, as it does after every other change of the plan:
+    # a run stopped inside the fix step is then resumed at that step, not at the step after it.
+    _checkpoint_plan(state, ctx, new_plan, cleared.get("step_outcomes"))
+    return {**cleared, "plan": new_plan, "review_rounds_done": k, "review_inserted": True, "fix_copy_round": k}

@@ -62,6 +62,13 @@ class DeepResearchState(TypedDict, total=False):
     # named).
     review_rounds_done: int
     review_inserted: bool
+    # Set by the first step of an invoke: what an earlier pass's review left in the run directory has been settled
+    # (`review.at_start`), once.
+    resume_settled: bool
+    # The review round whose copy of the outputs (`logs/pre_review_K/`) is this pass's: the review node took it in
+    # this invoke, or the invoke starts at that round's fix step or put it back. Only that fix step starts from its
+    # copy (`nodes._start_fix_step`).
+    fix_copy_round: int
     review_unavailable: bool
     review_partial: bool
 
