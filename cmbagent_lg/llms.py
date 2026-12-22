@@ -461,6 +461,13 @@ def _role_thinking(e: dict, role: str | None):
     return fields.get(_THINKING_FALLBACK.get(role))
 
 
+# The run-metadata key under which a registry client names its entry. A callback that records calls per model (a
+# cost record, a trace) otherwise sees only the id the request carries (the entry's `model`), which several
+# entries of one served model share: the calls of an entry with other request fields or another price could not be
+# told from the calls of the first entry of that id.
+ENDPOINT_METADATA_KEY = "llm_endpoint"
+
+
 # A reply with status 200 whose body is not JSON (a gateway returned 22 bytes and no usage, and the loop's call
 # raised JSONDecodeError, which ended its attempt) is sent once more after this pause; a second such reply raises.
 NON_JSON_RETRY_PAUSE_S = 5.0
@@ -584,8 +591,10 @@ def _compat_model(name: str, e: dict, temperature, role: str | None = None):
             return _with_length_retry(first | strict, second, label=label, note=note, retry_mode=mode)
 
     _method = method
+    # The entry's name travels with every call of the client as run metadata (`ENDPOINT_METADATA_KEY`): it is given
+    # to the callbacks of the run and is no part of the request.
     kw = {"model": e.get("model") or name, "base_url": e["base_url"], "api_key": endpoint_api_key(e),
-          "stream_usage": True}
+          "stream_usage": True, "metadata": {ENDPOINT_METADATA_KEY: name}}
     t = e.get("temperature", temperature)
     if t is not None:
         kw["temperature"] = t

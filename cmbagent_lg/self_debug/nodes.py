@@ -490,6 +490,16 @@ def _add_loop_totals(totals: Optional[dict], res: dict) -> dict:
         t["reused_final_run_s"] = round(float(t.get("reused_final_run_s", 0.0))
                                         + sum(float(r.get("seconds") or 0) for r in reused), 1)
     t["compact_at_tokens"] = res.get("compact_at_tokens")
+    if "tokens_by_model" in res or "tokens_by_model" in t:
+        # From a loop that records its summary calls (`loop_engineer.run_loop`): the step's tokens by the model that
+        # was asked, and how its summary calls went.
+        by_model = t["tokens_by_model"] = {m: dict(v) for m, v in (t.get("tokens_by_model") or {}).items()}
+        for m, split in (res.get("tokens_by_model") or {}).items():
+            mine = by_model.setdefault(m, {})
+            for k, v in (split or {}).items():
+                mine[k] = mine.get(k, 0) + int(v or 0)
+        for k in ("summary_retries", "summary_output_cuts", "summary_fallbacks"):
+            t[k] = int(t.get(k) or 0) + int(res.get(k) or 0)
     use = res.get("data_pack")
     if isinstance(use, dict) and "name" in use:
         # Only with a data pack: the step's totals of before otherwise.

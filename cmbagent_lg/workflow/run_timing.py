@@ -224,7 +224,8 @@ def loop_done(ctx, work_dir, step: int, attempt: int, res: dict) -> None:
                   "budget_tokens", "summary_calls", "compaction_trigger", "compact_at_tokens"):
             entry[k] = res.get(k)
         # The summary calls' own record, from a loop that has one (`loop_engineer.run_loop`).
-        for k in ("summary_model", "summary_retries", "summary_output_cuts", "summary_token_split"):
+        for k in ("summary_model", "summary_retries", "summary_output_cuts", "summary_fallbacks",
+                  "summary_token_split"):
             if k in res:
                 entry[k] = res[k]
 

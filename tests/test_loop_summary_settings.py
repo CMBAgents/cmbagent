@@ -16,8 +16,10 @@ computed with this file's `base_scenario` on the commit before the settings exis
 
 The records: the compaction record says which model made the summary, why its reply ended, whether it was cut at the
 output limit or at its size, whether the empty-answer retry fired, and the tokens and seconds of every request; the
-first reply of an empty-answer retry, which nothing counted, is in the token budget. The model server is a stub
-(`Server`, in the place of `ChatOpenAI._generate`); no network.
+first reply of an empty-answer retry, which nothing counted, is in the token budget. A summary model whose request
+fails is replaced for that summary by the loop's client, so it costs a loop no history. Every call of a registry
+client names its entry in the run metadata, for a cost record per entry. The model server is a stub (`Server`, in
+the place of `ChatOpenAI._generate`); no network.
 
     PYTHONPATH=. python -m pytest tests/test_loop_summary_settings.py
 """
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -223,11 +226,14 @@ def test_the_cap_reaches_the_word_count_the_cut_and_the_start_record(tmp_path, m
 
 
 @pytest.mark.parametrize("field", ["engineer_loop_summary_cap_tokens", "engineer_loop_summary_max_output_tokens"])
-@pytest.mark.parametrize("value", [0, -5, True, 2.5, "4000"])
-def test_a_size_that_is_not_a_positive_integer_is_refused_when_the_context_is_built(field, value):
-    with pytest.raises(ValueError, match=field):
+@pytest.mark.parametrize("value", [0, -5, True, 2.5, "4000", 1, 399])
+def test_a_size_that_is_not_an_integer_of_at_least_the_minimum_is_refused_when_the_context_is_built(field, value):
+    """A summary is never asked for less than 400 tokens, so a lower value would be in the records and in no
+    request: it is refused, with the minimum in the message."""
+    with pytest.raises(ValueError, match=field + ".*>= 400"):
         PlanContext(main_task="t", **{field: value})
     assert getattr(PlanContext(main_task="t", **{field: 4000}), field) == 4000
+    assert getattr(PlanContext(main_task="t", **{field: 400}), field) == 400
 
 
 # ── a registry, and a stub in the place of its server ────────────────────────────────────────────────────────────
@@ -274,9 +280,11 @@ class Server:
 
     A reply is an AIMessage, an exception to raise, or for a summary a dict: `text`, `finish`, and `usage` as
     (input, output, cache read). The loop's turns report the prompt as the loop estimates it, `turn_cached` of it
-    read from the cache, and 600 output tokens."""
+    read from the cache, and 600 output tokens. `refuse(request)` may return an exception, which that summary
+    request then raises (a route that is not there). Each request also keeps `entry`, the registry entry its client
+    names in the run metadata."""
 
-    def __init__(self, monkeypatch, replies, summaries=None, turn_cached=0):
+    def __init__(self, monkeypatch, replies, summaries=None, turn_cached=0, refuse=None):
         from langchain_openai import ChatOpenAI
 
         self.replies, self.requests, self.turn_cached = list(replies), [], turn_cached
@@ -289,8 +297,12 @@ class Server:
             request = {"summary": SUMMARY_MARK in text, "model": payload["model"],
                        "max_tokens": payload.get("max_completion_tokens", payload.get("max_tokens")),
                        "fields": dict(payload.get("extra_body") or {}), "tools": bool(payload.get("tools")),
-                       "text": text}
+                       "text": text,
+                       "entry": (getattr(run_manager, "metadata", None) or {}).get(llms.ENDPOINT_METADATA_KEY)}
             server.requests.append(request)
+            refused = refuse(request) if refuse is not None and request["summary"] else None
+            if refused is not None:
+                raise refused
             if request["summary"]:
                 spec = server.summaries.pop(0) if len(server.summaries) > 1 else server.summaries[0]
                 if isinstance(spec, Exception):
@@ -329,6 +341,7 @@ def ten_turns():
 
 
 LOOP_FIELDS = {"route": "loop", "reasoning": "long"}
+SUMMARY_FIELDS = {"route": "summary", "reasoning": "short"}
 
 
 # ── the summary model ────────────────────────────────────────────────────────────────────────────────────────────
@@ -344,7 +357,7 @@ def test_the_summary_model_makes_the_summary_call_and_only_it(tmp_path, monkeypa
                                 engineer_loop_max_tool_calls=12)
     summaries, turns = server.of(True), server.of(False)
     assert res["stop"] == "tool-call budget" and res["compactions"] >= 1 and len(summaries) == res["summary_calls"]
-    assert all((r["max_tokens"], r["fields"], r["tools"]) == (9000, {"route": "summary", "reasoning": "short"}, False)
+    assert all((r["max_tokens"], r["fields"], r["tools"]) == (9000, SUMMARY_FIELDS, False)
                for r in summaries)
     assert all((r["max_tokens"], r["fields"]) == (16000, LOOP_FIELDS) for r in turns)
     assert [r["tools"] for r in turns] == [True] * 12 + [False]            # the last one is the closing account
@@ -369,7 +382,7 @@ def test_a_summary_on_the_loops_own_entry_is_asked_as_a_summariser(tmp_path, mon
 
 def test_the_summariser_role_reads_its_own_fields_else_the_coders(registry):
     own = llms.chat_model("summary-entry", "summariser")
-    assert own.extra_body == {"route": "summary", "reasoning": "short"} and own.max_tokens == 9000
+    assert own.extra_body == SUMMARY_FIELDS and own.max_tokens == 9000
     fallback = llms.chat_model("coder-fields-entry", "summariser")
     assert fallback.extra_body == {"route": "plain", "reasoning": "long"}
     coder = llms.chat_model("coder-fields-entry", "coder")
@@ -380,8 +393,121 @@ def test_the_summariser_role_reads_its_own_fields_else_the_coders(registry):
 def test_the_loops_reasoning_budget_does_not_reach_a_summary_model(tmp_path, monkeypatch, registry):
     server = Server(monkeypatch, ten_turns())
     registry_loop(tmp_path, engineer_loop_summary_model="summary-entry", engineer_loop_reasoning_budget=4000)
-    assert all(r["fields"] == {"route": "summary", "reasoning": "short"} for r in server.of(True)) and server.of(True)
+    assert all(r["fields"] == SUMMARY_FIELDS for r in server.of(True)) and server.of(True)
     assert all(r["fields"] == {**LOOP_FIELDS, "reasoning_budget_tokens": 4000} for r in server.of(False))
+
+
+def test_neither_the_loops_reasoning_budget_nor_its_cap_under_the_summary_limit_reaches_a_summary_model(
+        tmp_path, monkeypatch, registry):
+    """With a summary model, a summary limit and a reasoning budget of the loop together: the summary request
+    carries the limit and its entry's fields, and no budget (the cap of the budget under the summary's limit is for
+    a summary on the loop's own client)."""
+    server = Server(monkeypatch, ten_turns())
+    _, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry",
+                              engineer_loop_summary_max_output_tokens=7000, engineer_loop_reasoning_budget=4000)
+    assert [(r["max_tokens"], r["fields"]) for r in server.of(True)] == [(7000, SUMMARY_FIELDS)]
+    assert all(r["fields"] == {**LOOP_FIELDS, "reasoning_budget_tokens": 4000} for r in server.of(False))
+    assert events[0]["summary_notes"] == [] and events[0]["summary_cap"] == BASE["start"]["summary_cap"]
+
+
+def test_every_call_names_its_registry_entry_in_the_run_metadata(tmp_path, monkeypatch, registry):
+    """Two entries of one served model send the same model id, so a record of calls per model (a cost record keyed
+    on the registry) could not tell the summary's calls from the loop's. Each registry client names its entry in
+    the run metadata of its calls, a copy of the client under another limit included; the request is unchanged."""
+    assert llms.chat_model("summary-entry", "summariser").metadata == {llms.ENDPOINT_METADATA_KEY: "summary-entry"}
+    server = Server(monkeypatch, ten_turns())
+    registry_loop(tmp_path, engineer_loop_summary_model="summary-entry",
+                  engineer_loop_summary_max_output_tokens=7000)
+    assert [r["entry"] for r in server.of(True)] == ["summary-entry"]
+    assert server.of(False) and all(r["entry"] == "loop-entry" for r in server.of(False))
+    assert {r["model"] for r in server.requests} == {"served-model"}
+
+
+def no_route(request):
+    """The summary entry's requests are refused, as by a proxy that has no route for the entry."""
+    return RuntimeError("404 - no route for this model") if request["fields"].get("route") == "summary" else None
+
+
+def turns(n):
+    return [turn(i, 12000) for i in range(n)] + [AIMessage("done"), AIMessage("done")]
+
+
+def test_a_summary_model_whose_requests_fail_costs_the_loop_no_history(tmp_path, monkeypatch, registry):
+    """An entry that builds and whose every request is refused (no route for its id, a key or a field the server
+    refuses) is found at the first compaction. That summary is asked of the loop's client instead, and after two
+    such failures in a row so are the rest, without asking the summary model again: no compaction fails and no
+    turn is dropped. Before, every compaction of the loop failed and at the hard limit the oldest turns went."""
+    server = Server(monkeypatch, turns(24), refuse=no_route)
+    res, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry")
+    assert res["compactions"] >= 3 and res["compactions_failed"] == 0 == res["history_dropped"]
+    assert res["summary_fallbacks"] == res["compactions"] == events[-1]["summary_fallbacks"]
+    asked = [(r["entry"], r["max_tokens"], r["fields"]) for r in server.of(True)]
+    assert asked[:4] == [("summary-entry", 9000, SUMMARY_FIELDS), ("loop-entry", 16000, LOOP_FIELDS)] * 2
+    assert asked[4:] and all(a == ("loop-entry", 16000, LOOP_FIELDS) for a in asked[4:])   # no longer asked
+    records = comps(events, "summarised")
+    assert all(e["summary_model"] == "loop-entry (served-model)" and e["error"] is None for e in records)
+    marks = [e["summary_fallback"] for e in records]
+    assert all(m["from"] == "summary-entry (served-model)" and "404 - no route" in m["error"] for m in marks)
+    assert [m["asked"] for m in marks] == [True, True] + [False] * (len(marks) - 2)
+    assert all(isinstance(m["seconds"], float) for m in marks) and marks[-1]["seconds"] == 0.0
+    # the start still names the summary model, and every token is the loop model's
+    assert events[0]["summary_model"] == "summary-entry (served-model)" == res["summary_model"]
+    zero = dict.fromkeys(L.TOKEN_SPLIT_KEYS, 0)
+    assert res["tokens_by_model"] == {"loop-entry (served-model)": res["token_split"],
+                                      "summary-entry (served-model)": zero}
+    assert res["summary_calls"] == res["compactions"] and res["summary_token_split"]["input"] > 0
+
+
+def test_a_summary_model_that_fails_now_and_then_is_asked_again_at_the_next_summary(tmp_path, monkeypatch, registry):
+    """One failed request (a timeout) sends that summary to the loop's client; the next one is the summary model's
+    again, and its tokens are counted under it. Failures that are not in a row never take the summary model out of
+    the loop: its first and its third request fail here, and it is still asked afterwards."""
+    asked = []
+
+    def now_and_then(request):
+        if request["fields"].get("route") != "summary":
+            return None
+        asked.append(request)
+        return TimeoutError("the request timed out") if len(asked) in (1, 3) else None
+
+    server = Server(monkeypatch, turns(40), refuse=now_and_then)
+    res, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry")
+    entries = [r["entry"] for r in server.of(True)]
+    assert entries[:6] == ["summary-entry", "loop-entry", "summary-entry", "summary-entry", "loop-entry",
+                           "summary-entry"]
+    assert entries[6:].count("loop-entry") == 0
+    records = comps(events, "summarised")
+    fell = [i for i, e in enumerate(records) if "summary_fallback" in e]
+    assert fell == [0, 2] and all(records[i]["summary_fallback"]["error"].startswith("TimeoutError") for i in fell)
+    assert all(e["summary_model"] == ("loop-entry" if i in fell else "summary-entry") + " (served-model)"
+               for i, e in enumerate(records))
+    assert res["summary_fallbacks"] == 2 and res["history_dropped"] == 0 == res["compactions_failed"]
+    own = res["tokens_by_model"]["summary-entry (served-model)"]
+    assert own["input"] == 5000 * (len(records) - 2) and res["summary_token_split"]["input"] == 5000 * len(records)
+
+
+def test_the_loops_client_makes_a_fallback_summary_under_the_summarys_output_limit(tmp_path, monkeypatch, registry):
+    """`engineer_loop_summary_max_output_tokens` is the limit of the summary request whichever client makes it,
+    the loop's client asked in the summary model's place included (with the loop's reasoning budget capped under
+    it, as for a summary on the loop's client)."""
+    server = Server(monkeypatch, ten_turns(), refuse=no_route)
+    registry_loop(tmp_path, engineer_loop_summary_model="summary-entry", engineer_loop_reasoning_budget=10000,
+                  engineer_loop_summary_max_output_tokens=8000)
+    assert [(r["entry"], r["max_tokens"], r["fields"]) for r in server.of(True)] == [
+        ("summary-entry", 8000, SUMMARY_FIELDS),
+        ("loop-entry", 8000, {**LOOP_FIELDS, "reasoning_budget_tokens": 6000})]
+
+
+def test_a_fallback_that_fails_too_is_a_failed_summary(tmp_path, monkeypatch, registry):
+    """Both clients raise: the summary failed as any summary does (the conversation is kept and it is tried again
+    later), and the record says that the loop's client was asked and why."""
+    server = Server(monkeypatch, ten_turns(), summaries=[RuntimeError("the server went away")], refuse=no_route)
+    res, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry")
+    failed = comps(events, "conversation kept")[0]
+    assert "the server went away" in failed["error"] and "404 - no route" in failed["summary_fallback"]["error"]
+    assert "summary_requests" not in failed and "summary_model" not in failed
+    assert res["compactions_failed"] >= 1 and res["summary_calls"] == 0 and res["compaction_tokens"] == 0
+    assert [r["entry"] for r in server.of(True)][:2] == ["summary-entry", "loop-entry"]
 
 
 def test_an_unknown_summary_model_is_refused_when_the_context_is_built(registry):
@@ -396,6 +522,19 @@ def test_an_unknown_summary_model_is_refused_when_the_context_is_built(registry)
     for bad in ("", "  ", 3, ["summary-entry"]):
         with pytest.raises(ValueError, match="engineer_loop_summary_model"):
             PlanContext(main_task="t", engineer_loop_summary_model=bad)
+    # a model a provider serves by its name needs no entry: the three families the engine reaches by name
+    for served in ("gemini-any", "gpt-any", "claude-any"):
+        assert llms.model_name_problem(served) is None
+        assert PlanContext(main_task="t", engineer_loop_summary_model=served).engineer_loop_summary_model == served
+
+
+def test_a_summary_model_that_is_no_name_is_refused_without_a_registry_too():
+    """The registry is looked up only where one is set; that the setting is a name at all is checked everywhere,
+    so a blank one is not read as 'no summary model' by a loop."""
+    for bad in ("", "  ", 3, ["summary-entry"]):
+        with pytest.raises(ValueError, match="engineer_loop_summary_model"):
+            PlanContext(main_task="t", engineer_loop_summary_model=bad)
+    assert PlanContext(main_task="t", engineer_loop_summary_model="summary-entry").engineer_loop_summary_model
 
 
 def test_without_a_registry_an_unknown_summary_model_ends_the_run_at_the_first_loop(tmp_path, monkeypatch):
@@ -456,10 +595,43 @@ def test_the_loops_reasoning_budget_is_capped_again_under_the_summarys_limit(tmp
     """On the loop's own client a reasoning budget is at most the output limit less a quarter of it; under a lower
     summary limit it is capped again, so a summary cannot spend its whole limit reasoning."""
     server = Server(monkeypatch, ten_turns())
-    registry_loop(tmp_path, engineer_loop_reasoning_budget=10000, engineer_loop_summary_max_output_tokens=8000)
+    res, events = registry_loop(tmp_path, engineer_loop_reasoning_budget=10000,
+                                engineer_loop_summary_max_output_tokens=8000)
     assert all(r["fields"] == {**LOOP_FIELDS, "reasoning_budget_tokens": 10000} for r in server.of(False))
     assert [(r["max_tokens"], r["fields"]) for r in server.of(True)] == [
         (8000, {**LOOP_FIELDS, "reasoning_budget_tokens": 6000})]
+    # A reply that uses that budget has 2000 tokens left: the summary is asked for no more, and the start says so.
+    start = events[0]
+    assert start["summary_cap"] == 2000 == res["summary_cap"] and [_asked_words(r["text"]) for r in server.of(True)] \
+        == [1200]
+    assert len(start["summary_notes"]) == 1
+    assert all(n in start["summary_notes"][0] for n in ("asked for 2000 tokens", "8000", "6000", "4402"))
+
+
+def test_a_reasoning_budget_that_leaves_the_summary_its_size_lowers_nothing(tmp_path, monkeypatch, registry):
+    server = Server(monkeypatch, ten_turns())
+    _, events = registry_loop(tmp_path, engineer_loop_reasoning_budget=3000,
+                              engineer_loop_summary_max_output_tokens=8000)
+    assert [r["fields"] for r in server.of(True)] == [{**LOOP_FIELDS, "reasoning_budget_tokens": 3000}]
+    assert events[0]["summary_cap"] == BASE["start"]["summary_cap"] and events[0]["summary_notes"] == []
+
+
+def test_a_summary_limit_too_low_for_the_reasoning_budget_is_said_at_the_start(tmp_path, monkeypatch, registry):
+    """Under a limit of 1000 tokens no reasoning budget fits (a budget leaves the answer 1024 tokens): the request
+    carries a budget of one token, which the start record says, and the summary is asked for the rest."""
+    server = Server(monkeypatch, ten_turns())
+    _, events = registry_loop(tmp_path, engineer_loop_reasoning_budget=6000,
+                              engineer_loop_summary_max_output_tokens=1000)
+    assert [(r["max_tokens"], r["fields"]) for r in server.of(True)] == [
+        (1000, {**LOOP_FIELDS, "reasoning_budget_tokens": 1})]
+    notes = events[0]["summary_notes"]
+    assert len(notes) == 2 and "reasoning budget is 1 token" in notes[0] and "=6000" in notes[0]
+    assert "asked for 999 tokens" in notes[1] and events[0]["summary_cap"] == 999
+    assert [_asked_words(r["text"]) for r in server.of(True)] == [599]
+    # the size asked for is never under the 400 tokens a summary is always asked for
+    lowest = {"max_output": 400, "chosen": True, "own": False, "reasoning": 1, "notes": []}
+    ctx = PlanContext(main_task="t", engineer_loop_summary_max_output_tokens=400)
+    assert L._summary_sizes(ctx, lowest, 65536, 16000, 14005, 90000)["summary_cap"] == 400
 
 
 def test_a_limit_below_the_size_asked_for_lowers_the_size_asked_for(tmp_path, monkeypatch, registry):
@@ -501,6 +673,32 @@ def test_a_summary_model_with_too_small_a_window_is_said_at_the_start(tmp_path, 
     _, events = registry_loop(tmp_path, engineer_loop_summary_model="small-window-entry")
     notes = events[0]["summary_notes"]
     assert events[0]["summary_window"] == 20000 and len(notes) == 1 and "context window (20000 tokens" in notes[0]
+
+
+def test_the_window_note_counts_the_summarys_output_limit(tmp_path, monkeypatch, registry):
+    """The summary request must hold the conversation at the trigger (29351 here) and leave its output limit free.
+    A window above the trigger that the entry's 9000-token limit brings under it is said; one that holds both is
+    not."""
+    for window, said in ((29351 + 5000, True), (29351 + 9000 + 1000, False)):
+        registry.add("window-entry", {**registry.entries["summary-entry"], "context_tokens": window})
+        run_dir = tmp_path / str(window)
+        run_dir.mkdir()
+        Server(monkeypatch, [AIMessage("done"), AIMessage("done")])
+        _, events = registry_loop(run_dir, engineer_loop_summary_model="window-entry")
+        notes = events[0]["summary_notes"]
+        assert events[0]["compaction_trigger"] == 29351 and events[0]["summary_window"] == window
+        assert (len(notes) == 1 and f"leaves {window - 10000} tokens" in notes[0]) if said else notes == []
+
+
+def test_a_summary_limit_the_loops_window_cannot_hold_is_said_at_the_start(tmp_path, monkeypatch, registry):
+    """The same check on the loop's own client, where only a summary limit above the loop's can fail it: a limit
+    larger than the window is sent as it is and the start record says that the request may not fit."""
+    server = Server(monkeypatch, [AIMessage("done"), AIMessage("done")])
+    _, events = registry_loop(tmp_path, engineer_loop_summary_max_output_tokens=100000)
+    notes = events[0]["summary_notes"]
+    assert len(notes) == 1 and "the loop model's context window (65536 tokens" in notes[0]
+    assert "summary_window" not in events[0] and events[0]["summary_max_output"] == 100000
+    assert all(r["max_tokens"] == 16000 for r in server.of(False))
 
 
 # ── a reply cut at the output limit ──────────────────────────────────────────────────────────────────────────────
@@ -565,7 +763,7 @@ def test_both_requests_of_an_empty_answer_retry_are_counted_and_recorded(tmp_pat
     server = Server(monkeypatch, ten_turns(), summaries)
     res, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry")
     first, second = server.of(True)
-    assert first["fields"] == {"route": "summary", "reasoning": "short"}
+    assert first["fields"] == SUMMARY_FIELDS
     assert second["fields"] == {"route": "summary", "reasoning": "off"} and llms._EMPTY_NOTE in second["text"]
     rec = comps(events, "summarised")[0]
     assert rec["summary"] == "## Objective\n- the summary" and rec["summary_retry"] is True
@@ -592,6 +790,8 @@ def test_the_first_reply_is_counted_when_the_retry_fails(tmp_path, monkeypatch, 
     assert [(r["retry"], r["finish"]) for r in failed["summary_requests"]] == [(False, "length")]
     assert failed["summary_cut_at_output_limit"] is True and failed["summary_model"] == "summary-entry (served-model)"
     assert res["compactions_failed"] == 1 and res["compaction_tokens"] >= 39000 and res["summary_retries"] == 1
+    # The summary model did reply, so this is a failed summary as on the loop's client, not a model to replace.
+    assert "summary_fallback" not in failed and res["summary_fallbacks"] == 0
 
 
 def test_two_empty_replies_are_a_failed_summary_with_both_counted(tmp_path, monkeypatch, registry):
@@ -604,6 +804,23 @@ def test_two_empty_replies_are_a_failed_summary_with_both_counted(tmp_path, monk
     assert failed["error"] == "the summary call returned no text" and failed["summary_retry"] is True
     assert len(failed["summary_requests"]) == 2 and failed["summary_cut_at_output_limit"] is True
     assert res["compaction_tokens"] >= 39000 + 39040 and res["summary_retries"] == 1
+    assert "summary_fallback" not in failed and res["summary_fallbacks"] == 0     # it replied: not a model to replace
+
+
+def test_a_compaction_that_makes_no_summary_call_records_none(tmp_path, monkeypatch, registry):
+    """After a failed summary the next compactions wait some calls before asking again. Such a record carries no
+    summary call: not the fields of the failed call before it."""
+    summaries = [{"text": "", "finish": "length", "usage": (30000, 9000, 0)},
+                 {"text": "", "finish": "length", "usage": (30040, 9000, 0)},
+                 {"text": "## Objective\n- the summary", "usage": (100, 10, 0)}]
+    replies = [turn(i, 12000) for i in range(8)] + [turn(i, 1500) for i in range(8, 16)] \
+        + [AIMessage("done"), AIMessage("done")]
+    Server(monkeypatch, replies, summaries)
+    _, events = registry_loop(tmp_path, engineer_loop_summary_model="summary-entry")
+    kept = comps(events, "conversation kept")
+    assert len(kept) == 2 and "summary_requests" in kept[0] and "not retried yet" in kept[1]["error"]
+    assert not [k for k in kept[1] if k.startswith("summary_")]
+    assert comps(events, "summarised")[0]["summary_retry"] is False
 
 
 def test_invoke_recorded_gives_every_reply_of_a_registry_client(monkeypatch):
@@ -615,6 +832,8 @@ def test_invoke_recorded_gives_every_reply_of_a_registry_client(monkeypatch):
         text, reason = replies.pop(0)
         if text is None:
             raise RuntimeError("the server went away")
+        if not text:
+            time.sleep(0.05)                # the reply that is asked again took its time, which is recorded
         return AIMessage(text, response_metadata={"finish_reason": reason})
 
     monkeypatch.setattr(ChatOpenAI, "invoke", invoke)
@@ -623,7 +842,7 @@ def test_invoke_recorded_gives_every_reply_of_a_registry_client(monkeypatch):
     out = llms.invoke_recorded(client, [HumanMessage("summarise")], calls)
     assert out.text == "the answer" and [(c["reply"].text, c["retry"]) for c in calls] == [("", False),
                                                                                            ("the answer", True)]
-    assert all(c["seconds"] >= 0 for c in calls)
+    assert calls[0]["seconds"] >= 0.05 > calls[1]["seconds"] >= 0
     replies[:] = [("", "length"), (None, None)]
     calls = []
     with pytest.raises(RuntimeError):
@@ -690,3 +909,23 @@ def test_the_summary_records_reach_the_timing_file(tmp_path, monkeypatch, regist
     loop = json.loads((tmp_path / "logs" / "timing.json").read_text())["steps"]["1"]["loops"][0]
     assert loop["summary_model"] == "summary-entry (served-model)" and loop["summary_retries"] == 1
     assert loop["summary_token_split"] == res["summary_token_split"] and loop["compaction_tokens"] == 70540
+    assert loop["summary_fallbacks"] == 0 == loop["summary_output_cuts"]
+
+
+def test_the_steps_totals_add_the_tokens_by_model_and_the_summary_counts():
+    """A step can take several loops: its totals (`loop_totals` in the step's outcome) carry the tokens by model
+    and the summary counts summed over them, and nothing new for a loop result without them."""
+    from cmbagent_lg.self_debug.nodes import _add_loop_totals
+
+    one = {"model_calls": 3, "summary_retries": 1, "summary_output_cuts": 0, "summary_fallbacks": 2,
+           "tokens_by_model": {"loop": {"input": 100, "output": 10}, "summary": {"input": 40, "output": 4}}}
+    two = {"model_calls": 2, "summary_retries": 2, "summary_output_cuts": 1, "summary_fallbacks": 0,
+           "tokens_by_model": {"loop": {"input": 50, "output": 5}, "other": {"input": 7, "output": 1}}}
+    first = _add_loop_totals(None, one)
+    total = _add_loop_totals(first, two)
+    assert total["tokens_by_model"] == {"loop": {"input": 150, "output": 15}, "summary": {"input": 40, "output": 4},
+                                        "other": {"input": 7, "output": 1}}
+    assert (total["summary_retries"], total["summary_output_cuts"], total["summary_fallbacks"]) == (3, 1, 2)
+    assert first["tokens_by_model"]["loop"] == {"input": 100, "output": 10}          # the earlier totals are not edited
+    plain = _add_loop_totals(None, {"model_calls": 2})
+    assert not [k for k in plain if k.startswith("summary_") and k != "summary_calls"] and "tokens_by_model" not in plain

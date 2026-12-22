@@ -69,6 +69,11 @@ def _env_knob(name: str, default):
 # The Gemini thinking levels `PlanContext.vlm_thinking_level` accepts (None: the critic role's level).
 VLM_THINKING_LEVELS = (None, "minimal", "low", "medium", "high")
 
+# The fewest tokens the loop engineer asks a compaction summary for (`loop_engineer._compaction_middleware`), so
+# the lowest value of `PlanContext.engineer_loop_summary_cap_tokens` and `engineer_loop_summary_max_output_tokens`:
+# a lower one would be recorded and not applied.
+LOOP_SUMMARY_MIN_TOKENS = 400
+
 
 @dataclass
 class PlanContext:
@@ -574,15 +579,19 @@ class PlanContext:
     # `engineer_loop_max_output_tokens` and `engineer_loop_reasoning_budget` do not reach it. Its tokens count in the
     # loop's token budget as before and are also recorded per model. A name that is neither is refused when the
     # context is built where a registry is set (LLM_ENDPOINTS), and at the first loop otherwise, which ends the run.
+    # A summary model whose request fails once the run is under way (before any reply) is replaced for that summary
+    # by the loop's own client, so that it costs a loop no history.
     engineer_loop_summary_model: str | None = None
     # `max_tokens` of the summary call, whichever client makes it (None: that client's own limit, which is the
     # loop's when the summary has no model of its own). On a server that counts reasoning as output it must hold the
     # reasoning and the summary. The summary is never asked for more than this limit: below the size the summary
-    # would be asked for, the asked size is this limit, and the loop's start record says so.
+    # would be asked for, the asked size is this limit (less the reasoning budget the loop gave the call, when it
+    # gave one), and the loop's start record says so. At least `LOOP_SUMMARY_MIN_TOKENS`.
     engineer_loop_summary_max_output_tokens: int | None = None
     # An upper bound, in tokens, on the size the summary is asked for and cut at (None: no bound, 15 % of the
     # compaction trigger as before), so that `engineer_loop_compact_at_tokens` can be raised without the summary
-    # growing with it. The trigger and the part kept verbatim do not depend on it.
+    # growing with it. The trigger and the part kept verbatim do not depend on it. At least
+    # `LOOP_SUMMARY_MIN_TOKENS`.
     engineer_loop_summary_cap_tokens: int | None = None
     # The reasoning budget of each loop call, through the model client's own thinking control
     # (`loop_engineer.reasoning_control`): an OpenAI-compatible server's request field (the registry entry's
@@ -733,8 +742,9 @@ class PlanContext:
         # a value the loop cannot use is refused here, where the caller can read why.
         for name in ("engineer_loop_summary_max_output_tokens", "engineer_loop_summary_cap_tokens"):
             v = getattr(self, name)
-            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
-                raise ValueError("PlanContext.%s must be None or an integer number of tokens >= 1, got %r" % (name, v))
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < LOOP_SUMMARY_MIN_TOKENS):
+                raise ValueError("PlanContext.%s must be None or an integer number of tokens >= %d (a summary is "
+                                 "never asked for less), got %r" % (name, LOOP_SUMMARY_MIN_TOKENS, v))
         m = self.engineer_loop_summary_model
         if m is not None and (not isinstance(m, str) or not m.strip()):
             raise ValueError("PlanContext.engineer_loop_summary_model must be None or a model name, got %r" % (m,))
