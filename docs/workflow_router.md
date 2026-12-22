@@ -68,19 +68,34 @@ A caller turns the layer on (`workflow.layer_on`) in either of two ways:
   because the evaluator rejected them or never judged them, and the round's record says which (`not_kept`). The version and the reason
   are in `logs/review_round_K.json` (`after_failed_fix`) and on the step's outcome (`review_restore`, or
   `deadline_cut`).
-- **A run stopped around the review and resumed:** the graph state ends with the process, so a run that starts from
-  seeded outcomes reads from the run directory what the review had done (`review.at_resume`, called by the first
-  step of the invoke).
+- **A run stopped around the review and resumed:** the graph state ends with the process, so the first step of an
+  invoke reads from the run directory what the review had done (`review.at_start`).
+  - An invoke that starts at step S runs S and the steps after it again. A review made after step S or a later one
+    read outputs that are about to be replaced: its record and its copy `pre_review_K` are moved to
+    `logs/earlier_run_<time>/`, its fix step leaves the plan (the files under that step's number go to
+    `logs/step_N_interrupted_<time>/`), and the review is made again after the last engineer step. A fix step at
+    position S itself stays: the run was stopped in it.
   - The insertion of a fix step writes the run record, so a run stopped inside a fix step is resumed at that step.
-  - A fix step starts from the copy taken before it (`review.before_fix_step`): in a run that goes from the review to
-    the step nothing differs; after a stop inside the step, what it had written is undone, and the files the stopped
-    pass left under the step's number are moved to `logs/step_N_interrupted_<time>/`. Without the copy the step does
-    not start and the run halts with that reason.
+  - A copy is its round's (`review.copy_of_round`): `backup_outputs` removes what an earlier pass left under the
+    name and writes `list.json` last, and the round notes the copy in its record (`outputs_copy`). For a record from
+    before that note, the copy's `list.json` must not be older than the record.
+  - A fix step starts from its round's copy (`review.before_fix_step`) when the state names the round
+    (`fix_copy_round`): the review node took the copy in this invoke, or the invoke starts at the step or put it
+    back. In a run that goes from the review to the step nothing differs; after a stop inside the step, what it had
+    written is undone, and the files the stopped pass left under the step's number are moved to
+    `logs/step_N_interrupted_<time>/`. When the copy is not the round's the step does not start and the run halts
+    with that reason; nothing is put back.
   - Resumed at the step after the last engineer step, with a round still to make: no record of the round means the
-    review was not made or was stopped during its calls, and it is made then; a record with findings, the copy and
-    no fix step in the plan means the run was stopped before the fix step was in the run record, and the step is put
-    back from the record's `findings_sent`; a record with findings and no complete copy is marked `not_applied`.
-    A round the earlier pass settled (ok, no verdict, skipped, not applied, a failed fix step) is not made again.
+    review was not made or was stopped during its calls, and it is made then (with a workflow deadline, the gate
+    that stands between the review and the next step is applied after it); a record with findings, the round's copy
+    and no fix step in the plan means the run was stopped before the fix step was in the run record, and the step is
+    put back from the record's `findings_sent`; a record with findings and no whole copy is marked `not_applied`.
+    A round the earlier pass settled (ok, no verdict, skipped, not applied, a failed fix step, a step the deadline
+    cut) is not made again.
+  - No step starts, and the run halts with the reason, when a fix step may have been stopped half way and cannot be
+    run again from its copy: the record has findings and a whole copy older than the record (an earlier pass's copy,
+    or a run directory copied without its files' times; the reason names what to change for either), or the step
+    could not be built from the record.
 - **Records:** `logs/review_round_K.json`.
 
 ### What the review prompt shows
