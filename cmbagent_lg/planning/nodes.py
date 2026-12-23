@@ -28,6 +28,7 @@ from cmbagent_lg.planning.agent_check import reassign_code_steps
 from cmbagent_lg.planning.prompts import (
     planner_instructions,
     plan_reviewer_instructions,
+    researcher_files_rule,
 )
 from cmbagent_lg.planning.schemas import Plan, Review, Step
 from cmbagent_lg.planning.state import PlanState
@@ -125,6 +126,8 @@ def planner(state: PlanState, runtime: Runtime[PlanContext]) -> PlanState:
         "\n\n-----AVAILABLE AGENTS-------------\n"
         "You must assign each step to **exactly one** of these agents — no others:\n"
         f"{_agent_brief(ctx.available_agents)}\n"
+        # What a researcher step may be asked for; "" without a researcher.
+        + researcher_files_rule(ctx, "{}\n") +
         "----------------------------------"
     )
     user = (
@@ -149,6 +152,9 @@ def plan_reviewer(state: PlanState, runtime: Runtime[PlanContext]) -> PlanState:
         "The plan may only assign work to these agents — flag any step that "
         "names someone else, or assigns work outside an agent's stated capability:\n"
         f"{_agent_brief(ctx.available_agents)}\n"
+        # The reviewer is given the rule too: a recommendation to have the report saved to a file
+        # would put the ask back in the plan.
+        + researcher_files_rule(ctx, "{}\n") +
         "----------------------------------"
     )
     user = (

@@ -115,7 +115,9 @@ def step_budget_block(cap: int, slots: int) -> str:
         f"step{'s' if slots != 1 else ''}. Plan within that number: merge work into fewer "
         "steps rather than propose more, because steps beyond the limit are cut. The LAST step "
         "of the tail must produce the task's final deliverables (the output files the task "
-        "asks for), and every remaining step must be one the deliverables need."
+        "asks for), and every remaining step must be one the deliverables need. A step whose "
+        "agent only writes a report delivers that report, which the harness saves: it is asked "
+        "for no file."
     )
 
 

@@ -380,6 +380,20 @@ and lists the step under `flagged_steps` in `analysis_status.json` (additive; `s
 With `grounding_enabled=False` the graders get the legacy excerpt block and policy text; only the
 markers and `read_file` paging are always on.
 
+**A report asked for in a file.** The researcher's tools only read and the engine saves its report at
+`reports/step_N.md`, so "save the section under `data/...`" in a researcher step is a requirement no
+attempt can meet; a final report step carrying it used every attempt on a report its evaluator found
+complete, and the run halted on its last step. The researcher and its step evaluator are told the fact
+(`report_delivery` in their templates, the same text for every step; the report's path is given next to
+the sub-task), and the evaluator that an ask to put the report in a file is met by the report. A
+requirement on the report's content stands, and so does an ask for a file the report cannot be (a table
+of data, a figure, an output of code), which goes to the engineer or fails as before. The engineer's
+evaluator is not told. The planner, the plan reviewer, the tail replanner and the redo replanner are
+given one rule against writing such steps (`researcher_files_rule`, `planning/prompts.py`; the
+replanners are not given `planner_append_instructions`, so the rule cannot live there). All of this is
+prompt text: no code edits a step or changes a verdict on this ground, and an evaluator that still holds
+the missing file against the report fails the attempt.
+
 ### `deep_research` — the orchestrator
 
 Nodes: `run_step`, `adaptive_review`, `replan_tail`, `format_tail`, `merge_plan`.

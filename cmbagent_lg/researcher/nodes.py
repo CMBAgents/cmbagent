@@ -313,6 +313,7 @@ def researcher(state: ResearcherState, runtime: Runtime[PlanContext]) -> Researc
         step,
         retry_block,
         previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
+        step_number=state.get("step_number", 1),
     )
     user = (
         "Write the markdown report addressing the current sub-task and every "
@@ -387,6 +388,7 @@ def step_evaluator(
         read_sources=evidence.stubs,
         quantity_ledger=evidence.ledger,
         grounded=evidence.on,
+        step_number=n,
     )
     user = (
         "Judge whether the researcher's report fulfills the step goal and emit "

@@ -49,6 +49,24 @@ def numbers_rule(ctx: PlanContext, wrap: str = "{}") -> str:
     return wrap.format(rule)
 
 
+# A sentence of the caller's planner instructions is not enough: the plan reviewer and the two
+# replanners are not given them, and a replanned tail ended on a researcher step told to save its
+# section to a file, which no attempt can do. The researcher and its step evaluator are told the
+# same fact (`report_delivery` in `researcher/templates/`).
+RESEARCHER_FILES_RULE = (
+    "Researcher steps: the researcher's report is the step's deliverable and the harness saves it; "
+    "the researcher has no tool that writes a file. A researcher step is never asked to save, write "
+    "or export a file and names no output path: it says what the report must contain. A file the "
+    "task needs is written by a step of an agent that runs code."
+)
+
+
+def researcher_files_rule(ctx: PlanContext, wrap: str = "{}") -> str:
+    """`RESEARCHER_FILES_RULE` formatted with `wrap` when the run's team has a researcher, else ""."""
+    agents = getattr(ctx, "available_agents", None) or []
+    return wrap.format(RESEARCHER_FILES_RULE) if any(name == "researcher" for name, _ in agents) else ""
+
+
 def plan_reviewer_instructions(ctx: PlanContext, proposed_plan: str) -> str:
     return PLAN_REVIEWER_YAML["instructions"].format_map(
         SafeDict(

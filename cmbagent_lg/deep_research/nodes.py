@@ -1476,11 +1476,15 @@ def replan_tail(
         Plan(sub_tasks=remaining).format() if remaining else "(no steps remain)"
     )
 
+    # The replanner is not given the caller's planner instructions, so what a researcher step may
+    # be asked for is stated here; "" without a researcher.
+    from cmbagent_lg.planning.prompts import researcher_files_rule
+
     try:
         reasoner = chat_model(_planner_model(ctx), "generator")
         msg = reasoner.invoke(
             [
-                SystemMessage(adaptive_replanner_instructions(ctx)),
+                SystemMessage(adaptive_replanner_instructions(ctx) + researcher_files_rule(ctx, "\n\n{}")),
                 HumanMessage(
                     adaptive_replanner_user(completed_fmt, remaining_fmt,
                                             review.recommendations,
@@ -1802,11 +1806,12 @@ def redo_step(state: DeepResearchState, runtime: Runtime[PlanContext]) -> DeepRe
     parts: list = []
     try:
         from cmbagent_lg.deep_research.prompts import step_redo_instructions, step_redo_user
+        from cmbagent_lg.planning.prompts import researcher_files_rule
 
         done, _ = _bound_summaries(summaries[:-1], getattr(ctx, "carryover_recent_full", None))
         later = plan.sub_tasks[n:]
         msg = chat_model(_planner_model(ctx), "generator").invoke(
-            [SystemMessage(step_redo_instructions(ctx)),
+            [SystemMessage(step_redo_instructions(ctx) + researcher_files_rule(ctx, "\n\n{}")),
              HumanMessage(step_redo_user("\n".join(done) or "(none)", Plan(sub_tasks=[failed]).format(),
                                          Plan(sub_tasks=later).format() if later else "(none)", brief, room))],
             config={"tags": ["redo_step"]})

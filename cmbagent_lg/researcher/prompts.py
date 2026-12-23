@@ -86,12 +86,18 @@ def render_retry_context(
     return "\n".join(lines)
 
 
+def report_relpath(step_number: int) -> str:
+    """Where the harness saves a researcher step's report, relative to the run directory."""
+    return f"reports/step_{step_number}.md"
+
+
 def researcher_instructions(
     ctx: PlanContext,
     step: Step,
     retry_context: str,
     previous_steps_execution_summary: str = "",
     pack_tools: bool = False,
+    step_number: int = 1,
 ) -> str:
     """The researcher's system prompt. With a data pack (`PlanContext.data_pack`) its index follows the task-specific
     instructions; `pack_tools` says whether this researcher can call `pack_read` and `pack_search`."""
@@ -99,6 +105,8 @@ def researcher_instructions(
 
     return RESEARCHER_YAML["instructions"].format_map(
         SafeDict(
+            report_delivery=RESEARCHER_YAML["report_delivery"].rstrip(),
+            report_path=report_relpath(step_number),
             main_task=ctx.main_task,
             researcher_append_instructions=with_pack(ctx.researcher_append_instructions, ctx,
                                                      "tools" if pack_tools else "none"),
@@ -126,16 +134,25 @@ def step_evaluator_instructions(
     read_sources: str = "",
     quantity_ledger: str = "",
     grounded: bool = False,
+    step_number: int = 1,
 ) -> str:
     """The evidence arguments are the evaluator's grounding evidence: without
     them it can only ask "is every bullet point covered?", which a fabricated
     number answers just as well as a real one. `grounded=True` swaps the
     GROUNDING policy block for the ledger version, under which a missing number
     is a `suspected_fabrications` hint rather than a failed step: presence is
-    decided deterministically afterwards, not by the LLM."""
+    decided deterministically afterwards, not by the LLM.
+
+    The `report_delivery` block tells the evaluator, as a fact of the harness, that the researcher cannot write a
+    file and that its report is saved for it, so a requirement to save the report to one is not held against the
+    report. Requirements on the report's content are judged as before. The block is the same for every step;
+    `step_number` names the report file (`report_relpath`) next to the sub-task, in the part of the prompt that
+    changes with the step anyway."""
     policy = STEP_EVALUATOR_YAML["grounding_ledger" if grounded else "grounding_legacy"]
     return STEP_EVALUATOR_YAML["instructions"].format_map(
         SafeDict(
+            report_delivery=STEP_EVALUATOR_YAML["report_delivery"].rstrip(),
+            report_path=report_relpath(step_number),
             evaluator_append_instructions=ctx.evaluator_append_instructions,
             grounding_policy=policy.rstrip(),
             quantity_ledger=quantity_ledger or "",
