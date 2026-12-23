@@ -16,6 +16,7 @@ the report complete, saw no such file, and failed every attempt.
 import types
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.graph import END
 
 from cmbagent_lg.context import PlanContext
@@ -28,6 +29,7 @@ from cmbagent_lg.planning.schemas import Plan, Step
 from cmbagent_lg.prompt_utils import schema_field_brief
 from cmbagent_lg.researcher import nodes as r_nodes
 from cmbagent_lg.researcher import prompts as r_prompts
+from cmbagent_lg.researcher import react_researcher as r_react
 from cmbagent_lg.researcher.graph import graph as researcher_graph
 from cmbagent_lg.self_debug import prompts as e_prompts
 from cmbagent_lg.self_debug.schemas import EngineerResponse, StepVerdict
@@ -145,6 +147,24 @@ class _Formatter:
     def invoke(self, *a, **k):
         return plan_nodes._build_dynamic_plan_model(_ctx().available_agents)(
             sub_tasks=[s.model_dump(exclude={"reassigned_from", "kind", "redo_of"}) for s in self.steps])
+
+
+@pytest.mark.parametrize("writer", ["researcher", "react_researcher"])
+def test_both_report_writers_name_the_report_of_their_step(monkeypatch, tmp_path, writer):
+    seen = []
+
+    class _Records:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages, config=None):
+            seen.append(messages[0].content)
+            return AIMessage(content="# Report")
+    module = r_nodes if writer == "researcher" else r_react
+    monkeypatch.setattr(module, "_proposer", lambda ctx: _Records())
+    getattr(module, writer)({"step": PLAIN, "step_number": 7, "work_dir": str(tmp_path), "attempts": 0},
+                            _rt(_ctx(vlm_enabled=False)))
+    assert len(seen) == 1 and seen[0].count("`reports/step_7.md`") == 1
 
 
 # ── (b) what the planners are told ──────────────────────────────────────────
