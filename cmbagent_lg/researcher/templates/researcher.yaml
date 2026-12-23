@@ -16,6 +16,8 @@ instructions: |
     your response IS the first line of the report (use a top-level `#` heading
     if it helps the reader).
 
+    {report_delivery}
+
     --------------------
 
     --------------------
@@ -106,6 +108,7 @@ instructions: |
 
     ----- CURRENT SUB-TASK ----------------------
     {current_sub_task}
+    (The harness saves this step's report at `{report_path}`.)
     ---------------------------------------------
 
     ----- CURRENT INSTRUCTIONS ------------------
@@ -113,6 +116,17 @@ instructions: |
     ---------------------------------------------
 
     {retry_context}
+
+# `{report_delivery}`: the same fact the step evaluator is given
+# (`step_evaluator.yaml`), so the report does not claim a file it could not write.
+# No step number in it: the report's path is given next to the sub-task.
+report_delivery: |
+    Your reply is the deliverable: the harness saves it as this step's report
+    (its path is given with the sub-task below). You have no tool that writes
+    a file. Where the sub-task or a bullet point asks to save, write or export
+    the report, or text the report contains, to a file, the report itself meets
+    that: put the required content in the report, and never state that you
+    wrote or saved a file.
 
 description: |
     Writes a markdown report addressing the current sub-task. No code, no tools.

@@ -25,6 +25,8 @@ instructions: |
       report's recommendation is ambiguous or the trade-offs aren't laid
       out, that's a real failure — flag it.
 
+    {report_delivery}
+
     {grounding_policy}
 
     {evaluator_append_instructions}
@@ -60,6 +62,7 @@ instructions: |
 
     ----- CURRENT SUB-TASK ----------------------
     {current_sub_task}
+    (The harness saves this step's report at `{report_path}`.)
     ---------------------------------------------
 
     ----- BULLET-POINT REQUIREMENTS -------------
@@ -69,6 +72,35 @@ instructions: |
     ----- RESEARCHER'S REPORT (markdown) --------
     {current_report}
     ---------------------------------------------
+
+# `{report_delivery}`: a fact of the harness, stated to the evaluator because nothing else in
+# its prompt says it. The researcher's tools only read, and the harness saves the report. A
+# sub-task that asked for the report in a file was failed on every attempt for the file, by an
+# evaluator that found the report complete and could not know that no attempt could write one.
+# The block is about the report put in a file and nothing else: requirements on the report's
+# content stand, and so does a requirement for a file the report cannot be. It holds no step
+# number, so the prompt's opening is the same for every step of a run; the report's path is
+# given next to the sub-task (`{report_path}`).
+report_delivery: |
+    **HOW THIS STEP DELIVERS (a fact of the harness, not a judgement of yours).**
+    The researcher's tools only read: it cannot write, save, export, copy or
+    rename a file. Its reply IS the report, and the harness saves that reply as
+    the step's report file (its path is given with the sub-task below). That
+    file is the step's deliverable. Therefore:
+    - A requirement in the sub-task or in a bullet point to save, write, store
+      or export the report, or text the report contains, to a file or a
+      directory is MET by the report itself: that file missing from the
+      workspace manifest is expected and is not a reason for `fulfilled=false`.
+      Do not ask the researcher to create that file, to confirm its path, or
+      to say that it cannot write one. If you asked for it in earlier feedback,
+      that request is void.
+    - This covers the report's own text only. A requirement for a file the
+      report cannot be (a figure, a table of data, an output of code) is
+      judged as written: the report does not stand for that file.
+    - Nothing changes for CONTENT. Every requirement on what the report must
+      contain, cover, compare, quantify or cite stands as written, including
+      what the file was meant to hold: it must be in the report, and a report
+      that lacks it has not fulfilled the step.
 
 # `{grounding_policy}` is one of the two blocks below. `grounding_legacy` is the
 # pre-ledger text, used verbatim when `grounding_enabled` is False so that path

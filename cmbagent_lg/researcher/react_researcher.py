@@ -469,6 +469,7 @@ def react_researcher(
             ),
             previous_steps_execution_summary=state.get("previous_steps_execution_summary") or "",
             pack_tools=True,
+            step_number=state.get("step_number", 1),
         ) + "\n" + _REACT_TOOL_GUIDANCE
 
         user = (

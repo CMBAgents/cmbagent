@@ -360,6 +360,9 @@ def test_default_context_makes_no_router_call_and_no_review(monkeypatch, tmp_pat
 
 
 def test_default_planner_and_replanner_prompts_are_those_of_before_the_workflow_layer():
+    # What is pinned is the text of these two functions, not the whole system message: the planner, the plan
+    # reviewer, the tail replanner and the redo replanner nodes append `researcher_files_rule` after it when the
+    # team has a researcher (`tests/test_report_delivery.py` pins that the four are given it).
     import yaml
     from cmbagent_lg.deep_research.prompts import adaptive_replanner_instructions
     from cmbagent_lg.planning.prompts import planner_instructions
